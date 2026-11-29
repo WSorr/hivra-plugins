@@ -1101,6 +1101,15 @@ impl ManagedEntry {
         json!({"kind":kind, "provider":"bingx", "plan":self.plan})
     }
 
+    fn lifecycle_request(&self) -> Value {
+        let mut request = self.request("order.snapshot.read");
+        request["scope"] = json!("lifecycle");
+        if let Some(exit) = self.profit_exit.as_ref().filter(|exit| exit.attempted) {
+            request["exit_plan"] = json!(exit.plan);
+        }
+        request
+    }
+
     fn observe_order(&mut self, evidence: OrderEvidence, observed: i64) -> Result<(), String> {
         if evidence.observed_at_ms > observed
             || evidence
@@ -1275,7 +1284,7 @@ fn evaluate_state(input: Input<'_>, mut state: State) -> Result<Output<'_>, Stri
                 } else {
                     "present"
                 });
-                if state.account.is_some() {
+                if input.action == "prepare_entry" && state.account.is_some() {
                     requests.push(json!({"kind":"account.snapshot.read", "provider":"bingx", "symbol":state.settings.symbol,
                         "account_id":state.account.as_ref().unwrap().account_id}));
                 }
@@ -1293,12 +1302,7 @@ fn evaluate_state(input: Input<'_>, mut state: State) -> Result<Output<'_>, Stri
                 .as_ref()
                 .filter(|e| e.attempted && !e.not_sent())
             {
-                let mut read = entry.request("order.snapshot.read");
-                read["scope"] = json!("lifecycle");
-                if let Some(exit) = entry.profit_exit.as_ref().filter(|e| e.attempted) {
-                    read["exit_plan"] = json!(exit.plan);
-                }
-                requests.push(read);
+                requests.push(entry.lifecycle_request());
                 state.request_market(&mut requests);
                 resume_action = Some("exit_ready");
                 // Closure does not immediately reuse stale account evidence.
@@ -1470,12 +1474,7 @@ fn evaluate_state(input: Input<'_>, mut state: State) -> Result<Output<'_>, Stri
                     .as_ref()
                     .filter(|e| e.attempted)
                     .ok_or("No attempted entry")?;
-                let mut read = entry.request("order.snapshot.read");
-                read["scope"] = json!("lifecycle");
-                if let Some(exit) = entry.profit_exit.as_ref().filter(|e| e.attempted) {
-                    read["exit_plan"] = json!(exit.plan);
-                }
-                requests.push(read);
+                requests.push(entry.lifecycle_request());
                 state.request_market(&mut requests);
                 resume_action = Some("exit_ready");
             }
@@ -5284,11 +5283,11 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
-        assert_eq!(out["result"]["requests"].as_array().unwrap().len(), 7);
-        assert_eq!(
-            out["result"]["requests"][6]["kind"],
-            "account.snapshot.read"
-        );
+        let requests = out["result"]["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), TIMEFRAMES.len());
+        assert!(requests
+            .iter()
+            .all(|request| request["kind"] == "market.candles.read"));
         let mut old = serde_json::to_value(State::new(settings())).unwrap();
         old.as_object_mut().unwrap().remove("account");
         old["settings"]

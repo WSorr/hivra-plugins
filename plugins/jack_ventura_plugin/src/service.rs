@@ -291,7 +291,26 @@ fn engine(
             w.dirty = true;
         }
     }
+    // Full histories reconstruct the zones. Refresh the overlapping candle tails
+    // together, after the slower reads, so every frame can be fresh at decision time.
+    let tails: Vec<_> = output
+        .requests
+        .iter()
+        .filter(|request| request["kind"] == "market.candles.read")
+        .cloned()
+        .collect();
     w.queue.extend(output.requests);
+    if tails.len() > 1 {
+        w.queue.extend(tails.into_iter().map(|mut request| {
+            request["tail"] = json!(true);
+            request
+        }));
+        if output.resume_action == Some("exit_ready") {
+            // Keep the initial lifecycle read even when a history read fails.
+            // Refresh eligible orders again before an exit or cancellation decision.
+            w.queue.push(json!({"refresh_lifecycle":true}));
+        }
+    }
     if let Some(resume) = output.resume_action {
         w.resume = Some(resume.into());
     }
@@ -873,9 +892,11 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
     } else {
         actions.push(json!({"id":"connect","label":if connected {"Refresh account"} else {"Connect account"},"host":"workspace.authorize","settings":!connected}));
     }
-    actions.push(match managed {
-        Some(entry) => json!({"id":"refresh_order","label":if entry.position.is_some() {"Refresh position"} else {"Refresh order"},"settings":false}),
-        None => json!({"id":"inspect","label":"Refresh market","settings":!w.running}),
+    actions.extend(match managed {
+        Some(entry) => Some(json!({"id":"refresh_order","label":if entry.position.is_some() {"Refresh position"} else {"Refresh order"},"settings":false})),
+        None if !w.running => Some(json!({"id":"inspect","label":"Preview market","settings":true,
+            "public_access":market_access()})),
+        None => None,
     });
     if connected {
         actions.push(json!({"id":"list_orders","label":"Open orders","settings":false}));
@@ -1148,6 +1169,13 @@ fn bars(raw: &Value) -> R<Vec<Value>> {
     }
     Ok(out)
 }
+
+fn contiguous_candle_rows(rows: &[Value], first: i64, span: i64) -> bool {
+    rows.iter()
+        .enumerate()
+        .all(|(i, row)| row[0].as_i64() == Some(first + i as i64 * span))
+}
+
 fn request_for(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Option<Value>> {
     if w.read_retry_wait {
         w.read_retry_wait = false;
@@ -1157,7 +1185,15 @@ fn request_for(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Option<Value>> {
     loop {
         if w.job.is_none() {
             if !w.queue.is_empty() {
-                w.job = Some(w.queue.remove(0));
+                let mut job = w.queue.remove(0);
+                if job["refresh_lifecycle"] == true {
+                    let Some(entry) = c.engine.entry.as_ref().filter(|entry| entry.attempted)
+                    else {
+                        continue;
+                    };
+                    job = entry.lifecycle_request();
+                }
+                w.job = Some(job);
                 w.account = Value::Null;
                 w.lifecycle = Value::Null;
                 w.rows.clear();
@@ -1273,7 +1309,24 @@ fn request_for(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Option<Value>> {
                 return Ok(Some(http(w, CONTRACT, "GET", p, false, now)));
             }
             if j["stage"] == "quote" {
-                p.insert("limit".into(), "2".into());
+                let limit = if j["tail"] == true {
+                    let first = c
+                        .engine
+                        .frames
+                        .iter()
+                        .find(|frame| frame.timeframe == tf && frame.checked_at_ms.is_some())
+                        .and_then(|frame| frame.last_open)
+                        .ok_or("Complete history is required before refreshing its tail")?;
+                    let limit = (current - first) / span + 1;
+                    if !(2..=CANDLE_PAGE).contains(&limit) {
+                        return Err("Candle tail no longer overlaps the bounded history".into());
+                    }
+                    j["first"] = json!(first);
+                    limit
+                } else {
+                    2
+                };
+                p.insert("limit".into(), limit.to_string());
             } else {
                 p.insert("limit".into(), CANDLE_PAGE.to_string());
                 let start = j["first"].as_i64().unwrap() + w.page as i64 * span;
@@ -1537,17 +1590,27 @@ fn receive(c: &mut Checkpoint, w: &mut Work, result: &Value, now: i64) -> R<()> 
             w.job = Some(j);
             return Ok(());
         }
-        let rows = bars(&raw)?;
+        let mut rows = bars(&raw)?;
         if j["stage"] == "quote" {
-            let latest = rows.last().ok_or("Missing current candle")?;
+            let latest = rows.pop().ok_or("Missing current candle")?;
             if latest[0].as_i64() != Some(current) {
                 return Err("Current candle is unavailable".into());
             }
-            j["current"] = latest.clone();
-            j["first"] = json!((current - 600 * span).max(0));
+            j["current"] = latest;
             j["last"] = json!(current - span);
             j["stage"] = json!("history");
-            w.candle_wait = true;
+            if j["tail"] == true {
+                let first = j["first"].as_i64().ok_or("Missing candle tail start")?;
+                if rows.len() as i64 != (current - first) / span
+                    || !contiguous_candle_rows(&rows, first, span)
+                {
+                    return Err("Partial or gapped candle tail; no effect sent".into());
+                }
+                w.rows = rows;
+            } else {
+                j["first"] = json!((current - 600 * span).max(0));
+                w.candle_wait = true;
+            }
         } else {
             let start = j["first"].as_i64().unwrap() + w.page as i64 * span;
             let expected =
@@ -1559,12 +1622,7 @@ fn receive(c: &mut Checkpoint, w: &mut Work, result: &Value, now: i64) -> R<()> 
                 w.job = Some(j);
                 return Ok(());
             }
-            if rows.len() != expected
-                || rows
-                    .iter()
-                    .enumerate()
-                    .any(|(i, r)| r[0].as_i64() != Some(start + i as i64 * span))
-            {
+            if rows.len() != expected || !contiguous_candle_rows(&rows, start, span) {
                 return Err("Partial or gapped candle history; no effect sent".into());
             }
             w.page += rows.len();
@@ -2093,6 +2151,9 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
             .execution
             .as_ref()
             .is_some_and(|e| e["running"] == true);
+        if enabled && action == "inspect" {
+            return Err("Market preview is available before Start".into());
+        }
         let mut w = if action == "service_result" {
             serde_json::from_str::<Work>(input.context.ok_or("Missing package continuation")?.get())
                 .map_err(|_| "Invalid package continuation")?
@@ -2129,7 +2190,6 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
         } else {
             let settings = match action {
                 "refresh_order" | "list_orders" => None,
-                "inspect" if w.running => Some(serde_json::to_value(&c.engine.settings).unwrap()),
                 "connect" if c.engine.account.is_some() => {
                     Some(serde_json::to_value(&c.engine.settings).unwrap())
                 }
@@ -2159,7 +2219,7 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
                 }
             }
             engine(&mut c, &mut w, action, None, settings, now).map(|_| {
-                if matches!(action, "open" | "cycle" | "refresh_order" | "inspect") {
+                if matches!(action, "open" | "cycle" | "refresh_order") {
                     queue_trade_result(&c, &mut w);
                 }
             })
@@ -2687,6 +2747,147 @@ mod tests {
         }
     }
     #[test]
+    fn all_timeframes_refresh_overlapping_tails_before_using_slow_history() {
+        for case in ["untouched", "captured", "gap", "corrected_overlap"] {
+            let start = 1_800_000_000_000_i64;
+            let mut now = start + 360_000;
+            let mut c = Checkpoint::default();
+            let mut w = Work::default();
+            let settings = json!(c.engine.settings);
+            engine(&mut c, &mut w, "inspect", None, Some(settings), start).unwrap();
+            for (i, (tf, span)) in TIMEFRAMES.into_iter().enumerate() {
+                let at = start + i as i64 * 30_000;
+                let current = at - at % span;
+                let first = current - 8 * span;
+                let last = current - span;
+                let candles: Vec<_> = (first..current)
+                    .step_by(span as usize)
+                    .map(|t| json!([t, 100, 101, 99, 100]))
+                    .collect();
+                engine(
+                    &mut c,
+                    &mut w,
+                    "market",
+                    Some(json!({"symbol":"BTC-USDT","timeframe":tf,"candles":candles,
+                        "current_price":100,"current_candle":[current,100,101,99,100],
+                        "history_start_ms":first,"history_end_ms":last,"batch_complete":true})),
+                    None,
+                    at,
+                )
+                .unwrap();
+            }
+            let frame = c
+                .engine
+                .frames
+                .iter_mut()
+                .find(|f| f.timeframe == "5m")
+                .unwrap();
+            frame.buy.push(Level {
+                origin: start - 900_000,
+                first_known: start - 600_000,
+                price: 110.0,
+                bottom: 108.0,
+                top: 112.0,
+                touched: false,
+                zone_checked: true,
+                consumed: false,
+            });
+            assert!(c.engine.complete);
+            assert!(!market_is_current(&c.engine, now));
+            assert!(candidate(&c.engine).is_some());
+            // The seeded state represents the six finished history reads.
+            w.queue.drain(..TIMEFRAMES.len());
+
+            let mut completed_tails = 0;
+            let outcome = loop {
+                let request = match request_for(&mut c, &mut w, now) {
+                    Ok(Some(request)) => request,
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(error),
+                };
+                if request["kind"] == "runtime.wait" {
+                    now += request["milliseconds"].as_i64().unwrap();
+                    continue;
+                }
+                assert_eq!(request["method"], "GET");
+                let query: BTreeMap<_, _> = request["url"]
+                    .as_str()
+                    .unwrap()
+                    .split_once('?')
+                    .unwrap()
+                    .1
+                    .split('&')
+                    .map(|part| part.split_once('=').unwrap())
+                    .collect();
+                let tf = query["interval"];
+                let span = duration(tf).unwrap();
+                let current = now - now % span;
+                let mut t = c
+                    .engine
+                    .frames
+                    .iter()
+                    .find(|f| f.timeframe == tf)
+                    .unwrap()
+                    .last_open
+                    .unwrap();
+                let first = t;
+                assert_eq!(
+                    query["limit"].parse::<i64>().unwrap(),
+                    (current - first) / span + 1
+                );
+                let mut rows = Vec::new();
+                while t <= current {
+                    let high = if tf == "5m"
+                        && ((case == "captured" && t == current - span)
+                            || (case == "corrected_overlap" && t == first))
+                    {
+                        108
+                    } else {
+                        101
+                    };
+                    if !(tf == "5m" && case == "gap" && t == current - span) {
+                        rows.push(json!([t, 100, high, 99, 100]));
+                    }
+                    t += span;
+                }
+                let result = receive(
+                    &mut c,
+                    &mut w,
+                    &json!({"outcome":"response","status":200,
+                        "body":json!({"code":0,"data":rows}).to_string()}),
+                    now,
+                );
+                if let Err(error) = result {
+                    break Err(error);
+                }
+                completed_tails += 1;
+                assert!(completed_tails <= TIMEFRAMES.len());
+            };
+            match case {
+                "gap" => assert!(outcome.unwrap_err().contains("gapped candle tail")),
+                "corrected_overlap" => assert!(outcome.unwrap_err().contains("history changed")),
+                _ => {
+                    outcome.unwrap();
+                    assert_eq!(completed_tails, TIMEFRAMES.len());
+                    assert!(market_is_current(&c.engine, now));
+                    assert_eq!(candidate(&c.engine).is_some(), case == "untouched");
+                    let oldest = c
+                        .engine
+                        .frames
+                        .iter()
+                        .filter_map(|f| f.checked_at_ms)
+                        .min()
+                        .unwrap();
+                    assert!(market_is_current(&c.engine, oldest + 60_000));
+                    assert!(!market_is_current(&c.engine, oldest + 60_001));
+                }
+            }
+            assert!(c.engine.entry.is_none());
+            assert!(c.intents.is_empty());
+        }
+    }
+
+    #[test]
     fn market_http_pages_exclude_end_time_and_keep_strict_gap_checks() {
         let current = 1_800_000_000_000_i64;
         let span = 60_000_i64;
@@ -3160,13 +3361,82 @@ mod tests {
     }
 
     #[test]
+    fn market_preview_is_public_and_available_only_when_the_cycle_is_idle() {
+        let mut c = managed("open", 0.0);
+        c.engine.entry = None;
+        let mut settings = json!(c.engine.settings);
+        let symbol = c.engine.settings.symbol.clone();
+        settings["timeframes"] = json!("5m");
+        c.last_trade = Some(json!({
+            "account_id": c.engine.account.as_ref().unwrap().account_id,
+            "symbol": symbol,
+        }));
+        let mut preview_state = serde_json::from_value(json!(c)).unwrap();
+        let mut preview_work = Work::default();
+        engine(
+            &mut preview_state,
+            &mut preview_work,
+            "inspect",
+            None,
+            Some(settings.clone()),
+            100_000_001,
+        )
+        .unwrap();
+        assert!(!preview_work.queue.is_empty());
+        assert!(preview_work
+            .queue
+            .iter()
+            .all(|job| job["kind"] == "market.candles.read"));
+        for (running, new_entries) in [(false, true), (true, true), (true, false)] {
+            c.new_entries = new_entries;
+            let view = presentation(
+                &mut c,
+                &mut Work {
+                    running,
+                    ..Work::default()
+                },
+                100_000_001,
+            )
+            .unwrap();
+            let preview = view["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|action| action["id"] == "inspect");
+            if running {
+                assert!(preview.is_none());
+            } else {
+                let preview = preview.unwrap();
+                assert_eq!(preview["settings"], true);
+                assert_eq!(preview["public_access"], market_access());
+            }
+            let raw = json!({
+                "api_version":2,"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
+                "action":"inspect","state":c,"settings":settings,"observed_at_ms":100_000_001,
+                "execution":{"running":running}
+            });
+            let result: Value =
+                serde_json::from_slice(&evaluate_json(&serde_json::to_vec(&raw).unwrap())).unwrap();
+            if running {
+                assert_eq!(result["status"], "rejected", "{result}");
+                assert!(result["result"].is_null());
+            } else {
+                assert_eq!(result["status"], "executed", "{result}");
+                let request = &result["result"]["requests"][0];
+                assert_eq!(request["method"], "GET");
+                assert!(request["credential"].is_null());
+                let url = request["url"].as_str().unwrap();
+                assert!(url.starts_with(&format!("{ORIGIN}{CANDLES}?")));
+                assert!(url.contains(&format!("symbol={symbol}")) && url.contains("interval=5m"));
+            }
+        }
+    }
+
+    #[test]
     fn current_assignment_reads_ignore_the_next_start_settings() {
         let now = 100_000_001;
-        for action in ["inspect", "refresh_order", "list_orders", "connect"] {
-            let mut c = managed("open", 0.0);
-            if action == "inspect" {
-                c.engine.entry = None;
-            }
+        for action in ["refresh_order", "list_orders", "connect"] {
+            let c = managed("open", 0.0);
             let committed = serde_json::to_value(&c.engine.settings).unwrap();
             let mut edited = committed.clone();
             edited["timeframes"] = json!("5m");
