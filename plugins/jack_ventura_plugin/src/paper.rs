@@ -158,6 +158,16 @@ impl From<Level> for Geometry {
     }
 }
 
+#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct EntryZone {
+    pub(crate) buy: bool,
+    pub(crate) origin_ms: i64,
+    pub(crate) known_ms: i64,
+    pub(crate) line: f64,
+    pub(crate) far: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Sweep {
     breach_open_ms: i64,
@@ -200,7 +210,7 @@ pub struct Signal {
     pub paper_target: Option<PaperTarget>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PaperTarget {
     pub timeframe: String,
     pub price: f64,
@@ -370,41 +380,52 @@ impl ReviewFrame {
         // Otherwise a simultaneous touch on the opposite side would be missed.
         for signal in &mut signals {
             let buy = signal.side == "BUY";
-            let zones = if buy { &self.buyside } else { &self.sellside };
-            signal.paper_target = zones
-                .iter()
-                .filter(|zone| {
-                    let g = &zone.geometry;
-                    !zone.touched
-                        && zone.sweep.is_none()
-                        && g.first_known_ms <= known
-                        && if buy {
-                            g.bottom > signal.reclaim_close && g.line > signal.reclaim_close
-                        } else {
-                            g.top < signal.reclaim_close && g.line < signal.reclaim_close
-                        }
-                })
-                .min_by(|a, b| {
-                    let distance = |zone: &Zone| (zone.geometry.line - signal.reclaim_close).abs();
-                    distance(a)
-                        .total_cmp(&distance(b))
-                        .then(a.geometry.first_known_ms.cmp(&b.geometry.first_known_ms))
-                        .then(a.geometry.origin_ms.cmp(&b.geometry.origin_ms))
-                })
-                .map(|zone| PaperTarget {
-                    timeframe: timeframe.into(),
-                    price: zone.geometry.line,
-                    near_boundary: if buy {
-                        zone.geometry.bottom
-                    } else {
-                        zone.geometry.top
-                    },
-                    zone_origin_ms: zone.geometry.origin_ms,
-                    zone_first_known_ms: zone.geometry.first_known_ms,
-                });
+            signal.paper_target =
+                opposite_target(self, timeframe, buy, signal.reclaim_close, known);
         }
         signals
     }
+}
+
+fn opposite_target(
+    frame: &ReviewFrame,
+    timeframe: &str,
+    buy: bool,
+    reference: f64,
+    known: i64,
+) -> Option<PaperTarget> {
+    let zones = if buy { &frame.buyside } else { &frame.sellside };
+    zones
+        .iter()
+        .filter(|zone| {
+            let g = &zone.geometry;
+            !zone.touched
+                && zone.sweep.is_none()
+                && g.first_known_ms <= known
+                && if buy {
+                    g.bottom > reference && g.line > reference
+                } else {
+                    g.top < reference && g.line < reference
+                }
+        })
+        .min_by(|a, b| {
+            let distance = |zone: &Zone| (zone.geometry.line - reference).abs();
+            distance(a)
+                .total_cmp(&distance(b))
+                .then(a.geometry.first_known_ms.cmp(&b.geometry.first_known_ms))
+                .then(a.geometry.origin_ms.cmp(&b.geometry.origin_ms))
+        })
+        .map(|zone| PaperTarget {
+            timeframe: timeframe.into(),
+            price: zone.geometry.line,
+            near_boundary: if buy {
+                zone.geometry.bottom
+            } else {
+                zone.geometry.top
+            },
+            zone_origin_ms: zone.geometry.origin_ms,
+            zone_first_known_ms: zone.geometry.first_known_ms,
+        })
 }
 
 fn sweep_start(zone: &mut Zone, time: i64, extreme: f64, range: f64, direction: f64) {
@@ -628,6 +649,56 @@ fn normalize_page(page: &CandlePage, raw: &Value) -> Result<Vec<Bar>> {
 }
 
 impl Review {
+    #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+    pub(crate) fn closed_candle(&self, timeframe: &str) -> Option<&Candle> {
+        self.frames.get(timeframe)?.bars.last().map(|bar| &bar.0)
+    }
+
+    #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+    pub(crate) fn entry_zone(&self, known: i64, reference: f64) -> Option<EntryZone> {
+        let frame = self.frames.get("4h")?;
+        [(true, &frame.sellside), (false, &frame.buyside)]
+            .into_iter()
+            .flat_map(|(buy, zones)| {
+                zones.iter().filter_map(move |zone| {
+                    let g = &zone.geometry;
+                    let far = if buy { g.bottom } else { g.top };
+                    (g.revised_ms <= known
+                        && zone.sweep.is_none()
+                        && if buy {
+                            far < g.line && g.line < reference
+                        } else {
+                            reference < g.line && g.line < far
+                        })
+                    .then_some(EntryZone {
+                        buy,
+                        origin_ms: g.origin_ms,
+                        known_ms: g.revised_ms,
+                        line: g.line,
+                        far,
+                    })
+                })
+            })
+            .min_by(|a, b| {
+                (a.line - reference)
+                    .abs()
+                    .total_cmp(&(b.line - reference).abs())
+                    .then(a.known_ms.cmp(&b.known_ms))
+                    .then(a.origin_ms.cmp(&b.origin_ms))
+            })
+    }
+
+    #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+    pub(crate) fn ladder_target(
+        &self,
+        buy: bool,
+        reference: f64,
+        known: i64,
+    ) -> Option<PaperTarget> {
+        let frame = self.frames.get("15m")?;
+        opposite_target(frame, "15m", buy, reference, known)
+    }
+
     pub fn new(config: Configuration) -> Result<Self> {
         config.validate()?;
         let frames = std::iter::once(&config.signal_timeframe)

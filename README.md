@@ -265,6 +265,23 @@ It runs on demand. Context reads at most one bounded page per action and
 neither delays nor authorizes a paper entry. The workspace shows the latest
 unfinished assignment retired to manual management.
 
+### Jack Ventura Paper 0.1.3
+
+Build with `./scripts/build_plugin_zip.sh jack_ventura_plugin --paper` and import
+`dist/plugins/jack_ventura_paper-0.1.3.zip` from **Plugins → Add package** in
+Hivra test13. In **Entry mode**, choose **First Sweep** or **Confirmed Retest**.
+Select **Load recorded BTC 4H/15m scenario**, then advance **Replay next
+observation** twice for First Sweep or four times for Confirmed Retest. Open
+**Paper calculation and execution** for activation times and remaining limits.
+
+The recorded paths use synthetic closed candles and quotes through the same
+calculation and simulated execution as **Start public paper review** and
+**Refresh market and paper orders**. Public review samples top-of-book quotes
+on demand. It does not model fees, queue position, or fills between samples.
+Order reconciliation can continue on a fresh quote if required history fails.
+An earlier assignment's paper limits and protection appear under manual
+management after an instrument or process change.
+
 ### Jack Ventura 0.2.12 LIVE test
 
 Import the verified Jack Ventura ZIP in **Capsule → Plugins → Add package**.

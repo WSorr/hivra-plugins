@@ -14,6 +14,8 @@ use serde_json::{
 };
 use std::collections::BTreeMap;
 
+#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+pub(crate) mod ladder;
 pub(in crate::service) mod observation;
 
 #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
@@ -111,7 +113,7 @@ impl Trade {
         })
     }
 
-    #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+    #[cfg(test)]
     fn status(&self) -> &'static str {
         if self.exit.is_some() {
             "Closed"
@@ -677,7 +679,7 @@ fn recorded_reply(run: &Read) -> R<Value> {
     Ok(reply)
 }
 
-#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+#[cfg(test)]
 fn recorded_order(trade: &mut Trade) -> R<()> {
     let (bid, ask, liquidity) = if trade.filled == 0.0 {
         (0.000796, 0.000797, 0.4)
@@ -690,7 +692,7 @@ fn recorded_order(trade: &mut Trade) -> R<()> {
     trade.observe(&quote("ZIL-USDT", clock, bid, ask), clock, liquidity)
 }
 
-#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+#[cfg(test)]
 fn view(saved: &Saved, reading: bool, error: Option<&str>, known: bool) -> Value {
     let status = if reading {
         "Reading closed BingX candles".into()
@@ -860,7 +862,7 @@ fn view(saved: &Saved, reading: bool, error: Option<&str>, known: bool) -> Value
         "rows":rows,"access":market_access()})
 }
 
-#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+#[cfg(test)]
 fn run(raw: &[u8]) -> R<PackageOutput> {
     if raw.len() > INPUT_LIMIT {
         return Err("Paper invocation exceeds its bound".into());
@@ -1056,7 +1058,7 @@ fn run(raw: &[u8]) -> R<PackageOutput> {
     })
 }
 
-#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+#[cfg(test)]
 pub(crate) fn evaluate(raw: &[u8]) -> Vec<u8> {
     let envelope = match run(raw) {
         Ok(output) => PackageEnvelope {
