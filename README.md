@@ -199,3 +199,68 @@ Local ZIP installation remains a development path.
   Build with
   `./scripts/build_plugin_zip.sh jack_ventura_plugin`; package changes within
   the existing API do not require a Capsule rebuild.
+
+### Jack Ventura local Pine review
+
+The local paper review checks closed BingX contract candles against Saint
+Julia Pine v6 rev46 at commit `362e93c`. Choose one signal timeframe
+(`5m`, `15m` or `30m`) and optionally display `4h`, `1d` or `1w` context.
+Each signal records the far-edge breach and first confirmed reclaim on its
+own timeframe. It retains the zone geometry at the breach. Sweep volume
+and lower-timeframe reclaim delta are optional diagnostics.
+
+Run from the repository root with Cargo and curl. The output includes the
+public read plan and a local checkpoint for the next invocation.
+
+```sh
+cargo run --locked -q -p hivra_jack_ventura_plugin --example jack_paper_review -- ICP-USDT 15m 4h,1d,1w > icp-cold.json
+cargo run --locked -q -p hivra_jack_ventura_plugin --example jack_paper_review -- ICP-USDT 15m 4h,1d,1w icp-cold.json > icp-warm.json
+```
+
+A cold run uses up to 720 candles per frame in pages of at most 240.
+Each frame retains its own cursor and calculation under the verified listing
+epoch. A verified relisting discards previous-incarnation data. The first
+partially listed candle is excluded. Weekly opens align to Monday 00:00 UTC.
+Historical signals are for review. The next run asks for closed bars after
+each committed cursor. An incomplete frame retains its previous cursor.
+The quote age limit is 60 seconds. Touch coverage ends at the last complete
+minute. The example uses public GET requests in a separate local process.
+
+Frozen tests compare ICP 15m lengths 5 and 7 and MNT 5m length 7 in
+Historical (50 levels) and Present (3 levels) modes against the Saint Julia
+research replay. The Pine and BingX source digests accompany the fixtures.
+Present mode fixes its formation window at bootstrap. With 900 additional
+MNT 5m candles, the November 28 BUY moves from 03:45 to 03:55 UTC. The
+November 30 09:50 UTC SELL retains its 0.3999 line and 0.3997 reclaim close.
+The corresponding BingX 1m volume yields +99.44% estimated reclaim delta,
+opposing that SELL.
+
+For Jack Ventura Paper 0.1.2, build with
+`./scripts/build_plugin_zip.sh jack_ventura_plugin --paper`. Install
+`dist/plugins/jack_ventura_paper-0.1.2.zip` from **Capsule → Plugins → Add
+package** and open the installed workspace. Trading simulation requires a Hivra
+build that supplies the workspace process generation. Other hosts can still
+read signals.
+
+1. Select **Load recorded ZIL 15m demo**. Wait for 15m to show ready. The
+   recording leaves daily context unavailable.
+2. Select **Replay next observation** for the confirmed reclaim and plan.
+3. Select **Place paper order**. Advance three more observations to see a
+   partial fill, full fill, and TP closure. Planned and simulated fill prices
+   are displayed separately. The demo uses frozen BingX candles and simulated
+   bid/ask quotes. It needs no network access or credentials.
+4. To check restart, load the demo again and stop after the partial fill.
+   Quit Hivra, reopen it, and open the same workspace. The previous simulation
+   is shown under manual management and its order, simulated position and SL/TP
+   stay frozen. Changing the selected market also ends the assignment.
+
+For current market data, enter the contract and signal timeframe and select
+**Review selected market**. The plugin requests public BingX GET access. A
+confirmed reclaim on the next closed bar can prepare a one-unit simulation
+with a fixed opposite-zone target. Refresh its paper order to sample public
+bid/ask prices independently of candle updates. Quotes have a 60-second
+freshness limit. This simulation approximates execution at sampled quotes
+and does not model fees, slippage, queue priority, or fills between observations.
+It runs on demand. Context reads at most one bounded page per action and
+neither delays nor authorizes a paper entry. The workspace shows the latest
+unfinished assignment retired to manual management.

@@ -5,12 +5,24 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLUGIN_NAME="${1:-}"
 
 if [[ -z "$PLUGIN_NAME" ]]; then
-  echo "usage: $0 <plugin_dir_name>"
+  echo "usage: $0 <plugin_dir_name> [--paper]"
   exit 1
 fi
 
 PLUGIN_DIR="$ROOT_DIR/plugins/$PLUGIN_NAME"
 MANIFEST_PATH="$PLUGIN_DIR/manifest.json"
+TARGET_DIR="$ROOT_DIR/target"
+FEATURE_ARGS=()
+ARCHIVE_NAME="$PLUGIN_NAME"
+if [[ "${2:-}" == "--paper" && "$PLUGIN_NAME" == "jack_ventura_plugin" && $# -eq 2 ]]; then
+  MANIFEST_PATH="$PLUGIN_DIR/manifest.paper.json"
+  TARGET_DIR="$TARGET_DIR/paper-workspace"
+  FEATURE_ARGS=(--features paper-workspace)
+  ARCHIVE_NAME="jack_ventura_paper"
+elif [[ $# -ne 1 ]]; then
+  echo "usage: $0 <plugin_dir_name> [--paper]"
+  exit 1
+fi
 
 if [[ ! -d "$PLUGIN_DIR" ]]; then
   echo "plugin directory not found: $PLUGIN_DIR"
@@ -34,17 +46,19 @@ CANONICAL_RUSTFLAGS="--remap-path-prefix=$ROOT_DIR=/hivra-plugins --remap-path-p
 CARGO_INCREMENTAL=0 RUSTFLAGS="$CANONICAL_RUSTFLAGS" cargo build \
   --locked \
   --manifest-path "$PLUGIN_DIR/Cargo.toml" \
+  --target-dir "$TARGET_DIR" \
+  ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} \
   --target wasm32-unknown-unknown \
   --release
 
-WASM_PATH="$ROOT_DIR/target/wasm32-unknown-unknown/release/$WASM_MODULE"
+WASM_PATH="$TARGET_DIR/wasm32-unknown-unknown/release/$WASM_MODULE"
 if [[ ! -f "$WASM_PATH" ]]; then
   echo "wasm output not found: $WASM_PATH"
   exit 1
 fi
 
 OUT_DIR="$ROOT_DIR/dist/plugins"
-ZIP_NAME="${PLUGIN_NAME}-${PLUGIN_VERSION}.zip"
+ZIP_NAME="${ARCHIVE_NAME}-${PLUGIN_VERSION}.zip"
 
 mkdir -p "$OUT_DIR"
 python3 "$ROOT_DIR/scripts/package_plugin.py" \
