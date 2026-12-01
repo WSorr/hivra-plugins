@@ -1,0 +1,908 @@
+use super::{
+    market_access, to_raw_value, Invocation, PackageEnvelope, PackageOutput, Saved, Trade, ID,
+    INPUT_LIMIT, R,
+};
+use crate::paper::{quote_observed_at, Configuration, EntryZone, PaperTarget, Review};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+mod feed;
+#[cfg(test)]
+mod tests;
+
+const ACTIVE: &str = "15m";
+const ZONES: &str = "4h";
+const BAR: i64 = 900_000;
+const DEMO_SYMBOL: &str = "BTC-USDT";
+const SCHEMA: u32 = 1;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum Mode {
+    #[default]
+    FirstSweep,
+    ConfirmedRetest,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::FirstSweep => "First Sweep",
+            Self::ConfirmedRetest => "Confirmed Retest",
+        }
+    }
+
+    fn from_label(value: &str) -> R<Self> {
+        match value {
+            "First Sweep" => Ok(Self::FirstSweep),
+            "Confirmed Retest" => Ok(Self::ConfirmedRetest),
+            _ => Err("Choose a supported paper entry mode".into()),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Selection {
+    symbol: String,
+    mode: Mode,
+    budget: f64,
+    recorded: bool,
+}
+
+impl Default for Selection {
+    fn default() -> Self {
+        Self {
+            symbol: DEMO_SYMBOL.into(),
+            mode: Mode::FirstSweep,
+            budget: 3.0,
+            recorded: false,
+        }
+    }
+}
+
+impl Selection {
+    fn calculation(&self) -> R<Review> {
+        Review::new(Configuration {
+            symbol: self.symbol.clone(),
+            signal_timeframe: ACTIVE.into(),
+            context_timeframes: vec![ZONES.into()],
+            ..Configuration::default()
+        })
+    }
+
+    fn read(value: Option<&Value>, previous: &Self, recorded: bool) -> R<Self> {
+        let value = value.unwrap_or(&Value::Null);
+        let mode = value["mode"]
+            .as_str()
+            .map(Mode::from_label)
+            .transpose()?
+            .unwrap_or(previous.mode);
+        let budget = if value["risk_budget"].is_null() {
+            previous.budget
+        } else {
+            super::super::number(&value["risk_budget"])?
+        };
+        if !budget.is_finite() || !(0.01..=100_000.0).contains(&budget) {
+            return Err("Enter a paper risk budget from 0.01 to 100000 USDT".into());
+        }
+        let symbol = if recorded {
+            DEMO_SYMBOL.into()
+        } else {
+            value["symbol"]
+                .as_str()
+                .unwrap_or(&previous.symbol)
+                .trim()
+                .to_ascii_uppercase()
+        };
+        let selection = Self {
+            symbol,
+            mode,
+            budget,
+            recorded,
+        };
+        selection.calculation()?;
+        Ok(selection)
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Tick {
+    price_dp: u32,
+    qty_dp: u32,
+}
+
+impl Tick {
+    fn steps(self) -> (f64, f64) {
+        (
+            10_f64.powi(-(self.price_dp as i32)),
+            10_f64.powi(-(self.qty_dp as i32)),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Book {
+    at: i64,
+    bid: f64,
+    ask: f64,
+    bid_qty: Option<f64>,
+    ask_qty: Option<f64>,
+}
+
+impl Book {
+    fn read(raw: &Value, symbol: &str, clock: i64) -> Option<Self> {
+        let at = quote_observed_at(raw, symbol)?;
+        if !(clock.saturating_sub(60_000)..=clock).contains(&at) {
+            return None;
+        }
+        let ticker = &raw["data"]["book_ticker"];
+        let positive = |key| {
+            super::super::number(&ticker[key])
+                .ok()
+                .filter(|n| n.is_finite() && *n > 0.0)
+        };
+        Some(Self {
+            at,
+            bid: positive("bid_price")?,
+            ask: positive("ask_price")?,
+            bid_qty: positive("bid_qty").or_else(|| positive("bid_volume")),
+            ask_qty: positive("ask_qty").or_else(|| positive("ask_volume")),
+        })
+    }
+
+    fn midpoint(self) -> f64 {
+        (self.bid + self.ask) / 2.0
+    }
+
+    fn crossed(self, buy: bool, price: f64) -> bool {
+        if buy {
+            self.ask <= price
+        } else {
+            self.bid >= price
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Leg {
+    price: f64,
+    units: u64,
+    filled: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct End {
+    reason: String,
+    at: i64,
+    price: Option<f64>,
+    closed_units: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Ladder {
+    zone: EntryZone,
+    depth_edge: f64,
+    stop: f64,
+    target: PaperTarget,
+    quantity_step: f64,
+    legs: [Leg; 3],
+    activated_at: i64,
+    last_quote_at: i64,
+    risk_budget: f64,
+    reserved_risk: f64,
+    average_entry: Option<f64>,
+    end: Option<End>,
+}
+
+struct Activation {
+    mode: Mode,
+    zone: EntryZone,
+    edge: f64,
+    target: PaperTarget,
+    tick: Tick,
+    budget: f64,
+    book: Book,
+}
+
+impl Ladder {
+    fn place(plan: Activation) -> R<Self> {
+        let Activation {
+            mode,
+            zone,
+            edge,
+            target,
+            tick,
+            budget,
+            book,
+        } = plan;
+        let (price_step, quantity_step) = tick.steps();
+        let direction = if zone.buy { -1.0 } else { 1.0 };
+        let depth = direction * (edge - zone.line);
+        if depth <= 0.0 || !depth.is_finite() {
+            return Err("The tracked 4H zone has no usable depth behind its line".into());
+        }
+        let price_at_tick = |price: f64| {
+            let ticks = price / price_step;
+            (if zone.buy {
+                ticks.floor()
+            } else {
+                ticks.ceil()
+            }) * price_step
+        };
+        let stop = price_at_tick(edge) + direction * price_step;
+        let prices =
+            [0.2, 0.5, 0.8].map(|fraction| price_at_tick(zone.line + direction * depth * fraction));
+        if stop <= 0.0
+            || prices.iter().any(|price| {
+                !price.is_finite()
+                    || *price <= 0.0
+                    || direction * (price - zone.line) <= 0.0
+                    || direction * (edge - price) < -price_step * 1e-8
+                    || direction * (stop - price) <= 0.0
+                    || direction * (price - target.price) <= 0.0
+            })
+            || prices.windows(2).any(|p| direction * (p[1] - p[0]) <= 0.0)
+        {
+            return Err(
+                "Price rounding cannot produce three distinct limits behind the 4H line".into(),
+            );
+        }
+        if book.crossed(zone.buy, prices[0]) {
+            return Err(format!(
+                "{} limits would cross the current quote; waiting without chasing",
+                mode.label()
+            ));
+        }
+        let mut reserved_risk = 0.0;
+        let mut legs = prices.map(|price| Leg {
+            price,
+            units: 0,
+            filled: 0,
+        });
+        for leg in &mut legs {
+            let loss_per_unit = (leg.price - stop).abs() * quantity_step;
+            let units = (budget / (3.0 * loss_per_unit)).floor();
+            if !units.is_finite() || !(1.0..=1_000_000_000_000.0).contains(&units) {
+                return Err(
+                    "One risk budget cannot fund all three minimum-size paper limits".into(),
+                );
+            }
+            leg.units = units as u64;
+            reserved_risk += units * loss_per_unit;
+        }
+        if reserved_risk > budget * (1.0 + 1e-12) {
+            return Err("Rounded limits exceed the shared paper risk budget".into());
+        }
+        Ok(Self {
+            zone,
+            depth_edge: edge,
+            stop,
+            target,
+            quantity_step,
+            legs,
+            activated_at: book.at,
+            last_quote_at: book.at,
+            risk_budget: budget,
+            reserved_risk,
+            average_entry: None,
+            end: None,
+        })
+    }
+
+    fn filled(&self) -> u64 {
+        self.legs.iter().map(|leg| leg.filled).sum()
+    }
+
+    fn quantity(&self, units: u64) -> f64 {
+        units as f64 * self.quantity_step
+    }
+
+    fn observe(&mut self, book: Book) {
+        if self.end.is_some() || book.at <= self.last_quote_at {
+            return;
+        }
+        self.last_quote_at = book.at;
+        let (entry_quote, exit_quote, liquidity) = if self.zone.buy {
+            (book.ask, book.bid, book.ask_qty)
+        } else {
+            (book.bid, book.ask, book.bid_qty)
+        };
+        let (stop, target) = if self.zone.buy {
+            (exit_quote <= self.stop, exit_quote >= self.target.price)
+        } else {
+            (exit_quote >= self.stop, exit_quote <= self.target.price)
+        };
+        let filled = self.filled();
+        if stop || target {
+            let boundary = if stop { "SL" } else { "TP" };
+            self.end = Some(End {
+                reason: if filled == 0 {
+                    format!("Invalidated at {boundary} before a fill")
+                } else {
+                    boundary.into()
+                },
+                at: book.at,
+                price: (filled > 0).then_some(exit_quote),
+                closed_units: filled,
+            });
+            return;
+        }
+        let Some(liquidity) = liquidity else { return };
+        let mut available = (liquidity / self.quantity_step).floor() as u64;
+        let mut added = 0;
+        for leg in &mut self.legs {
+            if book.crossed(self.zone.buy, leg.price) {
+                let fill = (leg.units - leg.filled).min(available);
+                leg.filled += fill;
+                added += fill;
+                available -= fill;
+            }
+        }
+        if added > 0 {
+            self.average_entry = Some(
+                (self.average_entry.unwrap_or(0.0) * filled as f64 + entry_quote * added as f64)
+                    / (filled + added) as f64,
+            );
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Sweep {
+    breached_at: i64,
+    extreme: f64,
+    reclaimed_at: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Retired {
+    symbol: String,
+    #[serde(default)]
+    ladder: Option<Ladder>,
+    #[serde(default)]
+    legacy: Option<Trade>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct State {
+    paper_ladder_version: u32,
+    selection: Selection,
+    generation: Option<String>,
+    revision: u64,
+    review: Option<Review>,
+    tick: Option<Tick>,
+    watch: Option<EntryZone>,
+    sweep: Option<Sweep>,
+    ladder: Option<Ladder>,
+    manual: Vec<Retired>,
+    step: u8,
+    gap: bool,
+    note: String,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            paper_ladder_version: SCHEMA, selection: Selection::default(), generation: None,
+            revision: 0, review: None, tick: None, watch: None, sweep: None, ladder: None,
+            manual: Vec::new(), step: 0, gap: false,
+            note: "Choose an entry mode and load a recorded scenario or start a public market simulation.".into(),
+        }
+    }
+}
+
+impl State {
+    fn read(raw: Option<&serde_json::value::RawValue>) -> R<Self> {
+        let Some(raw) = raw else {
+            return Ok(Self::default());
+        };
+        let marker: Value = serde_json::from_str(raw.get()).map_err(|_| "Invalid paper state")?;
+        if marker["paper_ladder_version"] == SCHEMA {
+            return serde_json::from_str(raw.get())
+                .map_err(|_| "Invalid paper ladder state".into());
+        }
+        let previous: Saved =
+            serde_json::from_str(raw.get()).map_err(|_| "Unsupported paper state")?;
+        let mut state = Self::default();
+        for trade in [previous.manual_trade, previous.trade]
+            .into_iter()
+            .flatten()
+            .filter(|trade| trade.placed && trade.exit.is_none())
+        {
+            state.manual.push(Retired {
+                symbol: trade.symbol.clone(),
+                ladder: None,
+                legacy: Some(trade),
+            });
+        }
+        Ok(state)
+    }
+
+    fn retire_execution(&mut self) {
+        if let Some(ladder) = self.ladder.take().filter(|ladder| ladder.end.is_none()) {
+            self.manual.push(Retired {
+                symbol: self.selection.symbol.clone(),
+                ladder: Some(ladder),
+                legacy: None,
+            });
+        }
+        self.watch = None;
+        self.sweep = None;
+        self.gap = true;
+        self.revision += 1;
+    }
+
+    fn reset_market(&mut self) {
+        self.review = None;
+        self.tick = None;
+        self.step = 0;
+    }
+
+    fn bind(&mut self, generation: &str) {
+        if self.generation.as_deref() == Some(generation) {
+            return;
+        }
+        self.retire_execution();
+        if self.selection.recorded {
+            self.reset_market();
+        }
+        self.generation = Some(generation.into());
+        self.note = if self.manual.is_empty() {
+            "Choose an entry mode and load a recorded scenario or start a public market simulation."
+                .into()
+        } else {
+            "Runner changed. Previous paper orders and protection remain under manual management."
+                .into()
+        };
+    }
+
+    fn begin(&mut self, selection: Selection) -> R<()> {
+        if self.review.is_some() && self.selection == selection {
+            return Ok(());
+        }
+        self.retire_execution();
+        if selection.recorded
+            || self.selection.recorded
+            || self.selection.symbol != selection.symbol
+        {
+            self.reset_market();
+        }
+        if self.review.is_none() {
+            self.review = Some(selection.calculation()?);
+        }
+        self.selection = selection;
+        self.note = "Loading closed 4H and 15m candles.".into();
+        Ok(())
+    }
+
+    fn decide(
+        &mut self,
+        clock: i64,
+        old_15m: Option<i64>,
+        book: Option<Book>,
+        problem: Option<&str>,
+    ) -> R<()> {
+        if let Some(problem) = problem {
+            self.gap = true;
+            self.sweep = None;
+            self.watch = None;
+            self.note = format!("New entry blocked · {problem}. Existing paper orders use fresh quote observations.");
+            return Ok(());
+        }
+        if self.ladder.is_some() {
+            return Ok(());
+        }
+        if self
+            .manual
+            .iter()
+            .any(|previous| previous.symbol == self.selection.symbol)
+        {
+            self.note = "New entry blocked · Previous paper orders or position on this contract are under manual management.".into();
+            return Ok(());
+        }
+        let review = self.review.as_ref().ok_or("Paper lane not initialized")?;
+        let candle = review
+            .closed_candle(ACTIVE)
+            .ok_or("Missing closed 15m candle")?;
+        let timely = !self.gap && old_15m.is_some_and(|open| open + BAR == candle.0);
+        if old_15m.is_some_and(|open| open != candle.0) && !timely {
+            self.sweep = None;
+            self.watch = None;
+        }
+        self.gap = false;
+        if let Some(zone) = &self.watch {
+            if timely && zone.known_ms <= candle.0 && self.selection.mode == Mode::ConfirmedRetest {
+                let (extreme, side) = if zone.buy {
+                    (candle.3, -1.0)
+                } else {
+                    (candle.2, 1.0)
+                };
+                if side * (extreme - zone.far) > 0.0 && self.sweep.is_none() {
+                    self.sweep = Some(Sweep {
+                        breached_at: candle.0 + BAR,
+                        extreme,
+                        reclaimed_at: None,
+                    });
+                }
+                if let Some(sweep) = &mut self.sweep {
+                    if sweep.reclaimed_at.is_none() {
+                        if side * (extreme - sweep.extreme) > 0.0 {
+                            sweep.extreme = extreme;
+                        }
+                        if side * (candle.4 - zone.line) < 0.0 {
+                            sweep.reclaimed_at = Some(candle.0 + BAR);
+                        }
+                    }
+                }
+            }
+        }
+        if self.watch.is_none() {
+            self.watch = review.entry_zone(clock, book.map_or(candle.4, Book::midpoint));
+        }
+        let Some(zone) = self.watch.clone() else {
+            self.note = "Waiting for a known, unswept 4H zone with usable depth.".into();
+            return Ok(());
+        };
+        let (edge, reference) = match self.selection.mode {
+            Mode::FirstSweep => (zone.far, book.map_or(candle.4, Book::midpoint)),
+            Mode::ConfirmedRetest => {
+                let Some(sweep) = &self.sweep else {
+                    self.note =
+                        "Waiting for a 15m sweep beyond the far edge of the tracked 4H zone."
+                            .into();
+                    return Ok(());
+                };
+                if sweep.reclaimed_at.is_none() {
+                    self.note = "4H boundary swept · Waiting for the first 15m close back through the 4H line.".into();
+                    return Ok(());
+                }
+                (sweep.extreme, candle.4)
+            }
+        };
+        let Some(book) = book else {
+            self.note = "New entry blocked · Fresh paper bid and ask are unavailable.".into();
+            return Ok(());
+        };
+        let Some(target) = review.ladder_target(zone.buy, reference, clock) else {
+            self.note =
+                "New entry blocked · No eligible unused opposite 15m zone for a fixed target."
+                    .into();
+            return Ok(());
+        };
+        let tick = self
+            .tick
+            .ok_or("Contract price and quantity precision are unavailable")?;
+        match Ladder::place(Activation {
+            mode: self.selection.mode,
+            zone,
+            edge,
+            target,
+            tick,
+            budget: self.selection.budget,
+            book,
+        }) {
+            Ok(ladder) => {
+                self.note = match self.selection.mode {
+                    Mode::FirstSweep => "Placed three paper limits in the known 4H zone before any reclaim.",
+                    Mode::ConfirmedRetest => "The 15m reclaim confirmed · Placed three paper limits for a subsequent retest.",
+                }.into();
+                self.ladder = Some(ladder);
+            }
+            Err(reason) => self.note = format!("New entry blocked · {reason}."),
+        }
+        Ok(())
+    }
+}
+
+fn at(time: i64) -> String {
+    let second = time.div_euclid(1000).rem_euclid(86400);
+    format!(
+        "{:02}:{:02}:{:02} UTC",
+        second / 3600,
+        second / 60 % 60,
+        second % 60
+    )
+}
+
+fn close_label(review: Option<&Review>, frame: &str, span: i64) -> String {
+    review
+        .and_then(|review| review.closed_candle(frame))
+        .map_or_else(|| "Waiting for history".into(), |bar| at(bar.0 + span))
+}
+
+fn view(state: &State, known: bool) -> Value {
+    let selection = &state.selection;
+    let review = state.review.as_ref();
+    let mut message = format!(
+        "{} · {}\n{}",
+        selection.symbol,
+        selection.mode.label(),
+        state.note
+    );
+    if !known {
+        message.push_str("\nPaper changes are paused until the executor generation is available.");
+    }
+    let mut details = format!("Closed 4H snapshot: {}\nClosed 15m snapshot: {}\nSimulated public bid/ask fills. One shared risk budget across the three entries.",
+        close_label(review,ZONES,16*BAR),close_label(review,ACTIVE,BAR));
+    if let Some(zone) = state
+        .ladder
+        .as_ref()
+        .map(|plan| &plan.zone)
+        .or(state.watch.as_ref())
+    {
+        message.push_str(&format!(
+            "\n4H {} line {:.8} · far boundary {:.8}",
+            if zone.buy { "Sellside" } else { "Buyside" },
+            zone.line,
+            zone.far
+        ));
+        details.push_str(&format!(
+            "\n4H line geometry known at {}.",
+            at(zone.known_ms)
+        ));
+    }
+    if let Some(sweep) = &state.sweep {
+        details.push_str(&format!(
+            "\n15m sweep confirmed at {} · extreme {:.8}",
+            at(sweep.breached_at),
+            sweep.extreme
+        ));
+        if let Some(reclaimed) = sweep.reclaimed_at {
+            details.push_str(&format!(
+                "\nFirst 15m reclaim of the 4H line: {}",
+                at(reclaimed)
+            ));
+        }
+    }
+    let mut rows = Vec::new();
+    if let Some(ladder) = &state.ladder {
+        let filled = ladder.filled();
+        let working = ladder.end.is_none();
+        let quantity = ladder.quantity(filled);
+        let all: u64 = ladder.legs.iter().map(|leg| leg.units).sum();
+        let status = if let Some(end) = &ladder.end {
+            end.price.map_or_else(
+                || end.reason.clone(),
+                |price| {
+                    format!(
+                        "Closed by {} · Simulated exit {:.8} · Closed quantity {:.8}",
+                        end.reason,
+                        price,
+                        ladder.quantity(end.closed_units)
+                    )
+                },
+            )
+        } else if filled == 0 {
+            "Three limit orders working".into()
+        } else if filled < all {
+            "Partially filled".into()
+        } else {
+            "Fully filled".into()
+        };
+        message.push_str(&format!("\n{status}\nFixed 15m TP {:.8} · SL {:.8}\nFilled {:.8} of {:.8} · Protected quantity {:.8}",
+            ladder.target.price,ladder.stop,quantity,ladder.quantity(all),if working { quantity } else {0.0}));
+        if let Some(price) = ladder.average_entry {
+            details.push_str(&format!("\nAverage simulated entry {:.8}", price));
+        }
+        details.push_str(&format!("\nPlan activated at {} · Depth edge {:.8} · Shared risk {:.8} / {:.8} USDT\n15m target geometry known at {}.",
+            at(ladder.activated_at),ladder.depth_edge,ladder.reserved_risk,ladder.risk_budget,at(ladder.target.zone_first_known_ms)));
+        if let Some(end) = &ladder.end {
+            details.push_str(&format!("\nClosed or invalidated at {}. Unfilled remnants are cancelled inside this simulation.",at(end.at)));
+        }
+        for (index, leg) in ladder.legs.iter().enumerate() {
+            let depth = ["20%", "50%", "80%"][index];
+            let status = if leg.filled == leg.units {
+                "Filled"
+            } else if !working && leg.filled > 0 {
+                "Partial · remainder cancelled"
+            } else if !working {
+                "Cancelled"
+            } else if leg.filled > 0 {
+                "Partial"
+            } else {
+                "Working"
+            };
+            rows.push(json!([
+                depth,
+                format!("{:.8}", leg.price),
+                format!("{:.8}", ladder.quantity(leg.units)),
+                format!("{:.8}", ladder.quantity(leg.filled)),
+                status
+            ]));
+        }
+    } else {
+        message.push_str("\nPaper orders: 0");
+    }
+    for previous in &state.manual {
+        if let Some(ladder) = &previous.ladder {
+            details.push_str(&format!(
+                "\nPrevious {} · Manual management · {:.8} filled · SL {:.8} · TP {:.8}",
+                previous.symbol,
+                ladder.quantity(ladder.filled()),
+                ladder.stop,
+                ladder.target.price
+            ));
+            for leg in &ladder.legs {
+                details.push_str(&format!(
+                    "\nPrevious limit {:.8} · {:.8} of {:.8} filled",
+                    leg.price,
+                    ladder.quantity(leg.filled),
+                    ladder.quantity(leg.units)
+                ));
+            }
+        } else if let Some(legacy) = &previous.legacy {
+            details.push_str(&format!(
+                "\nPrevious {} · Manual management · {:.8} filled · SL {:.8} · TP {:.8}",
+                previous.symbol, legacy.filled, legacy.stop, legacy.target
+            ));
+        }
+    }
+    if !state.manual.is_empty() {
+        message.push_str(&format!(
+            "\nPrevious assignments under manual management: {}",
+            state.manual.len()
+        ));
+    }
+
+    let mut actions = Vec::new();
+    if known {
+        actions.push(json!({"id":"load_ladder_demo","label":"Load recorded BTC 4H/15m scenario"}));
+        actions.push(json!({"id":"start_ladder_market","label":"Start public paper review","host":"workspace.authorize"}));
+        if state.review.is_some() && (!selection.recorded || state.step < 5) {
+            actions.push(if selection.recorded {
+                json!({"id":"advance_ladder_demo","label":"Replay next observation","settings":false})
+            } else {
+                json!({"id":"refresh_ladder_market","label":"Refresh market and paper orders","host":"workspace.authorize","settings":false})
+            });
+        }
+    }
+    json!({
+        "title":"Jack Ventura Paper",
+        "summary":if selection.recorded { "Simulation only · Recorded synthetic 4H/15m data" } else { "Simulation only · Public BingX market data" },
+        "message":message,"details":details,"details_title":"Paper calculation and execution",
+        "actions":actions,"access":market_access(),
+        "fields":[{"id":"symbol","type":"text","label":"BingX contract","value":selection.symbol},
+            {"id":"mode","type":"choice","label":"Entry mode","value":selection.mode.label(),"source":{"action":"ladder_modes"}},
+            {"id":"risk_budget","type":"text","label":"Shared paper risk (USDT)","value":selection.budget}],
+        "columns":["Depth","Limit price","Quantity","Filled","Status"],"rows":rows
+    })
+}
+
+fn modes() -> Value {
+    json!({"title":"Choose entry mode","message":"Choose pre-positioned limits or wait for a confirmed 15m reclaim of the 4H line.",
+        "details":"","options":[Mode::FirstSweep.label(),Mode::ConfirmedRetest.label()],"fields":[],"actions":[],"columns":[],"rows":[]})
+}
+
+fn run(raw: &[u8]) -> R<PackageOutput> {
+    if raw.len() > INPUT_LIMIT {
+        return Err("Paper invocation exceeds its limit".into());
+    }
+    let input: Invocation = serde_json::from_slice(raw).map_err(|_| "Invalid paper invocation")?;
+    if input.api_version != 2
+        || input.schema_version != 1
+        || input.plugin_id != ID
+        || input.host_method != "workspace"
+    {
+        return Err("Paper requires its own Capsule workspace".into());
+    }
+    let generation = input
+        .execution
+        .as_ref()
+        .and_then(super::super::runner_generation);
+    if input.action == "ladder_modes" {
+        return Ok(PackageOutput {
+            state: input
+                .state
+                .map(ToOwned::to_owned)
+                .unwrap_or(to_raw_value(&Value::Null).unwrap()),
+            context: to_raw_value(&Value::Null).unwrap(),
+            view: modes(),
+            requests: Vec::new(),
+        });
+    }
+    let mut state = State::read(input.state)?;
+    let result_action = input.action == feed::CONTINUATION;
+    if !result_action {
+        if let Some(generation) = generation {
+            state.bind(generation);
+        }
+    }
+
+    let reading = match input.action.as_str() {
+        "open" | "present" => None,
+        "load_ladder_demo" | "start_ladder_market" => {
+            let generation =
+                generation.ok_or("Executor generation unavailable; paper is read-only")?;
+            let recorded = input.action == "load_ladder_demo";
+            let selection = Selection::read(input.settings.as_ref(), &state.selection, recorded)?;
+            // Explicitly loading a finished recording starts a new simulation.
+            if recorded
+                && state.selection == selection
+                && state
+                    .ladder
+                    .as_ref()
+                    .is_some_and(|ladder| ladder.end.is_some())
+            {
+                state.retire_execution();
+                state.reset_market();
+            }
+            state.begin(selection)?;
+            state.revision += 1;
+            Some(feed::Read::begin(&state, generation))
+        }
+        "advance_ladder_demo" | "refresh_ladder_market" => {
+            let generation =
+                generation.ok_or("Executor generation unavailable; paper is read-only")?;
+            if state.review.is_none()
+                || state.selection.recorded != (input.action == "advance_ladder_demo")
+            {
+                return Err("Choose a paper market and entry mode first".into());
+            }
+            if state.selection.recorded {
+                if state.step >= 5 {
+                    return Err("This recorded scenario is complete".into());
+                }
+                state.step += 1;
+            }
+            state.revision += 1;
+            Some(feed::Read::begin(&state, generation))
+        }
+        feed::CONTINUATION => {
+            let context = input.context.ok_or("Missing paper continuation")?;
+            let mut read: feed::Read =
+                serde_json::from_str(context.get()).map_err(|_| "Invalid paper continuation")?;
+            if generation != Some(read.generation.as_str())
+                || state.generation.as_deref() != generation
+                || read.revision != state.revision
+            {
+                return Err("Paper continuation belongs to a previous assignment".into());
+            }
+            let result = input.result.as_ref().ok_or("Missing paper response")?;
+            if read.receive(&mut state, result)? {
+                Some(read)
+            } else {
+                None
+            }
+        }
+        _ => return Err("Unsupported paper workspace action".into()),
+    };
+    let requests = reading
+        .as_ref()
+        .map(|read| read.request(&state))
+        .transpose()?
+        .into_iter()
+        .collect();
+    let rendered = view(&state, generation.is_some());
+    let state = to_raw_value(&state).map_err(|_| "Cannot persist paper state")?;
+    let context = to_raw_value(&reading).map_err(|_| "Cannot persist paper continuation")?;
+    if state.get().len() > 32 * 1024 || context.get().len() > 16 * 1024 {
+        return Err(
+            "Paper calculation or manual assignments exceed available workspace storage".into(),
+        );
+    }
+    Ok(PackageOutput {
+        state,
+        context,
+        view: rendered,
+        requests,
+    })
+}
+
+pub(crate) fn evaluate(input: &[u8]) -> Vec<u8> {
+    let envelope = match run(input) {
+        Ok(result) => PackageEnvelope {
+            schema_version: 1,
+            status: "executed",
+            result: Some(result),
+            error_code: None,
+            error_message: None,
+        },
+        Err(message) => PackageEnvelope {
+            schema_version: 1,
+            status: "rejected",
+            result: None,
+            error_code: Some("invalid_args"),
+            error_message: Some(message),
+        },
+    };
+    serde_json::to_vec(&envelope).unwrap_or_default()
+}
