@@ -68,6 +68,7 @@ def bind_catalog_artifacts(catalog: dict, dist_dir: Path, release_tag: str) -> N
     entries = catalog.get("entries")
     if not isinstance(entries, list) or not entries:
         fail("catalog entries must be a non-empty list")
+    release_entries = [entry for entry in entries if entry.get("channel") != "test"]
 
     artifacts_by_plugin_id = {}
     for artifact_path in sorted(dist_dir.glob("*.zip")):
@@ -90,11 +91,13 @@ def bind_catalog_artifacts(catalog: dict, dist_dir: Path, release_tag: str) -> N
             hashlib.sha256(artifact_path.read_bytes()).hexdigest(),
         )
 
-    expected_plugin_ids = {str(entry.get("plugin_id", "")).strip() for entry in entries}
+    expected_plugin_ids = {
+        str(entry.get("plugin_id", "")).strip() for entry in release_entries
+    }
     if set(artifacts_by_plugin_id) != expected_plugin_ids:
         fail("artifact plugin ids do not exactly match catalog entries")
 
-    for entry in entries:
+    for entry in release_entries:
         plugin_id = str(entry["plugin_id"]).strip()
         artifact_path, release_version, digest = artifacts_by_plugin_id[plugin_id]
         current_url = str(entry.get("download_url", "")).strip()
