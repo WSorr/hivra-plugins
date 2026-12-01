@@ -105,6 +105,12 @@ projected HTTP response and execution budget required for its full instrument
 catalog. The signed catalog pins the verified canonical release packages.
 Local ZIP installation remains a development path.
 
+Hivra test13 also offers a separate **Jack Ventura LIVE test** card for
+Jack 0.2.12. Discovery verifies its published ZIP against the signed digest.
+Catalog entries with `"channel": "test"` keep their published URL and digest
+when the default packages are rebound for a release. Remove the test card
+when its version becomes the default.
+
 - `hivra.contract.capsule-chat.v1`
 - `hivra.contract.moltbook-ambassador.v1` (bounded observation and deterministic
   assisted post/reply preparation; the package owns its service protocol and

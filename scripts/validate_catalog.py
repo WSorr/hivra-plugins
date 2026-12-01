@@ -11,6 +11,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
+from urllib.request import urlopen
 
 
 TRUSTED_ED25519_PUBLIC_KEYS = {
@@ -111,11 +112,22 @@ def validate_catalog(catalog: dict, expected_release_tag: Optional[str] = None) 
             fail("signature_hex must be 64-byte hex")
 
     seen_ids: set[str] = set()
+    seen_packages: set[tuple[str, ...]] = set()
     for entry in entries:
         entry_id = str(entry.get("id", "")).strip()
         if not entry_id or entry_id in seen_ids:
             fail(f"invalid or duplicate entry id: {entry_id!r}")
         seen_ids.add(entry_id)
+        package = tuple(
+            str(entry.get(field, "")).strip().lower()
+            for field in ("plugin_id", "version", "package_kind")
+        )
+        if all(package) and package in seen_packages:
+            fail(f"{entry_id}: duplicate plugin version and package kind")
+        seen_packages.add(package)
+        channel = entry.get("channel", "default")
+        if channel not in {"default", "test"}:
+            fail(f"{entry_id}: unknown release channel {channel!r}")
 
         digest = str(entry.get("sha256_hex", "")).strip().lower()
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -129,7 +141,7 @@ def validate_catalog(catalog: dict, expected_release_tag: Optional[str] = None) 
             fail(f"{entry_id}: latest release URLs are forbidden")
         if not re.search(r"/releases/download/[^/]+/[^/]+$", parsed.path):
             fail(f"{entry_id}: download_url must pin a release tag")
-        if expected_release_tag is not None:
+        if expected_release_tag is not None and channel != "test":
             release_tag = parsed.path.split("/releases/download/", 1)[1].split("/", 1)[0]
             if release_tag != expected_release_tag:
                 fail(
@@ -195,7 +207,27 @@ def _read_canonical_artifact(artifact_path: Path) -> tuple[dict, str, str, str]:
     )
 
 
-def validate_dist(catalog: dict, dist_dir: Path, check_digests: bool = True) -> None:
+def _read_published_test_artifact(entry: dict, artifact_name: str):
+    with tempfile.TemporaryDirectory(prefix="hivra_catalog_test_zip_") as tmp:
+        path = Path(tmp) / artifact_name
+        try:
+            with urlopen(entry["download_url"], timeout=30) as response:
+                max_bytes = 32 * 1024 * 1024
+                payload = response.read(max_bytes + 1)
+                if len(payload) > max_bytes:
+                    fail(f"{entry['id']}: published test package exceeds 32 MiB")
+                path.write_bytes(payload)
+        except OSError as error:
+            fail(f"{entry['id']}: could not download published test package: {error}")
+        return _read_canonical_artifact(path)
+
+
+def validate_dist(
+    catalog: dict,
+    dist_dir: Path,
+    check_digests: bool = True,
+    include_published_tests: bool = False,
+) -> None:
     if not check_digests:
         artifacts = sorted(dist_dir.glob("*.zip"))
         if not artifacts:
@@ -221,11 +253,13 @@ def validate_dist(catalog: dict, dist_dir: Path, check_digests: bool = True) -> 
     for entry in catalog["entries"]:
         artifact_name = Path(urlparse(entry["download_url"]).path).name
         artifact_path = dist_dir / artifact_name
-        if not artifact_path.is_file():
+        if artifact_path.is_file():
+            artifact = _read_canonical_artifact(artifact_path)
+        elif include_published_tests and entry.get("channel") == "test":
+            artifact = _read_published_test_artifact(entry, artifact_name)
+        else:
             fail(f"{entry['id']}: missing built artifact {artifact_name}")
-        manifest, actual_digest, manifest_digest, wasm_digest = _read_canonical_artifact(
-            artifact_path
-        )
+        manifest, actual_digest, manifest_digest, wasm_digest = artifact
         if manifest.get("plugin_id") != entry.get("plugin_id"):
             fail(f"{entry['id']}: artifact plugin_id does not match catalog")
         if manifest.get("release_version") != entry.get("version"):
@@ -256,7 +290,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--expected-release-tag",
-        help="Require every catalog URL to use this release tag.",
+        help="Require default packages to use this tag and verify pinned test packages.",
     )
     args = parser.parse_args()
 
@@ -277,6 +311,7 @@ def main() -> None:
             catalog,
             args.dist_dir,
             check_digests=not args.allow_unbound_artifacts,
+            include_published_tests=args.expected_release_tag is not None,
         )
         print("catalog artifact digest validation passed")
     print(f"catalog validation passed: {len(catalog['entries'])} entries")
