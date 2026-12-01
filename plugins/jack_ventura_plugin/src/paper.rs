@@ -15,6 +15,8 @@ const WEEK_MS: i64 = 7 * DAY_MS;
 // The first Monday after the Unix epoch is 1970-01-05 00:00 UTC.
 const MONDAY_MS: i64 = 4 * DAY_MS;
 pub(crate) const SIGNAL_TIMEFRAMES: [&str; 3] = ["5m", "15m", "30m"];
+#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+pub(crate) const LADDER_TARGET_FRAMES: [&str; 5] = ["15m", "30m", "1h", "4h", "1d"];
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -695,8 +697,34 @@ impl Review {
         reference: f64,
         known: i64,
     ) -> Option<PaperTarget> {
-        let frame = self.frames.get("15m")?;
-        opposite_target(frame, "15m", buy, reference, known)
+        LADDER_TARGET_FRAMES.into_iter().find_map(|timeframe| {
+            let frame = self.frames.get(timeframe)?;
+            if !self.frame_is_current(timeframe, known) {
+                return None;
+            }
+            opposite_target(frame, timeframe, buy, reference, known)
+        })
+    }
+
+    #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+    pub(crate) fn enable_ladder_target_frames(&mut self) {
+        self.compact_ladder_observations();
+        for timeframe in LADDER_TARGET_FRAMES {
+            if !self.frames.contains_key(timeframe) {
+                self.frames.insert(timeframe.into(), ReviewFrame::default());
+                self.config.context_timeframes.push(timeframe.into());
+            }
+        }
+    }
+
+    #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+    pub(crate) fn compact_ladder_observations(&mut self) {
+        // The ladder reads the last candle and zone geometry. Signal volume
+        // windows are unused, and the swing and ATR state live separately.
+        if let Some(frame) = self.frames.get_mut(&self.config.signal_timeframe) {
+            let older = frame.bars.len().saturating_sub(1);
+            frame.bars.drain(..older);
+        }
     }
 
     pub fn new(config: Configuration) -> Result<Self> {

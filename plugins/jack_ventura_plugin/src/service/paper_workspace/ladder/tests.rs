@@ -7,11 +7,27 @@ pub(super) fn call(
     result: Value,
     generation: char,
 ) -> Value {
+    call_with_execution(
+        action,
+        previous,
+        settings,
+        result,
+        json!({"runner_generation":generation.to_string().repeat(64)}),
+    )
+}
+
+fn call_with_execution(
+    action: &str,
+    previous: &Value,
+    settings: Value,
+    result: Value,
+    execution: Value,
+) -> Value {
     serde_json::from_slice(&evaluate(&serde_json::to_vec(&json!({
         "api_version":2, "schema_version":1, "plugin_id":ID,"host_method":"workspace",
         "action":action,"state":previous["state"],"context":previous["context"],"settings":settings,
         "result":result,"observed_at_ms":1_795_824_000_000_i64,
-        "execution":{"runner_generation":generation.to_string().repeat(64)}
+        "execution":execution
     })).unwrap())).unwrap()
 }
 
@@ -40,10 +56,14 @@ pub(super) fn replay(action: &str, previous: &Value, settings: Value) -> Value {
 }
 
 fn load(mode: Mode) -> Value {
+    load_scenario(mode, Scenario::Priority)
+}
+
+pub(super) fn load_scenario(mode: Mode, scenario: Scenario) -> Value {
     replay(
         "load_ladder_demo",
         &Value::Null,
-        json!({"mode":mode.label(),"risk_budget":"3"}),
+        json!({"mode":mode.label(),"risk_budget":"3","scenario":scenario.label()}),
     )
 }
 
@@ -66,6 +86,8 @@ fn first_sweep_waits_for_an_intrabar_crossing_and_deduplicates_the_quote() {
         .unwrap()
         .contains("Paper orders: 0"));
     let active_open = initial.review.unwrap().closed_candle(ACTIVE).unwrap().0;
+    let another_target = &opened["state"]["review"]["frames"]["30m"]["buyside"];
+    assert!(!another_target.as_array().unwrap().is_empty());
 
     let crossed = next(&opened);
     let placed = state(&crossed);
@@ -111,6 +133,84 @@ fn first_sweep_waits_for_an_intrabar_crossing_and_deduplicates_the_quote() {
         .as_str()
         .unwrap()
         .contains("Cancelled"));
+}
+
+#[test]
+fn first_sweep_uses_thirty_minutes_with_no_fifteen_minute_snapshot() {
+    let opened = load_scenario(Mode::FirstSweep, Scenario::ThirtyMinutes);
+    assert!(state(&opened)
+        .review
+        .unwrap()
+        .closed_candle(ACTIVE)
+        .is_none());
+    assert!(state(&opened).ladder.is_none());
+    let crossed = next(&opened);
+    assert!(state(&crossed)
+        .review
+        .unwrap()
+        .closed_candle(ACTIVE)
+        .is_none());
+    let ladder = state(&crossed)
+        .ladder
+        .expect(crossed["view"]["message"].as_str().unwrap());
+    assert_eq!(ladder.target.timeframe, "30m");
+    assert_eq!(ladder.target.price, 111.0);
+    assert_eq!(ladder.activated_at.rem_euclid(BAR), 15_500);
+    assert_eq!(ladder.filled(), 0);
+    assert_eq!(crossed["view"]["rows"].as_array().unwrap().len(), 3);
+    assert!(crossed["view"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Fixed 30m TP 111"));
+    let repeated = next(&crossed);
+    assert_eq!(crossed["state"]["ladder"], repeated["state"]["ladder"]);
+}
+
+#[test]
+fn daily_target_is_fixed_when_a_higher_priority_snapshot_recovers() {
+    let opened = load_scenario(Mode::FirstSweep, Scenario::Daily);
+    let crossed = next(&opened);
+    let ladder = state(&crossed)
+        .ladder
+        .expect(crossed["view"]["message"].as_str().unwrap());
+    assert_eq!(ladder.target.timeframe, "1d");
+    assert_eq!(ladder.target.price, 113.0);
+    assert!(crossed["view"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Fixed 1D TP 113"));
+    let after_recovery = next(&next(&crossed));
+    let recovered = state(&after_recovery);
+    let review = recovered.review.unwrap();
+    assert!(review.frame_is_current(ACTIVE, recovered.market_clock.unwrap()));
+    assert_eq!(
+        review
+            .ladder_target(true, 99.0, recovered.market_clock.unwrap())
+            .unwrap()
+            .timeframe,
+        "15m"
+    );
+    assert_eq!(recovered.ladder.unwrap().target, ladder.target);
+    assert_eq!(
+        state(&next(&after_recovery)).ladder.unwrap().target,
+        ladder.target
+    );
+}
+
+#[test]
+fn unready_or_missing_targets_block_with_a_reason_and_never_chase() {
+    let mut opened = load_scenario(Mode::FirstSweep, Scenario::Daily);
+    let review = &mut opened["state"]["review"]["frames"]["1d"];
+    // Keep an otherwise eligible but stale target in the persisted snapshot.
+    review["calculation"]["last_open"] =
+        json!(review["calculation"]["last_open"].as_i64().unwrap() - 86_400_000);
+    let crossed = next(&opened);
+    assert!(state(&crossed).ladder.is_none());
+    assert!(crossed["view"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("No eligible unused opposite zone in current 15m, 30m, 1H, 4H or 1D snapshots."));
+    assert!(state(&next(&crossed)).ladder.is_none());
 }
 
 #[test]
@@ -203,7 +303,7 @@ fn first_sweep_does_not_chase_a_crossing_that_passed_its_first_limit() {
 
 #[test]
 fn retest_requires_the_four_hour_boundary_and_a_new_retest_quote() {
-    let initial = load(Mode::ConfirmedRetest);
+    let initial = load_scenario(Mode::ConfirmedRetest, Scenario::ThirtyMinutes);
     assert!(state(&initial).ladder.is_none(), "{}", initial["view"]);
     let swept = next(&initial);
     let before = state(&swept);
@@ -218,7 +318,9 @@ fn retest_requires_the_four_hour_boundary_and_a_new_retest_quote() {
     assert_eq!(sweep.extreme, 97.8);
     assert_eq!(ladder.depth_edge, 97.8);
     assert!(ladder.stop < 97.8);
-    assert_eq!(ladder.target.price, 114.0);
+    // At the reclaim, 30m has just closed and its previous snapshot is stale.
+    assert_eq!(ladder.target.timeframe, "1h");
+    assert_eq!(ladder.target.price, 112.0);
     assert_eq!(ladder.filled(), 0);
     assert!(ladder.activated_at >= sweep.reclaimed_at.unwrap());
     let partial = next(&reclaim);
@@ -282,20 +384,37 @@ fn replacement_and_restart_freeze_previous_exposure_and_discard_late_results() {
     );
     assert_eq!(late["status"], "rejected");
     assert!(late["result"].is_null());
-    let switched = passed(call(
+    let switched = passed(call_with_execution(
         "start_ladder_market",
         &partial,
         json!({"symbol":"ETH-USDT"}),
         Value::Null,
-        'a',
+        json!({"preparing_start":true,"runner_generation":"a".repeat(64)}),
     ));
     assert_eq!(
         switched["state"]["manual"][0]["ladder"],
         partial["state"]["ladder"]
     );
     assert!(switched["state"]["ladder"].is_null());
-    assert_eq!(switched["requests"][0]["method"], "GET");
-    assert!(switched["requests"][0].get("credential").is_none());
+    assert_eq!(switched["requests"], json!([]));
+    assert_eq!(switched["view"]["schedule"]["access"], market_access());
+    let scheduled = passed(call_with_execution(
+        MARKET_CYCLE,
+        &switched,
+        Value::Null,
+        Value::Null,
+        json!({"running":true,"scope":switched["view"]["schedule"],"runner_generation":"a".repeat(64)}),
+    ));
+    assert_eq!(scheduled["requests"][0]["method"], "GET");
+    assert!(scheduled["requests"][0].get("credential").is_none());
+    let denied = call_with_execution(
+        MARKET_CYCLE,
+        &switched,
+        Value::Null,
+        Value::Null,
+        json!({"running":true,"scope":{"action":MARKET_CYCLE,"access":{"network":[{"methods":["POST"]}]}},"runner_generation":"a".repeat(64)}),
+    );
+    assert_eq!(denied["status"], "rejected");
     let reopened_again = passed(call("open", &reopened, Value::Null, Value::Null, 'b'));
     assert_eq!(reopened_again["state"], reopened["state"]);
 }

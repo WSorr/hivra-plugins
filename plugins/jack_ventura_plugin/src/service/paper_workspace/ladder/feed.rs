@@ -1,12 +1,12 @@
-use super::{Book, Mode, State, Tick, ACTIVE, BAR, R, ZONES};
+use super::{Book, Mode, Scenario, State, Tick, ACTIVE, BAR, R, ZONES};
 use crate::paper::{venue_time, CandlePage, Review, VENUE_CLOCK_URL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const FIRST: i64 = 1_795_824_000_000;
-const FOUR_HOURS: i64 = 16 * BAR;
 const FIRST_SWEEP_CROSSING_MS: i64 = 15_000;
 const RECORDED: &str = "recorded";
+const BACKGROUND: [&str; 4] = [ACTIVE, "30m", "1h", "1d"];
 pub(super) const CONTINUATION: &str = "ladder_result";
 
 #[derive(Serialize, Deserialize)]
@@ -17,6 +17,7 @@ enum Stage {
     Listing,
     Wait,
     Page(CandlePage),
+    TargetPage(CandlePage),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,6 +72,9 @@ impl Read {
             Stage::Book => ("book", review.book_url()),
             Stage::Listing => ("listing", review.contract_url()),
             Stage::Page(page) => ("history", page.public_url(&state.selection.symbol)?),
+            Stage::TargetPage(page) => {
+                ("target-history", page.public_url(&state.selection.symbol)?)
+            }
             Stage::Wait => {
                 return Ok(
                     json!({"kind":"runtime.wait","id":"wait","continuation":CONTINUATION,"milliseconds":self.wait_ms}),
@@ -95,7 +99,12 @@ impl Read {
             .review
             .as_ref()
             .ok_or("Paper calculation unavailable")?;
-        while self.lane_index < 2 {
+        let required = if state.selection.mode == Mode::ConfirmedRetest {
+            2
+        } else {
+            1
+        };
+        while self.lane_index < required {
             let frame = self.step_frame();
             if !review.frame_is_current(frame, self.clock) {
                 let lane = review.lane(frame)?;
@@ -111,7 +120,41 @@ impl Read {
             self.lane_index += 1;
         }
         let problem = (!self.problems.is_empty()).then(|| self.problems.join(" · "));
+        let had_ladder = state.ladder.is_some();
         state.decide(self.clock, self.old_15m, self.book, problem.as_deref())?;
+        if !had_ladder && state.ladder.is_some() {
+            // Return the newly placed ladder without an optional history continuation.
+            return Ok(false);
+        }
+        self.maintain_targets(state)
+    }
+
+    fn maintain_targets(&mut self, state: &mut State) -> R<bool> {
+        let review = state
+            .review
+            .as_ref()
+            .ok_or("Paper calculation unavailable")?;
+        for _ in BACKGROUND {
+            let index = state.maintenance_index % BACKGROUND.len();
+            let frame = BACKGROUND[index];
+            state.maintenance_index = (index + 1) % BACKGROUND.len();
+            if frame == ACTIVE && state.selection.mode == Mode::ConfirmedRetest
+                || state.selection.recorded
+                    && !(state.step >= 3
+                        || state.step == 0 && state.selection.scenario.has_initial_frame(frame))
+                || review.frame_is_current(frame, self.clock)
+            {
+                continue;
+            }
+            let lane = review.lane(frame)?;
+            if let Some(page) = lane.workspace_page(self.clock)? {
+                if state.selection.recorded {
+                    state.maintenance_index = index;
+                }
+                self.stage = Stage::TargetPage(page);
+                return Ok(true);
+            }
+        }
         Ok(false)
     }
 
@@ -260,10 +303,30 @@ impl Read {
                     self.lane_index += 1;
                     return self.next_lane(state);
                 }
+                lane.compact_ladder_observations();
                 self.retries = 0;
                 self.wait_ms = 1200;
                 self.stage = Stage::Wait;
                 Ok(true)
+            }
+            Stage::TargetPage(page) => {
+                let review = state
+                    .review
+                    .as_mut()
+                    .ok_or("Paper calculation unavailable")?;
+                let mut lane = review.lane(&page.timeframe)?;
+                let staged = Self::result(result, "target-history")
+                    .and_then(|raw| lane.stage_workspace_page(self.clock, page, &raw));
+                if staged.is_ok() {
+                    lane.compact_ladder_observations();
+                    review.merge_lane(lane, self.clock)?;
+                    // Recorded runs warm deterministically. Public runs yield after one page
+                    // and continue on the next scheduled cycle, including on an error.
+                    if state.selection.recorded {
+                        return self.maintain_targets(state);
+                    }
+                }
+                Ok(false)
             }
         }
     }
@@ -311,20 +374,26 @@ impl Read {
                 )
             }
             Stage::Wait => json!({"id":"wait"}),
-            Stage::Page(page) => {
-                let rows = recorded_page(page, state.selection.mode)?;
-                response("history", json!(rows))
+            Stage::Page(page) | Stage::TargetPage(page) => {
+                let rows = recorded_page(
+                    page,
+                    state.selection.mode,
+                    state.selection.scenario,
+                    state.step,
+                )?;
+                let id = if matches!(self.stage, Stage::Page(_)) {
+                    "history"
+                } else {
+                    "target-history"
+                };
+                response(id, json!(rows))
             }
         })
     }
 }
 
-fn recorded_page(page: &CandlePage, mode: Mode) -> R<Vec<Value>> {
-    let span = match page.timeframe.as_str() {
-        ZONES => FOUR_HOURS,
-        ACTIVE => BAR,
-        _ => return Err("Unknown recorded timeframe".into()),
-    };
+fn recorded_page(page: &CandlePage, mode: Mode, scenario: Scenario, step: u8) -> R<Vec<Value>> {
+    let span = crate::duration(&page.timeframe)?;
     Ok((0..page.limit)
         .map(|i| {
             let open = page.start_ms + i * span;
@@ -334,10 +403,19 @@ fn recorded_page(page: &CandlePage, mode: Mode) -> R<Vec<Value>> {
                 (ZONES, -38, _) => (105.0, 106.0, 100.3, 105.0),
                 (ZONES, -18, _) => (105.0, 106.0, 100.2, 105.0),
                 (ZONES, -48 | -28, _) => (105.0, 108.0, 104.0, 105.0),
-                (ACTIVE, -58, _) => (105.0, 114.0, 104.0, 105.0),
-                (ACTIVE, -38, _) => (105.0, 114.3, 104.0, 105.0),
-                (ACTIVE, -18, _) => (105.0, 114.2, 104.0, 105.0),
-                (ACTIVE, -48 | -28, _) => (105.0, 106.0, 101.5, 105.0),
+                (ZONES, -2, _) if scenario == Scenario::Daily => (105.0, 112.0, 104.0, 105.0),
+                (ACTIVE, -58 | -38 | -18, _) if scenario == Scenario::Priority || step >= 3 => {
+                    (105.0, recorded_high(offset, 114.0), 104.0, 105.0)
+                }
+                ("30m" | "1h" | "1d", -58 | -38 | -18, _) => {
+                    let line = match page.timeframe.as_str() {
+                        "30m" => 111.0,
+                        "1h" => 112.0,
+                        _ => 113.0,
+                    };
+                    (105.0, recorded_high(offset, line), 104.0, 105.0)
+                }
+                (ACTIVE | "30m" | "1h" | "1d", -48 | -28, _) => (105.0, 106.0, 101.5, 105.0),
                 (ACTIVE, 0, Mode::FirstSweep) => (105.0, 106.0, 99.43, 99.44),
                 (ACTIVE, 1, Mode::FirstSweep) => (99.44, 115.05, 99.43, 115.0),
                 (ACTIVE, 0, Mode::ConfirmedRetest) => (105.0, 106.0, 97.8, 98.65),
@@ -351,15 +429,23 @@ fn recorded_page(page: &CandlePage, mode: Mode) -> R<Vec<Value>> {
         .collect())
 }
 
+fn recorded_high(offset: i64, line: f64) -> f64 {
+    line + match offset {
+        -38 => 0.3,
+        -18 => 0.2,
+        _ => 0.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::paper_workspace::ladder::tests::replay;
+    use crate::service::paper_workspace::ladder::tests::{load_scenario, replay};
 
-    fn fixture_pass(state: &mut State, missing: Option<&str>) -> (usize, usize) {
+    fn fixture_pass(state: &mut State, missing: Option<&str>) -> Vec<String> {
         state.selection.recorded = false;
         let mut read = Read::begin(state, &"a".repeat(64));
-        let (mut h4, mut m15) = (0, 0);
+        let mut pages = Vec::new();
         let mut injected = false;
         for _ in 0..180 {
             let request = read.request(state).unwrap();
@@ -368,12 +454,8 @@ mod tests {
                     || (request["method"] == "GET" && request["credential"].is_null())
             );
             let mut answer = read.recorded(state).unwrap();
-            if let Stage::Page(page) = &read.stage {
-                if page.timeframe == ZONES {
-                    h4 += 1;
-                } else {
-                    m15 += 1;
-                }
+            if let Stage::Page(page) | Stage::TargetPage(page) = &read.stage {
+                pages.push(page.timeframe.clone());
                 if !injected && missing == Some(page.timeframe.as_str()) {
                     let mut body: Value =
                         serde_json::from_str(answer["body"].as_str().unwrap()).unwrap();
@@ -384,7 +466,7 @@ mod tests {
             }
             if !read.receive(state, &answer).unwrap() {
                 assert_eq!(injected, missing.is_some());
-                return (h4, m15);
+                return pages;
             }
         }
         panic!("Fixture public history pass did not finish")
@@ -394,10 +476,11 @@ mod tests {
     fn four_hour_gap_blocks_entry_without_preventing_fifteen_minute_progress() {
         let mut state = State::default();
         state.bind(&"a".repeat(64));
+        state.selection.mode = Mode::ConfirmedRetest;
         state.begin(state.selection.clone()).unwrap();
-        let (h4, m15) = fixture_pass(&mut state, Some(ZONES));
-        assert_eq!(h4, 1);
-        assert!(m15 > 0);
+        let pages = fixture_pass(&mut state, Some(ZONES));
+        assert_eq!(pages.iter().filter(|frame| *frame == ZONES).count(), 1);
+        assert!(pages.iter().any(|frame| frame == ACTIVE));
         assert!(state.ladder.is_none());
         assert!(state.note.contains("4h closed history unavailable"));
         assert!(state
@@ -419,13 +502,15 @@ mod tests {
         let working = replay(
             "load_ladder_demo",
             &Value::Null,
-            json!({"mode":"First Sweep"}),
+            json!({"mode":"Confirmed Retest"}),
         );
-        let crossed = replay("advance_ladder_demo", &working, Value::Null);
-        let mut state: State = serde_json::from_value(crossed["state"].clone()).unwrap();
+        let swept = replay("advance_ladder_demo", &working, Value::Null);
+        let reclaimed = replay("advance_ladder_demo", &swept, Value::Null);
+        let mut state: State = serde_json::from_value(reclaimed["state"].clone()).unwrap();
         state.step = 3;
-        let (h4, m15) = fixture_pass(&mut state, Some(ACTIVE));
-        assert_eq!((h4, m15), (0, 1));
+        let pages = fixture_pass(&mut state, Some(ACTIVE));
+        assert!(!pages.iter().any(|frame| frame == ZONES));
+        assert_eq!(pages.iter().filter(|frame| *frame == ACTIVE).count(), 1);
         assert!(state.note.contains("15m closed history unavailable"));
         let ladder = state.ladder.as_ref().unwrap();
         assert_eq!(ladder.quantity(ladder.filled()), 0.25);
@@ -439,5 +524,33 @@ mod tests {
             .unwrap()
             .closed_candle(ZONES)
             .is_some());
+    }
+
+    #[test]
+    fn first_sweep_does_not_issue_a_history_request_on_the_crossing() {
+        let opened = load_scenario(Mode::FirstSweep, Scenario::ThirtyMinutes);
+        let mut state: State = serde_json::from_value(opened["state"].clone()).unwrap();
+        state.step = 1;
+        // The next maintenance turn would fetch 15m history if the quote did not place.
+        state.maintenance_index = 0;
+        assert!(fixture_pass(&mut state, None).is_empty());
+        let ladder = state.ladder.as_ref().unwrap();
+        assert_eq!(ladder.target.timeframe, "30m");
+        assert_eq!(ladder.legs.len(), 3);
+        assert_eq!(ladder.filled(), 0);
+    }
+
+    #[test]
+    fn optional_history_is_bounded_and_a_failed_frame_does_not_hold_the_next_cycle() {
+        let opened = load_scenario(Mode::FirstSweep, Scenario::Daily);
+        let mut state: State = serde_json::from_value(opened["state"].clone()).unwrap();
+        state.maintenance_index = 0;
+        assert_eq!(fixture_pass(&mut state, Some(ACTIVE)), [ACTIVE]);
+        assert_eq!(fixture_pass(&mut state, None), ["30m"]);
+        let review = state.review.as_ref().unwrap();
+        assert!(review.closed_candle(ACTIVE).is_none());
+        assert!(review.closed_candle("30m").is_some());
+        assert!(!review.frame_is_current("30m", FIRST));
+        assert!(review.frame_is_current("1d", FIRST));
     }
 }
