@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 const FIRST: i64 = 1_795_824_000_000;
 const FOUR_HOURS: i64 = 16 * BAR;
+const FIRST_SWEEP_CROSSING_MS: i64 = 15_000;
 const RECORDED: &str = "recorded";
 pub(super) const CONTINUATION: &str = "ladder_result";
 
@@ -166,8 +167,7 @@ impl Read {
             .as_mut()
             .ok_or("Paper calculation unavailable")?;
         if review.assess_listing(raw, self.clock)? {
-            state.watch = None;
-            state.sweep = None;
+            state.clear_watch();
             state.gap = true;
             self.old_15m = None;
         }
@@ -269,31 +269,45 @@ impl Read {
     }
 
     fn recorded(&self, state: &State) -> R<Value> {
-        let close = FIRST + i64::from(state.step) * BAR;
+        let mode = state.selection.mode;
+        let offset = match (mode, state.step) {
+            (Mode::FirstSweep, 0) => 0,
+            (Mode::FirstSweep, 1) => FIRST_SWEEP_CROSSING_MS,
+            (Mode::FirstSweep, 2) => 2 * FIRST_SWEEP_CROSSING_MS,
+            (Mode::FirstSweep, step) => i64::from(step - 2) * BAR,
+            (Mode::ConfirmedRetest, step) => i64::from(step) * BAR,
+        };
+        let clock = FIRST + offset;
         let response = |id, data: Value| {
             json!({"id":id,"outcome":"response","status":200,
             "body":json!({"code":0,"data":data}).to_string()})
         };
         Ok(match &self.stage {
-            Stage::Clock => response("clock", json!({"serverTime":close})),
-            Stage::QuoteClock => response("quote-clock", json!({"serverTime":close+1000})),
+            Stage::Clock => response("clock", json!({"serverTime":clock})),
+            Stage::QuoteClock => response("quote-clock", json!({"serverTime":clock+1000})),
             Stage::Listing => response(
                 "listing",
                 json!([{"symbol":state.selection.symbol,
                 "launchTime":1_635_350_400_000_i64,"pricePrecision":2,"quantityPrecision":3}]),
             ),
             Stage::Book => {
-                let (bid, ask, size) = match (state.selection.mode, state.step) {
-                    (Mode::FirstSweep, 1) => (99.43, 99.44, 0.250),
-                    (Mode::FirstSweep, 2) | (Mode::ConfirmedRetest, 4) => (115.0, 115.02, 10.0),
+                let (bid, ask, size) = match (mode, state.step) {
+                    (Mode::FirstSweep, 1 | 2) => (99.84, 99.86, 10.0),
+                    (Mode::FirstSweep, 3) => (99.43, 99.44, 0.250),
+                    (Mode::FirstSweep, 4) | (Mode::ConfirmedRetest, 4) => (115.0, 115.02, 10.0),
                     (Mode::ConfirmedRetest, 1) => (98.64, 98.66, 10.0),
                     (Mode::ConfirmedRetest, 3) => (99.47, 99.48, 0.250),
                     _ => (104.97, 105.0, 10.0),
                 };
+                let quote_at = if (mode, state.step) == (Mode::FirstSweep, 2) {
+                    FIRST + FIRST_SWEEP_CROSSING_MS + 500
+                } else {
+                    clock + 500
+                };
                 response(
                     "book",
                     json!({"book_ticker":{"symbol":state.selection.symbol,
-                    "bid_price":bid, "ask_price":ask, "bid_qty":size, "ask_qty":size, "time":close+500}}),
+                    "bid_price":bid, "ask_price":ask, "bid_qty":size, "ask_qty":size, "time":quote_at}}),
                 )
             }
             Stage::Wait => json!({"id":"wait"}),
@@ -407,8 +421,9 @@ mod tests {
             &Value::Null,
             json!({"mode":"First Sweep"}),
         );
-        let mut state: State = serde_json::from_value(working["state"].clone()).unwrap();
-        state.step = 1;
+        let crossed = replay("advance_ladder_demo", &working, Value::Null);
+        let mut state: State = serde_json::from_value(crossed["state"].clone()).unwrap();
+        state.step = 3;
         let (h4, m15) = fixture_pass(&mut state, Some(ACTIVE));
         assert_eq!((h4, m15), (0, 1));
         assert!(state.note.contains("15m closed history unavailable"));

@@ -265,14 +265,24 @@ It runs on demand. Context reads at most one bounded page per action and
 neither delays nor authorizes a paper entry. The workspace shows the latest
 unfinished assignment retired to manual management.
 
-### Jack Ventura Paper 0.1.3
+### Jack Ventura Paper 0.1.4
 
 Build with `./scripts/build_plugin_zip.sh jack_ventura_plugin --paper` and import
-`dist/plugins/jack_ventura_paper-0.1.3.zip` from **Plugins → Add package** in
+`dist/plugins/jack_ventura_paper-0.1.4.zip` from **Plugins → Add package** in
 Hivra test13. In **Entry mode**, choose **First Sweep** or **Confirmed Retest**.
-Select **Load recorded BTC 4H/15m scenario**, then advance **Replay next
-observation** twice for First Sweep or four times for Confirmed Retest. Open
-**Paper calculation and execution** for activation times and remaining limits.
+Select **Load recorded BTC 4H/15m scenario**. In First Sweep, the workspace
+starts with zero orders. The first **Replay next observation** crosses the
+confirmed 4H line before the next 15m close and places three limits. The
+second repeats the same quote. The third and fourth simulate a partial fill
+and a take-profit exit. Confirmed Retest places its limits on the second
+observation, after the 15m reclaim, then uses the last two observations for
+execution and exit. Open **Paper calculation and execution** for activation
+times and remaining limits.
+
+First Sweep requires an observed outside quote followed by a quote inside
+the tracked 4H zone. A first quote inside the zone after startup, a missing
+quote, or a gap over 60 seconds cannot activate it. The quote that triggers
+placement does not fill the resulting limits.
 
 The recorded paths use synthetic closed candles and quotes through the same
 calculation and simulated execution as **Start public paper review** and

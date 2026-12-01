@@ -56,27 +56,47 @@ fn state(output: &Value) -> State {
 }
 
 #[test]
-fn first_sweep_places_before_reclaim_and_exits_only_the_partial_fill() {
+fn first_sweep_waits_for_an_intrabar_crossing_and_deduplicates_the_quote() {
     let opened = load(Mode::FirstSweep);
     let initial = state(&opened);
-    let ladder = initial
+    assert!(initial.ladder.is_none());
+    assert!(initial.first_sweep_quote.as_ref().unwrap().armed);
+    assert!(opened["view"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Paper orders: 0"));
+    let active_open = initial.review.unwrap().closed_candle(ACTIVE).unwrap().0;
+
+    let crossed = next(&opened);
+    let placed = state(&crossed);
+    let ladder = placed
         .ladder
-        .expect(opened["view"]["message"].as_str().unwrap());
+        .expect(crossed["view"]["message"].as_str().unwrap());
     assert!(ladder.zone.buy);
     assert_eq!(ladder.zone.line, 100.0);
     assert!(ladder.zone.known_ms < ladder.activated_at);
+    assert_eq!(
+        placed.review.unwrap().closed_candle(ACTIVE).unwrap().0,
+        active_open
+    );
+    assert!((active_open + BAR..active_open + 2 * BAR).contains(&ladder.activated_at));
     assert!(ladder.zone.far > ladder.stop);
     assert_eq!(ladder.depth_edge, ladder.zone.far);
     assert_eq!(ladder.target.timeframe, "15m");
     assert_eq!(ladder.target.price, 114.0);
     assert_eq!(ladder.filled(), 0);
-    assert!(initial.sweep.is_none());
+    assert!(placed.sweep.is_none());
+    assert_eq!(crossed["view"]["rows"].as_array().unwrap().len(), 3);
     assert!(ladder.reserved_risk <= ladder.risk_budget);
     assert!(ladder
         .legs
         .windows(2)
         .all(|pair| pair[0].price > pair[1].price));
-    let partial = next(&opened);
+    let duplicate = next(&crossed);
+    assert_eq!(crossed["state"]["ladder"], duplicate["state"]["ladder"]);
+    assert_eq!(crossed["view"]["rows"], duplicate["view"]["rows"]);
+
+    let partial = next(&duplicate);
     let part = state(&partial).ladder.unwrap();
     assert_eq!(part.quantity(part.filled()), 0.25, "legs={:?}", part.legs);
     assert!(part.legs[0].filled > 0 && part.legs[1].filled == 0 && part.legs[2].filled == 0);
@@ -91,6 +111,94 @@ fn first_sweep_places_before_reclaim_and_exits_only_the_partial_fill() {
         .as_str()
         .unwrap()
         .contains("Cancelled"));
+}
+
+#[test]
+fn first_sweep_rejects_an_inside_first_quote_or_gap_in_both_directions() {
+    for buy in [true, false] {
+        let zone = EntryZone {
+            buy,
+            line: 100.0,
+            far: if buy { 98.0 } else { 102.0 },
+            origin_ms: 0,
+            known_ms: 0,
+        };
+        let book = |at, price| Book {
+            at,
+            bid: if buy { price - 0.01 } else { price },
+            ask: if buy { price } else { price + 0.01 },
+            bid_qty: None,
+            ask_qty: None,
+        };
+        let mut state = State::default();
+        let outside = if buy { 101.0 } else { 99.0 };
+        let inside = if buy { 99.9 } else { 100.1 };
+        assert_eq!(
+            state.first_sweep_crossing(&zone, book(1, inside)),
+            Some(false)
+        );
+        assert_eq!(
+            state.first_sweep_crossing(&zone, book(2, outside)),
+            Some(false)
+        );
+        let after_gap = 2 + QUOTE_MAX_AGE + 1;
+        assert_eq!(
+            state.first_sweep_crossing(&zone, book(after_gap, inside)),
+            Some(false)
+        );
+        assert_eq!(
+            state.first_sweep_crossing(&zone, book(after_gap + 1, outside)),
+            Some(false)
+        );
+        assert_eq!(
+            state.first_sweep_crossing(&zone, book(after_gap + 2, zone.line)),
+            Some(false)
+        );
+        assert_eq!(
+            state.first_sweep_crossing(&zone, book(after_gap + 3, inside)),
+            Some(true)
+        );
+        assert_eq!(
+            state.first_sweep_crossing(&zone, book(after_gap + 3, inside)),
+            None
+        );
+        assert_eq!(
+            state.first_sweep_crossing(&zone, book(after_gap + 4, inside)),
+            Some(false)
+        );
+    }
+}
+
+#[test]
+fn first_sweep_does_not_chase_a_crossing_that_passed_its_first_limit() {
+    let mut state = state(&load(Mode::FirstSweep));
+    let previous_quote = state.first_sweep_quote.as_ref().unwrap().at;
+    let cursor = state
+        .review
+        .as_ref()
+        .unwrap()
+        .closed_candle(ACTIVE)
+        .unwrap()
+        .0;
+    let sample = |at, ask| Book {
+        at,
+        bid: ask - 0.02,
+        ask,
+        bid_qty: Some(10.0),
+        ask_qty: Some(10.0),
+    };
+    let crossed = sample(previous_quote + 1000, 99.5);
+    state
+        .decide(crossed.at, Some(cursor), Some(crossed), None)
+        .unwrap();
+    assert!(state.ladder.is_none());
+    assert!(state.note.contains("would cross the current quote"));
+
+    let still_inside = sample(previous_quote + 2000, 99.9);
+    state
+        .decide(still_inside.at, Some(cursor), Some(still_inside), None)
+        .unwrap();
+    assert!(state.ladder.is_none());
 }
 
 #[test]
@@ -123,8 +231,34 @@ fn retest_requires_the_four_hour_boundary_and_a_new_retest_quote() {
 }
 
 #[test]
+fn older_first_sweep_replay_is_retired_without_replaying_its_orders() {
+    let active = next(&load(Mode::FirstSweep));
+    let mut previous = active["state"].clone();
+    previous["paper_ladder_version"] = json!(1);
+    previous
+        .as_object_mut()
+        .unwrap()
+        .remove("first_sweep_quote");
+    let migrated = passed(call(
+        "open",
+        &json!({"state": previous}),
+        Value::Null,
+        Value::Null,
+        'a',
+    ));
+    assert_eq!(
+        migrated["state"]["manual"][0]["ladder"],
+        active["state"]["ladder"]
+    );
+    assert!(migrated["state"]["ladder"].is_null());
+    assert!(migrated["state"]["review"].is_null());
+    assert_eq!(migrated["state"]["step"], 0);
+}
+
+#[test]
 fn replacement_and_restart_freeze_previous_exposure_and_discard_late_results() {
-    let partial = next(&load(Mode::FirstSweep));
+    let crossed = next(&load(Mode::FirstSweep));
+    let partial = next(&next(&crossed));
     let pending = passed(call(
         "advance_ladder_demo",
         &partial,

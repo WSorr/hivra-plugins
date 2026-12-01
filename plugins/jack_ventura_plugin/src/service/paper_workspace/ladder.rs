@@ -13,8 +13,9 @@ mod tests;
 const ACTIVE: &str = "15m";
 const ZONES: &str = "4h";
 const BAR: i64 = 900_000;
+const QUOTE_MAX_AGE: i64 = 60_000;
 const DEMO_SYMBOL: &str = "BTC-USDT";
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum Mode {
@@ -131,7 +132,7 @@ struct Book {
 impl Book {
     fn read(raw: &Value, symbol: &str, clock: i64) -> Option<Self> {
         let at = quote_observed_at(raw, symbol)?;
-        if !(clock.saturating_sub(60_000)..=clock).contains(&at) {
+        if !(clock.saturating_sub(QUOTE_MAX_AGE)..=clock).contains(&at) {
             return None;
         }
         let ticker = &raw["data"]["book_ticker"];
@@ -151,6 +152,14 @@ impl Book {
 
     fn midpoint(self) -> f64 {
         (self.bid + self.ask) / 2.0
+    }
+
+    fn entry_price(self, buy: bool) -> f64 {
+        if buy {
+            self.ask
+        } else {
+            self.bid
+        }
     }
 
     fn crossed(self, buy: bool, price: f64) -> bool {
@@ -354,6 +363,12 @@ struct Sweep {
 }
 
 #[derive(Serialize, Deserialize)]
+struct FirstSweepQuote {
+    at: i64,
+    armed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Retired {
     symbol: String,
     #[serde(default)]
@@ -372,6 +387,8 @@ struct State {
     tick: Option<Tick>,
     watch: Option<EntryZone>,
     sweep: Option<Sweep>,
+    #[serde(default)]
+    first_sweep_quote: Option<FirstSweepQuote>,
     ladder: Option<Ladder>,
     manual: Vec<Retired>,
     step: u8,
@@ -383,7 +400,8 @@ impl Default for State {
     fn default() -> Self {
         Self {
             paper_ladder_version: SCHEMA, selection: Selection::default(), generation: None,
-            revision: 0, review: None, tick: None, watch: None, sweep: None, ladder: None,
+            revision: 0, review: None, tick: None, watch: None, sweep: None,
+            first_sweep_quote: None, ladder: None,
             manual: Vec::new(), step: 0, gap: false,
             note: "Choose an entry mode and load a recorded scenario or start a public market simulation.".into(),
         }
@@ -396,9 +414,19 @@ impl State {
             return Ok(Self::default());
         };
         let marker: Value = serde_json::from_str(raw.get()).map_err(|_| "Invalid paper state")?;
-        if marker["paper_ladder_version"] == SCHEMA {
-            return serde_json::from_str(raw.get())
-                .map_err(|_| "Invalid paper ladder state".into());
+        if matches!(marker["paper_ladder_version"].as_u64(), Some(1 | 2)) {
+            let mut state: Self =
+                serde_json::from_str(raw.get()).map_err(|_| "Invalid paper ladder state")?;
+            if state.paper_ladder_version != SCHEMA {
+                state.paper_ladder_version = SCHEMA;
+                if state.selection.recorded && state.selection.mode == Mode::FirstSweep {
+                    // This recording now has a different observation timeline.
+                    state.retire_execution();
+                    state.reset_market();
+                    state.note = "Load the updated First Sweep recording.".into();
+                }
+            }
+            return Ok(state);
         }
         let previous: Saved =
             serde_json::from_str(raw.get()).map_err(|_| "Unsupported paper state")?;
@@ -425,10 +453,15 @@ impl State {
                 legacy: None,
             });
         }
-        self.watch = None;
-        self.sweep = None;
+        self.clear_watch();
         self.gap = true;
         self.revision += 1;
+    }
+
+    fn clear_watch(&mut self) {
+        self.watch = None;
+        self.sweep = None;
+        self.first_sweep_quote = None;
     }
 
     fn reset_market(&mut self) {
@@ -474,6 +507,28 @@ impl State {
         Ok(())
     }
 
+    fn first_sweep_crossing(&mut self, zone: &EntryZone, book: Book) -> Option<bool> {
+        let previous = self.first_sweep_quote.as_ref();
+        if previous.is_some_and(|sample| book.at <= sample.at) {
+            return None;
+        }
+        let from_outside = previous.is_some_and(|sample| {
+            sample.armed && book.at.saturating_sub(sample.at) <= QUOTE_MAX_AGE
+        });
+        // Use the executable side consistently for both samples of the crossing.
+        let price = book.entry_price(zone.buy);
+        let penetration = if zone.buy {
+            zone.line - price
+        } else {
+            price - zone.line
+        };
+        self.first_sweep_quote = Some(FirstSweepQuote {
+            at: book.at,
+            armed: penetration < 0.0 || (penetration == 0.0 && from_outside),
+        });
+        Some(penetration > 0.0 && from_outside)
+    }
+
     fn decide(
         &mut self,
         clock: i64,
@@ -483,8 +538,7 @@ impl State {
     ) -> R<()> {
         if let Some(problem) = problem {
             self.gap = true;
-            self.sweep = None;
-            self.watch = None;
+            self.clear_watch();
             self.note = format!("New entry blocked · {problem}. Existing paper orders use fresh quote observations.");
             return Ok(());
         }
@@ -502,11 +556,11 @@ impl State {
         let review = self.review.as_ref().ok_or("Paper lane not initialized")?;
         let candle = review
             .closed_candle(ACTIVE)
-            .ok_or("Missing closed 15m candle")?;
+            .ok_or("Missing closed 15m candle")?
+            .clone();
         let timely = !self.gap && old_15m.is_some_and(|open| open + BAR == candle.0);
         if old_15m.is_some_and(|open| open != candle.0) && !timely {
-            self.sweep = None;
-            self.watch = None;
+            self.clear_watch();
         }
         self.gap = false;
         if let Some(zone) = &self.watch {
@@ -536,14 +590,37 @@ impl State {
             }
         }
         if self.watch.is_none() {
-            self.watch = review.entry_zone(clock, book.map_or(candle.4, Book::midpoint));
+            self.watch = self
+                .review
+                .as_ref()
+                .and_then(|review| review.entry_zone(clock, book.map_or(candle.4, Book::midpoint)));
         }
         let Some(zone) = self.watch.clone() else {
             self.note = "Waiting for a known, unswept 4H zone with usable depth.".into();
             return Ok(());
         };
-        let (edge, reference) = match self.selection.mode {
-            Mode::FirstSweep => (zone.far, book.map_or(candle.4, Book::midpoint)),
+        let (edge, reference, known) = match self.selection.mode {
+            Mode::FirstSweep => {
+                let Some(book) = book else {
+                    self.first_sweep_quote = None;
+                    self.note =
+                        "New entry blocked · Fresh paper bid and ask are unavailable.".into();
+                    return Ok(());
+                };
+                if book.at < (candle.0 + BAR).max(zone.known_ms) {
+                    self.first_sweep_quote = None;
+                    self.note = "Waiting for a quote after the latest confirmed candles.".into();
+                    return Ok(());
+                }
+                match self.first_sweep_crossing(&zone, book) {
+                    None => return Ok(()),
+                    Some(false) => {
+                        self.note = "Waiting for a fresh quote outside the 4H line followed by a quote inside the zone.".into();
+                        return Ok(());
+                    }
+                    Some(true) => (zone.far, book.midpoint(), book.at),
+                }
+            }
             Mode::ConfirmedRetest => {
                 let Some(sweep) = &self.sweep else {
                     self.note =
@@ -555,14 +632,18 @@ impl State {
                     self.note = "4H boundary swept · Waiting for the first 15m close back through the 4H line.".into();
                     return Ok(());
                 }
-                (sweep.extreme, candle.4)
+                (sweep.extreme, candle.4, clock)
             }
         };
         let Some(book) = book else {
             self.note = "New entry blocked · Fresh paper bid and ask are unavailable.".into();
             return Ok(());
         };
-        let Some(target) = review.ladder_target(zone.buy, reference, clock) else {
+        let Some(target) = self
+            .review
+            .as_ref()
+            .and_then(|review| review.ladder_target(zone.buy, reference, known))
+        else {
             self.note =
                 "New entry blocked · No eligible unused opposite 15m zone for a fixed target."
                     .into();
@@ -582,9 +663,15 @@ impl State {
         }) {
             Ok(ladder) => {
                 self.note = match self.selection.mode {
-                    Mode::FirstSweep => "Placed three paper limits in the known 4H zone before any reclaim.",
-                    Mode::ConfirmedRetest => "The 15m reclaim confirmed · Placed three paper limits for a subsequent retest.",
-                }.into();
+                    Mode::FirstSweep => format!(
+                        "First observed crossing into the 4H zone at {} · {} {:.8} · Placed three paper limits.",
+                        at(book.at),
+                        if ladder.zone.buy { "ask" } else { "bid" },
+                        book.entry_price(ladder.zone.buy),
+                    ),
+                    Mode::ConfirmedRetest =>
+                        "The 15m reclaim confirmed · Placed three paper limits for a subsequent retest.".into(),
+                };
                 self.ladder = Some(ladder);
             }
             Err(reason) => self.note = format!("New entry blocked · {reason}."),
@@ -768,7 +855,7 @@ fn view(state: &State, known: bool) -> Value {
 }
 
 fn modes() -> Value {
-    json!({"title":"Choose entry mode","message":"Choose pre-positioned limits or wait for a confirmed 15m reclaim of the 4H line.",
+    json!({"title":"Choose entry mode","message":"Place limits on the first observed crossing of the 4H line or wait for a confirmed 15m reclaim.",
         "details":"","options":[Mode::FirstSweep.label(),Mode::ConfirmedRetest.label()],"fields":[],"actions":[],"columns":[],"rows":[]})
 }
 
