@@ -5,6 +5,9 @@ edition = "2021"
 license.workspace = true
 publish = false
 
+[features]
+paper-workspace = []
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

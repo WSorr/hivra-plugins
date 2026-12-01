@@ -1,3 +1,4 @@
+pub mod paper;
 mod service;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -292,6 +293,36 @@ impl Frame {
     }
 
     fn process(&mut self, bar: Candle, settings: &Settings, duration: i64, form_levels: bool) {
+        self.advance_swings(
+            &bar,
+            settings.detection_length,
+            |frame, direction, price| {
+                if form_levels {
+                    if let Some(atr) = frame.atr {
+                        frame.cluster(
+                            direction,
+                            price,
+                            atr * settings.margin / 10.0,
+                            bar.0 + duration,
+                        );
+                    }
+                }
+            },
+        );
+        for level in &mut self.buy {
+            level.observe(&bar, 1);
+        }
+        for level in &mut self.sell {
+            level.observe(&bar, -1);
+        }
+    }
+
+    fn advance_swings(
+        &mut self,
+        bar: &Candle,
+        length: usize,
+        mut on_pivot: impl FnMut(&mut Self, i8, f64),
+    ) {
         let tr = match self.bars.last() {
             Some(previous) => (bar.2 - bar.3)
                 .max((bar.2 - previous.4).abs())
@@ -307,7 +338,6 @@ impl Frame {
             }
         };
         self.bars.push(bar.clone());
-        let length = settings.detection_length;
         if self.bars.len() >= length + 2 {
             let pivot = self.bars[self.bars.len() - 2].clone();
             let left = &self.bars[self.bars.len() - length - 2..self.bars.len() - 2];
@@ -343,23 +373,8 @@ impl Frame {
                         self.swings.truncate(50);
                     }
                 }
-                if form_levels {
-                    if let Some(atr) = self.atr {
-                        self.cluster(
-                            direction,
-                            price,
-                            atr * settings.margin / 10.0,
-                            bar.0 + duration,
-                        );
-                    }
-                }
+                on_pivot(self, direction, price);
             }
-        }
-        for level in &mut self.buy {
-            level.observe(&bar, 1);
-        }
-        for level in &mut self.sell {
-            level.observe(&bar, -1);
         }
         self.last_open = Some(bar.0);
         if self.bars.len() > length + 1 {
@@ -367,7 +382,7 @@ impl Frame {
         }
     }
 
-    fn cluster(&mut self, direction: i8, pivot: f64, width: f64, known: i64) {
+    fn cluster_geometry(&self, direction: i8, pivot: f64, width: f64, known: i64) -> Option<Level> {
         let mut matches = Vec::new();
         for point in &self.swings {
             if point.direction != direction {
@@ -383,7 +398,7 @@ impl Frame {
             }
         }
         if matches.len() < 3 {
-            return;
+            return None;
         }
         let last = matches.last().unwrap();
         let origin = last.time;
@@ -397,6 +412,29 @@ impl Frame {
             .map(|m| m.price)
             .fold(f64::INFINITY, f64::min);
         let center = (highest + lowest) / 2.0;
+        Some(Level {
+            origin,
+            first_known: known,
+            price,
+            top: center + width,
+            bottom: center - width,
+            touched: false,
+            zone_checked: true,
+            consumed: false,
+        })
+    }
+
+    fn cluster(&mut self, direction: i8, pivot: f64, width: f64, known: i64) {
+        let Some(geometry) = self.cluster_geometry(direction, pivot, width, known) else {
+            return;
+        };
+        let Level {
+            origin,
+            price,
+            top,
+            bottom,
+            ..
+        } = geometry;
         let previous = self
             .rebuild_levels
             .as_deref()
@@ -411,15 +449,12 @@ impl Frame {
         };
         if let Some(index) = levels.iter().position(|l| l.origin == origin) {
             let mut level = levels.remove(index);
-            if !level.touched
-                && !level.consumed
-                && (level.top != center + width || level.bottom != center - width)
-            {
+            if !level.touched && !level.consumed && (level.top != top || level.bottom != bottom) {
                 level.zone_checked = false;
             }
             level.price = price;
-            level.top = center + width;
-            level.bottom = center - width;
+            level.top = top;
+            level.bottom = bottom;
             if let Some(old) = previous {
                 level.touched |= old.touched;
                 level.consumed |= old.consumed;
@@ -429,14 +464,9 @@ impl Frame {
             levels.insert(
                 0,
                 Level {
-                    origin,
-                    first_known: known,
-                    price,
-                    top: center + width,
-                    bottom: center - width,
                     touched: previous.is_some_and(|old| old.touched),
-                    zone_checked: true,
                     consumed: previous.is_some_and(|old| old.consumed),
+                    ..geometry
                 },
             );
             levels.truncate(3);
@@ -1475,8 +1505,6 @@ fn evaluate_state(input: Input<'_>, mut state: State) -> Result<Output<'_>, Stri
                     .filter(|e| e.attempted)
                     .ok_or("No attempted entry")?;
                 requests.push(entry.lifecycle_request());
-                state.request_market(&mut requests);
-                resume_action = Some("exit_ready");
             }
         }
         "validate_entry" => {
@@ -2810,7 +2838,11 @@ pub unsafe extern "C" fn hivra_evaluate_v1(ptr: u32, len: u32) -> u64 {
     if ptr == 0 || len == 0 || len as usize > INPUT_LIMIT {
         return 0;
     }
-    let bytes = evaluate_json(std::slice::from_raw_parts(ptr as *const u8, len as usize));
+    let input = std::slice::from_raw_parts(ptr as *const u8, len as usize);
+    #[cfg(feature = "paper-workspace")]
+    let bytes = service::paper_workspace::evaluate(input);
+    #[cfg(not(feature = "paper-workspace"))]
+    let bytes = evaluate_json(input);
     if bytes.len() > 128 * 1024 {
         return 0;
     }
@@ -2960,7 +2992,7 @@ mod tests {
     }
 
     #[test]
-    fn returning_to_all_preserves_a_minute_order_and_requests_its_original_frame() {
+    fn returning_to_all_preserves_the_original_minute_order() {
         let mut state = managed_pending_state(100_000_000);
         add_minute_frame(&mut state, 100_000_000);
         state.entry.as_mut().unwrap().plan.timeframe = "1m".into();
@@ -2976,8 +3008,8 @@ mod tests {
         assert_eq!(out["status"], "executed", "{out}");
         assert_eq!(out["result"]["state"]["entry"]["plan"], plan);
         let requests = out["result"]["requests"].as_array().unwrap();
-        assert_eq!(requests.len(), 8);
-        assert_eq!(requests.last().unwrap()["timeframe"], "1m");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["plan"]["timeframe"], "1m");
         let reopened = invoke("present", out["result"]["state"].clone(), Value::Null);
         assert_eq!(reopened["status"], "executed", "{reopened}");
         assert_eq!(reopened["result"]["state"]["entry"]["plan"], plan);
@@ -3095,16 +3127,9 @@ mod tests {
                 scope
             );
             let requests = out["result"]["requests"].as_array().unwrap();
-            assert_eq!(requests.len(), if scope != "all" { 3 } else { 7 });
+            assert_eq!(requests.len(), 1);
             assert_eq!(requests[0]["kind"], "order.snapshot.read");
             assert_eq!(requests[0]["plan"], plan);
-            assert!(requests[1..]
-                .iter()
-                .all(|r| r["kind"] == "market.candles.read"));
-            if scope != "all" {
-                assert_eq!(requests[1]["timeframe"], "30m");
-                assert_eq!(requests[2]["timeframe"], scope);
-            }
             saved = out["result"]["state"].clone();
             let reopened = invoke_at("open", saved.clone(), Value::Null, now);
             assert_eq!(reopened["result"]["state"], saved);
@@ -4448,7 +4473,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_refresh_streams_all_frames_without_changing_plan_and_recovers_after_interruption() {
+    fn pending_order_refresh_preserves_the_plan_and_candle_recovery_remains_separate() {
         let now = 1_800_000_123_456;
         let state = managed_pending_state(now);
         let plan = serde_json::to_value(&state.entry.as_ref().unwrap().plan).unwrap();
@@ -4460,16 +4485,14 @@ mod tests {
         );
         assert_eq!(out["status"], "executed", "{out}");
         let requests = out["result"]["requests"].as_array().unwrap();
-        assert_eq!(requests.len(), 7);
+        assert_eq!(requests.len(), 1);
         assert_eq!(requests[0]["kind"], "order.snapshot.read");
         assert_eq!(requests[0]["plan"], plan);
-        assert_eq!(out["result"]["resume_action"], "exit_ready");
-        for ((tf, _), r) in TIMEFRAMES.iter().zip(&requests[1..]) {
-            assert_eq!(r["kind"], "market.candles.read");
-            assert_eq!(r["timeframe"], *tf);
-            assert_eq!(r["symbol"], "BTC-USDT");
-        }
-        let mut state = out["result"]["state"].clone();
+        assert!(out["result"]["resume_action"].is_null());
+        let mut separate_market: State =
+            serde_json::from_value(out["result"]["state"].clone()).unwrap();
+        separate_market.request_market(&mut Vec::new());
+        let mut state = json!(separate_market);
         for (tf, span) in TIMEFRAMES {
             let end = now - now % span - span;
             let quote = json!({"symbol":"BTC-USDT", "timeframe":tf,
@@ -5881,12 +5904,13 @@ mod tests {
         let entry = serde_json::to_value(&saved.entry).unwrap();
         let index = bars.len() - 2;
         bars[index].4 += 0.25;
-        let retry = invoke_at(
-            "refresh_order",
-            serde_json::to_value(saved).unwrap(),
-            Value::Null,
-            now,
-        );
+        let account = saved.account.as_ref().unwrap();
+        let raw = json!({"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
+            "action":"cycle","state":saved,"observed_at_ms":now,
+            "execution":{"account_id":account.account_id,"symbol":account.symbol,"allow_new_entries":true}});
+        let retry: Value =
+            serde_json::from_slice(&evaluate_engine_json(&serde_json::to_vec(&raw).unwrap()))
+                .unwrap();
         assert_eq!(retry["status"], "executed", "{retry}");
         assert_eq!(retry["result"]["state"]["entry"], entry);
         let requests = retry["result"]["requests"].as_array().unwrap();

@@ -1,10 +1,12 @@
 //! Package-owned service protocol and workflow. The host sees only capability
 //! requests and opaque checkpoints; no service DTO crosses into host policy.
 use super::*;
+#[cfg(all(feature = "paper-workspace", any(test, target_arch = "wasm32")))]
+pub(super) mod paper_workspace;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-const ORIGIN: &str = "https://open-api.bingx.com";
+pub(super) const ORIGIN: &str = "https://open-api.bingx.com";
 const UID: &str = "/openApi/account/v1/uid";
 const ORDER: &str = "/openApi/swap/v2/trade/order";
 const POSITIONS: &str = "/openApi/swap/v2/user/positions";
@@ -13,10 +15,10 @@ const FILLS: &str = "/openApi/swap/v2/trade/allFillOrders";
 const OPEN: &str = "/openApi/swap/v2/trade/openOrders";
 const LEVERAGE: &str = "/openApi/swap/v2/trade/leverage";
 const MODE: &str = "/openApi/swap/v1/positionSide/dual";
-const CONTRACT: &str = "/openApi/swap/v2/quote/contracts";
+pub(super) const CONTRACT: &str = "/openApi/swap/v2/quote/contracts";
 const BALANCE: &str = "/openApi/swap/v3/user/balance";
 const CANDLE_PAGE: i64 = 96;
-const CANDLES: &str = "/openApi/swap/v3/quote/klines";
+pub(super) const CANDLES: &str = "/openApi/swap/v3/quote/klines";
 
 type R<T> = Result<T, String>;
 
@@ -39,6 +41,27 @@ struct Checkpoint {
     // are reacquired on open/refresh and never become host-owned account truth.
     #[serde(default)]
     last_trade: Option<Value>,
+    #[serde(default)]
+    runner_generation: Option<String>,
+    #[serde(default)]
+    assignment_revision: u64,
+    #[serde(default)]
+    awaiting_runner: bool,
+    #[serde(default)]
+    manual_orders: Vec<ManualOrder>,
+    #[serde(default)]
+    blocked_symbols: BTreeSet<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ManualOrder {
+    symbol: String,
+    order_id: Option<String>,
+    client_id: String,
+    position_id: Option<String>,
+    exit_order_id: Option<String>,
+    exit_client_id: Option<String>,
+    delivery_unknown: bool,
 }
 
 impl Default for Checkpoint {
@@ -49,7 +72,84 @@ impl Default for Checkpoint {
             intents: BTreeMap::new(),
             new_entries: true,
             last_trade: None,
+            runner_generation: None,
+            assignment_revision: 0,
+            awaiting_runner: false,
+            manual_orders: Vec::new(),
+            blocked_symbols: BTreeSet::new(),
         }
+    }
+}
+
+impl Checkpoint {
+    fn retire_assignment(&mut self) -> R<()> {
+        self.assignment_revision = self
+            .assignment_revision
+            .checked_add(1)
+            .ok_or("Assignment revision exhausted")?;
+        self.runner_generation = None;
+        self.awaiting_runner = false;
+        self.new_entries = false;
+        self.engine.complete = false;
+        self.engine.retired_before_ms = 0;
+        // Order authority and the candle cache have separate lifetimes.
+        let retired = self.engine.entry.take().into_iter().chain(
+            std::mem::take(&mut self.engine.parked)
+                .into_iter()
+                .filter_map(|p| p.entry),
+        );
+        let mut manual = Vec::new();
+        for entry in retired.filter(|e| e.attempted && !e.not_sent()) {
+            let plan = json!(entry.plan);
+            let request_id = entry_id(&plan);
+            let delivery_unknown = entry
+                .evidence
+                .as_ref()
+                .is_some_and(|e| e.status == "unknown")
+                || (entry.evidence.is_none() && self.intents.contains_key(&request_id));
+            let exit = entry.profit_exit.as_ref().filter(|e| e.attempted);
+            let exit_client_id = exit.map(|e| {
+                e.evidence
+                    .as_ref()
+                    .map(|e| e.client_order_id.clone())
+                    .unwrap_or_else(|| client_id(self, &json!(e.plan), true))
+            });
+            let exit_unknown = exit.is_some_and(|e| {
+                e.evidence.as_ref().is_some_and(|e| e.status == "unknown")
+                    || (e.evidence.is_none()
+                        && exit_client_id
+                            .as_ref()
+                            .is_some_and(|id| self.intents.contains_key(&format!("exit:{id}"))))
+            });
+            if delivery_unknown || exit_unknown {
+                self.blocked_symbols.insert(entry.plan.symbol.clone());
+            }
+            manual.push(ManualOrder {
+                symbol: entry.plan.symbol,
+                order_id: entry.evidence.as_ref().and_then(|e| e.order_id.clone()),
+                client_id: entry
+                    .evidence
+                    .as_ref()
+                    .map(|e| e.client_order_id.clone())
+                    .unwrap_or_else(|| request_id[..40].into()),
+                position_id: entry
+                    .observed_position_id
+                    .or_else(|| entry.position.map(|p| p.position_id)),
+                exit_order_id: exit
+                    .and_then(|e| e.evidence.as_ref())
+                    .and_then(|e| e.order_id.clone()),
+                exit_client_id,
+                delivery_unknown: delivery_unknown || exit_unknown,
+            });
+        }
+        if !manual.is_empty() {
+            self.manual_orders = manual;
+        }
+        Ok(())
+    }
+
+    fn owns(&self, generation: Option<&str>) -> bool {
+        generation.is_some() && self.runner_generation.as_deref() == generation
     }
 }
 
@@ -93,13 +193,17 @@ struct Work {
     orders_view: bool,
     #[serde(default)]
     trade_result: Value,
+    #[serde(default)]
+    runner_generation: Option<String>,
+    #[serde(default)]
+    assignment_revision: u64,
 }
 
-fn hash(value: &Value) -> String {
+pub(super) fn hash(value: &Value) -> String {
     format!("{:x}", Sha256::digest(serde_json::to_vec(value).unwrap()))
 }
 
-fn number(value: &Value) -> R<f64> {
+pub(super) fn number(value: &Value) -> R<f64> {
     let n = value
         .as_f64()
         .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
@@ -116,6 +220,15 @@ fn text(value: &Value) -> R<String> {
         _ => Err("Missing service identity".into()),
     }
 }
+pub(super) fn contract_launch(raw: &Value, symbol: &str, now: i64) -> R<i64> {
+    let contracts = raw.as_array().ok_or("Missing contract launch evidence")?;
+    let mut matching = contracts.iter().filter(|row| row["symbol"] == symbol);
+    let launch = matching.next().and_then(|row| row["launchTime"].as_i64());
+    launch
+        .filter(|t| *t > 0 && *t <= now && matching.next().is_none())
+        .ok_or_else(|| "Missing or ambiguous contract launch evidence".into())
+}
+
 fn account_id(uid: &str) -> String {
     format!(
         "{:x}",
@@ -245,7 +358,8 @@ fn engine(
         .map(|account| ExecutionProjection {
             account_id: account.account_id.clone(),
             symbol: c.engine.settings.symbol.clone(),
-            allow_new_entries: c.new_entries,
+            allow_new_entries: c.new_entries
+                && !c.blocked_symbols.contains(&c.engine.settings.symbol),
         });
     let previous_entry = if action == "lifecycle" {
         c.engine.entry.clone()
@@ -911,6 +1025,35 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
         field["source"] = json!({"action":"timeframes"});
         field.as_object_mut().unwrap().remove("advanced");
     }
+    if !c.manual_orders.is_empty() {
+        let manual = c
+            .manual_orders
+            .iter()
+            .map(|order| {
+                let orders = format!(
+                    "{} entry {} · position {} · take-profit {}",
+                    order.symbol,
+                    order.order_id.as_deref().unwrap_or(&order.client_id),
+                    order.position_id.as_deref().unwrap_or("unconfirmed"),
+                    order
+                        .exit_order_id
+                        .as_deref()
+                        .or(order.exit_client_id.as_deref())
+                        .unwrap_or("unconfirmed")
+                );
+                if order.delivery_unknown {
+                    format!("{orders} · prior delivery unconfirmed")
+                } else {
+                    orders
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        view["details"] = json!(format!(
+            "{}\n\nPrevious assignment · manual management\n{manual}",
+            view["details"].as_str().unwrap_or_default()
+        ));
+    }
     Ok(view)
 }
 
@@ -1131,43 +1274,42 @@ fn open_orders(raw: &Value, symbol: &Value) -> R<Value> {
 
 fn bars(raw: &Value) -> R<Vec<Value>> {
     let rows = raw.as_array().ok_or("Invalid candle response")?;
-    let mut out = Vec::new();
-    for r in rows {
-        let fields = if let Some(a) = r.as_array() {
-            if a.len() < 5 {
-                return Err("Incomplete candle".into());
-            }
-            a[..5].to_vec()
-        } else {
-            vec![
-                r["time"].clone(),
-                r["open"].clone(),
-                r["high"].clone(),
-                r["low"].clone(),
-                r["close"].clone(),
-            ]
-        };
-        let time = number(&fields[0])?;
-        if time.fract() != 0.0 {
-            return Err("Invalid candle time".into());
-        }
-        let bar = json!([
-            time as i64,
-            number(&fields[1])?,
-            number(&fields[2])?,
-            number(&fields[3])?,
-            number(&fields[4])?
-        ]);
-        serde_json::from_value::<Candle>(bar.clone())
-            .map_err(|_| "Invalid candle")?
-            .validate()?;
-        out.push(bar);
-    }
-    out.sort_by_key(|r| r[0].as_i64().unwrap());
-    if out.windows(2).any(|b| b[0][0] == b[1][0]) {
+    let mut out = rows.iter().map(candle).collect::<R<Vec<_>>>()?;
+    out.sort_by_key(|row| row.0);
+    if out.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err("Duplicate candle".into());
     }
-    Ok(out)
+    Ok(out.into_iter().map(|bar| json!(bar)).collect())
+}
+
+pub(super) fn candle(row: &Value) -> R<Candle> {
+    let (time, open, high, low, close) = if let Some(fields) = row.as_array() {
+        if fields.len() < 5 {
+            return Err("Incomplete candle".into());
+        }
+        (&fields[0], &fields[1], &fields[2], &fields[3], &fields[4])
+    } else {
+        (
+            &row["time"],
+            &row["open"],
+            &row["high"],
+            &row["low"],
+            &row["close"],
+        )
+    };
+    let time = number(time)?;
+    if time.fract() != 0.0 || time >= i64::MAX as f64 {
+        return Err("Invalid candle time".into());
+    }
+    let bar = Candle(
+        time as i64,
+        number(open)?,
+        number(high)?,
+        number(low)?,
+        number(close)?,
+    );
+    bar.validate()?;
+    Ok(bar)
 }
 
 fn contiguous_candle_rows(rows: &[Value], first: i64, span: i64) -> bool {
@@ -1563,19 +1705,8 @@ fn receive(c: &mut Checkpoint, w: &mut Work, result: &Value, now: i64) -> R<()> 
         let span = duration(j["timeframe"].as_str().unwrap())?;
         let current = at - at % span;
         if j["stage"] == "history_contract" {
-            let contracts = raw.as_array().ok_or("Missing contract launch evidence")?;
-            let matches: Vec<_> = contracts
-                .iter()
-                .filter(|r| r["symbol"] == j["symbol"])
-                .collect();
-            let launch = if matches.len() == 1 {
-                matches[0]["launchTime"]
-                    .as_i64()
-                    .filter(|t| *t > 0 && *t <= at)
-            } else {
-                None
-            }
-            .ok_or("Missing or ambiguous contract launch evidence")?;
+            let symbol = j["symbol"].as_str().ok_or("Missing contract symbol")?;
+            let launch = contract_launch(&raw, symbol, at)?;
             let first = launch - launch % span;
             if first <= j["first"].as_i64().unwrap() || first >= current {
                 return Err(
@@ -2106,6 +2237,15 @@ fn choices(input: &Invocation) -> R<PackageOutput> {
     })
 }
 
+fn runner_generation(execution: &Value) -> Option<&str> {
+    execution["runner_generation"].as_str().filter(|value| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
     fn run(raw: &[u8]) -> R<PackageOutput> {
         if raw.len() > INPUT_LIMIT {
@@ -2147,20 +2287,55 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
         if action == "service_result" {
             c.engine.validate()?;
         }
-        let enabled = input
-            .execution
-            .as_ref()
-            .is_some_and(|e| e["running"] == true);
+        let execution = input.execution.as_ref().unwrap_or(&Value::Null);
+        let generation = runner_generation(execution);
+        let scheduled = execution["running"] == true;
+        let mut assignment_changed = false;
+        if action != "service_result" && action != "start" && generation.is_some() {
+            if scheduled && action == "cycle" && c.awaiting_runner {
+                c.runner_generation = generation.map(str::to_owned);
+                c.awaiting_runner = false;
+                assignment_changed = true;
+            } else if !c.awaiting_runner
+                && !c.owns(generation)
+                && (c.runner_generation.is_some()
+                    || c.engine.entry.is_some()
+                    || !c.engine.parked.is_empty())
+            {
+                c.retire_assignment()?;
+                assignment_changed = true;
+            }
+        }
+        let enabled = scheduled && c.owns(generation);
         if enabled && action == "inspect" {
             return Err("Market preview is available before Start".into());
         }
         let mut w = if action == "service_result" {
-            serde_json::from_str::<Work>(input.context.ok_or("Missing package continuation")?.get())
-                .map_err(|_| "Invalid package continuation")?
+            let mut work: Work =
+                serde_json::from_str(input.context.ok_or("Missing package continuation")?.get())
+                    .map_err(|_| "Invalid package continuation")?;
+            if work.runner_generation.as_deref() != generation
+                || work.assignment_revision != c.assignment_revision
+                || (!enabled
+                    && work
+                        .job
+                        .as_ref()
+                        .is_some_and(|job| job["stage"] == "mutation"))
+            {
+                return Err(
+                    "The result belongs to a previous or unauthorized runner assignment".into(),
+                );
+            }
+            work.running = enabled;
+            work.autonomous &= enabled;
+            work
         } else {
             Work {
                 autonomous: enabled && action == "cycle",
                 running: enabled,
+                dirty: assignment_changed,
+                runner_generation: generation.map(str::to_owned),
+                assignment_revision: c.assignment_revision,
                 ..Work::default()
             }
         };
@@ -2178,14 +2353,33 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
             w.dirty = true;
             Ok(())
         } else if action == "start" {
+            if execution["preparing_start"] != true {
+                return Err("Owner-authorized Start is required for a new assignment".into());
+            }
             let configured = input
                 .settings
                 .clone()
                 .unwrap_or_else(|| serde_json::to_value(&c.engine.settings).unwrap());
-            // Retain dispatch identities in this checkpoint, not ownership of
-            // the previous run's orders. No old order is cancelled or resumed.
+            let next: Settings =
+                serde_json::from_value(configured.clone()).map_err(|_| "Invalid Start settings")?;
+            next.validate()?;
+            c.retire_assignment()?;
+            let candles = (next.symbol == c.engine.settings.symbol
+                && next.margin == c.engine.settings.margin
+                && next.detection_length == c.engine.settings.detection_length)
+                .then(|| std::mem::take(&mut c.engine.frames));
             engine(&mut c, &mut w, "start", None, Some(configured), now)?;
+            if let Some(mut frames) = candles {
+                for frame in &mut frames {
+                    frame.checked_at_ms = None;
+                }
+                c.engine.frames = frames;
+            }
+            c.runner_generation = generation.map(str::to_owned);
+            c.awaiting_runner = generation.is_none();
             c.new_entries = true;
+            w.dirty = true;
+            w.assignment_revision = c.assignment_revision;
             Ok(())
         } else {
             let settings = match action {
@@ -2195,13 +2389,36 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
                 }
                 _ => input.settings,
             };
-            if action == "connect" {
-                w.autonomous = false;
+            if action == "inspect" {
+                if let Some(settings) = &settings {
+                    let selected: Settings = serde_json::from_value(settings.clone())
+                        .map_err(|_| "Invalid market settings")?;
+                    selected.validate()?;
+                    if selected.symbol != c.engine.settings.symbol {
+                        c.retire_assignment()?;
+                        w.dirty = true;
+                        w.assignment_revision = c.assignment_revision;
+                    }
+                }
             }
-            if matches!(action, "open" | "cycle" | "refresh_order") {
-                // The host durably saves a dispatch intent before executing
-                // HTTP. A restart before that checkpoint is proven non-send,
-                // unlike an intent with a lost service response.
+            let action = if action == "cycle" && !enabled {
+                if c.engine
+                    .entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.attempted && !entry.not_sent())
+                {
+                    "refresh_order"
+                } else {
+                    "present"
+                }
+            } else if action == "refresh_order" && c.engine.entry.is_none() {
+                "present"
+            } else {
+                action
+            };
+            if enabled && matches!(action, "open" | "cycle" | "refresh_order") {
+                // In the same assignment only, the absence of an intent proves
+                // preflight stopped before the durable dispatch boundary.
                 let interrupted = c.engine.entry.as_ref().and_then(|entry| {
                     if entry.attempted && entry.evidence.is_none() {
                         Some(json!({"kind":"order.entry.place","plan":entry.plan}))
@@ -2257,6 +2474,13 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
         } else {
             None
         };
+        if request
+            .as_ref()
+            .is_some_and(|r| r["kind"] == "http.request" && r["method"] != "GET")
+            && (!enabled || !c.owns(generation) || w.assignment_revision != c.assignment_revision)
+        {
+            return Err("Order mutation requires the current runner assignment".into());
+        }
         let mut view = if request.is_some() && action != "open" {
             // Status may consume the initial open view without dispatching
             // requests. Keep it complete, but avoid rebuilding a full chart
@@ -2319,7 +2543,8 @@ mod tests {
         serde_json::from_slice(&evaluate_json(&serde_json::to_vec(&json!({
             "api_version":2,"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
             "action":action,"state":state,"context":context,"result":result,"observed_at_ms":now,
-            "execution":{"enabled":false,"scope":null}
+            "execution":{"enabled":false,"scope":null,"running":state["runner_generation"].is_string(),
+                "runner_generation":state["runner_generation"]}
         })).unwrap())).unwrap()
     }
     fn managed(status: &str, filled: f64) -> Checkpoint {
@@ -3218,7 +3443,7 @@ mod tests {
                         settings["detection_length"] = json!(7);
                     }
                     let raw = json!({"api_version":2,"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
-                        "action":"start","state":saved,"settings":settings,"observed_at_ms":100_000_001,"execution":{"running":true}});
+                        "action":"start","state":saved,"settings":settings,"observed_at_ms":100_000_001,"execution":{"running":true,"preparing_start":true}});
                     let out: Value =
                         serde_json::from_slice(&evaluate_json(&serde_json::to_vec(&raw).unwrap()))
                             .unwrap();
@@ -3290,6 +3515,60 @@ mod tests {
     }
 
     #[test]
+    fn late_mutation_result_requires_the_same_process_and_assignment() {
+        let mut checkpoint = managed("partial", 0.5);
+        let generation = "a".repeat(64);
+        checkpoint.runner_generation = Some(generation.clone());
+        checkpoint.assignment_revision = 1;
+        let saved = json!(checkpoint);
+        let request = json!({
+            "api_version":2,"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
+            "action":"service_result","state":saved,"observed_at_ms":100_000_001,
+            "context":Work {
+                runner_generation:Some(generation.clone()),
+                assignment_revision:1,
+                job:Some(json!({"stage":"mutation","kind":"order.entry.cancel"})),
+                ..Work::default()
+            },
+            "result":{"outcome":"ok","status":200}
+        });
+        let evaluate = |request: &Value| -> Value {
+            serde_json::from_slice(&evaluate_json(&serde_json::to_vec(request).unwrap())).unwrap()
+        };
+        let mut start = request.clone();
+        start["action"] = json!("start");
+        start["execution"] = json!({
+            "running":true,"runner_generation":generation,"preparing_start":true
+        });
+        let started = evaluate(&start);
+        assert_eq!(started["status"], "executed", "{started}");
+        let new_assignment = &started["result"]["state"];
+        assert_eq!(new_assignment["runner_generation"], generation);
+        assert_eq!(new_assignment["assignment_revision"], 2);
+        assert!(new_assignment["engine"]["entry"].is_null());
+        assert_eq!(new_assignment["manual_orders"][0]["order_id"], "123");
+        assert_eq!(started["result"]["requests"], json!([]));
+
+        for (state, runner) in [
+            (&saved, Value::Null),
+            (&saved, json!("invalid")),
+            (&saved, json!("b".repeat(64))),
+            (new_assignment, json!(generation)),
+        ] {
+            let mut late = request.clone();
+            late["state"] = state.clone();
+            late["execution"] = json!({"running":true,"runner_generation":runner});
+            let rejected = evaluate(&late);
+            assert_eq!(rejected["status"], "rejected", "{rejected}");
+            assert_eq!(
+                rejected["error_message"],
+                "The result belongs to a previous or unauthorized runner assignment"
+            );
+            assert!(rejected["result"].is_null());
+        }
+    }
+
+    #[test]
     fn explicit_start_does_not_reactivate_a_previous_instrument_assignment() {
         let mut c = managed("open", 0.0);
         let mut original = serde_json::to_value(&c.engine.settings).unwrap();
@@ -3299,7 +3578,7 @@ mod tests {
         c.engine.select_instrument(selected).unwrap();
         assert_eq!(c.engine.parked.len(), 1);
         let raw = json!({"api_version":2,"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
-            "action":"start","state":c,"settings":original,"observed_at_ms":100_000_001,"execution":{"running":true}});
+            "action":"start","state":c,"settings":original,"observed_at_ms":100_000_001,"execution":{"running":true,"preparing_start":true}});
         let out: Value =
             serde_json::from_slice(&evaluate_json(&serde_json::to_vec(&raw).unwrap())).unwrap();
         assert_eq!(out["status"], "executed", "{out}");
@@ -3387,6 +3666,7 @@ mod tests {
             .queue
             .iter()
             .all(|job| job["kind"] == "market.candles.read"));
+        c.runner_generation = Some("a".repeat(64));
         for (running, new_entries) in [(false, true), (true, true), (true, false)] {
             c.new_entries = new_entries;
             let view = presentation(
@@ -3413,7 +3693,7 @@ mod tests {
             let raw = json!({
                 "api_version":2,"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
                 "action":"inspect","state":c,"settings":settings,"observed_at_ms":100_000_001,
-                "execution":{"running":running}
+                "execution":{"running":running,"runner_generation":"a".repeat(64)}
             });
             let result: Value =
                 serde_json::from_slice(&evaluate_json(&serde_json::to_vec(&raw).unwrap())).unwrap();
@@ -3550,6 +3830,7 @@ mod tests {
         for dispatched in [false, true] {
             let mut c = managed("open", 0.0);
             c.engine.entry.as_mut().unwrap().evidence = None;
+            c.runner_generation = Some("a".repeat(64));
             let plan = e(&c)["entry"]["plan"].clone();
             if dispatched {
                 c.intents
@@ -3944,5 +4225,34 @@ mod tests {
             assert_eq!(failed["status"], "rejected");
             assert!(failed["result"].is_null());
         }
+    }
+
+    #[test]
+    fn managed_order_refresh_requires_no_chart_history() {
+        let now = 100_000_001;
+        let mut c = managed("partial", 0.5);
+        c.engine.settings.timeframes = "all".into();
+        c.engine.complete = false;
+        c.engine.frames.clear();
+        let checkpoint = serde_json::to_value(&c).unwrap();
+        let reply = invoke("refresh_order", checkpoint, Value::Null, Value::Null, now);
+        assert_eq!(reply["status"], "executed");
+        assert_eq!(reply["result"]["requests"][0]["method"], "GET");
+        assert!(reply["result"]["requests"][0]["url"]
+            .as_str()
+            .unwrap()
+            .contains(UID));
+        let queued: Work = serde_json::from_value(reply["result"]["context"].clone()).unwrap();
+        assert_eq!(queued.job.unwrap()["kind"], "order.snapshot.read");
+        assert!(queued.queue.is_empty());
+        // The existing exact-order, position and open-order read reducer
+        // proceeds independently of incomplete market evidence.
+        let reconciled = observe(c, "PARTIALLY_FILLED", 0.5, true, false, now);
+        assert!(!reconciled.engine.complete);
+        assert!(reconciled.engine.frames.is_empty());
+        let entry = reconciled.engine.entry.unwrap();
+        assert!(entry.position.is_some());
+        assert_eq!(entry.evidence.unwrap().status, "partial");
+        assert!(entry.profit_exit.is_none());
     }
 }
