@@ -2455,7 +2455,8 @@ fn choices(input: &Invocation) -> R<PackageOutput> {
     let mut requests = Vec::new();
     let mut view = if input.action == "timeframes" {
         if SWEEP_EXECUTION {
-            json!({"title":"Choose signal timeframe","options":crate::paper::SIGNAL_TIMEFRAMES})
+            json!({"title":"Choose signal timeframe","options":crate::paper::SIGNAL_TIMEFRAMES,
+                "message":"The entry signal and its target use this timeframe."})
         } else {
             json!({"title":"Choose timeframe","message":"All uses 1D, 4H, 1H, 30m, 15m and 5m. A managed order keeps its original plan.","options":["all","5m","1m"]})
         }
@@ -4384,10 +4385,15 @@ mod tests {
         );
         assert_eq!(output["status"], "executed", "{output}");
         assert_eq!(output["result"]["state"], private);
-        assert_eq!(
-            output["result"]["view"]["options"],
+        let expected = if SWEEP_EXECUTION {
+            json!(["5m", "15m", "30m"])
+        } else {
             json!(["all", "5m", "1m"])
-        );
+        };
+        assert_eq!(output["result"]["view"]["options"], expected);
+        for key in ["title", "message", "details"] {
+            assert!(output["result"]["view"][key].is_string(), "{key}");
+        }
         assert!(output["result"]["requests"].as_array().unwrap().is_empty());
         for key in ["fields", "actions", "columns", "rows"] {
             assert!(output["result"]["view"][key].is_array());

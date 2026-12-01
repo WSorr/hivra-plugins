@@ -265,12 +265,14 @@ It runs on demand. Context reads at most one bounded page per action and
 neither delays nor authorizes a paper entry. The workspace shows the latest
 unfinished assignment retired to manual management.
 
-### Jack Ventura 0.2.11 LIVE test
+### Jack Ventura 0.2.12 LIVE test
 
 Import the verified Jack Ventura ZIP in **Capsule → Plugins → Add package**.
 Use Hivra test13 or a compatible build that passes the executor process
 generation through workspace Start. On a VPS, use the matching bundled runtime.
-Select a contract and one signal timeframe (**5m**, **15m** or **30m**).
+Select a contract and open **Configuration → Timeframe** to choose one signal
+timeframe (**5m**, **15m** or **30m**). Version 0.2.12 restores this picker in
+Hivra test13.
 **Connect BingX LIVE** reads the account. **Start LIVE** delegates real
 order placement to this assignment. Stop or revoke through the existing
 workspace controls. Previous assignments' orders, positions and exchange-side
