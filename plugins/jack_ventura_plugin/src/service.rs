@@ -1,12 +1,23 @@
 //! Package-owned service protocol and workflow. The host sees only capability
 //! requests and opaque checkpoints; no service DTO crosses into host policy.
 use super::*;
-#[cfg(all(feature = "paper-workspace", any(test, target_arch = "wasm32")))]
 pub(super) mod paper_workspace;
+use paper_workspace::{
+    observation::{self, Observation},
+    Read,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const ORIGIN: &str = "https://open-api.bingx.com";
+const TRADE_ORIGIN: &str = ORIGIN;
+const CREDENTIAL: &str = "default";
+const TRADE_CYCLE: &str = if SWEEP_EXECUTION {
+    "sweep_cycle"
+} else {
+    "cycle"
+};
+const ENTRY_BOOK: &str = "/openApi/swap/v2/quote/bookTicker";
 const UID: &str = "/openApi/account/v1/uid";
 const ORDER: &str = "/openApi/swap/v2/trade/order";
 const POSITIONS: &str = "/openApi/swap/v2/user/positions";
@@ -51,6 +62,10 @@ struct Checkpoint {
     manual_orders: Vec<ManualOrder>,
     #[serde(default)]
     blocked_symbols: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observation: Option<Observation>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sweep_assignment: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,6 +92,8 @@ impl Default for Checkpoint {
             awaiting_runner: false,
             manual_orders: Vec::new(),
             blocked_symbols: BTreeSet::new(),
+            observation: None,
+            sweep_assignment: false,
         }
     }
 }
@@ -175,6 +192,8 @@ struct Work {
     // Service observation for this action only; never part of the checkpoint.
     #[serde(default)]
     protection: Option<(PositionObservation, i64, StopCoverage)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_coverage: Option<StopCoverage>,
     #[serde(default)]
     page: usize,
     #[serde(default)]
@@ -197,6 +216,12 @@ struct Work {
     runner_generation: Option<String>,
     #[serde(default)]
     assignment_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signal_read: Option<Read>,
+    #[serde(skip)]
+    signal_request: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_signal: Option<Value>,
 }
 
 pub(super) fn hash(value: &Value) -> String {
@@ -232,7 +257,7 @@ pub(super) fn contract_launch(raw: &Value, symbol: &str, now: i64) -> R<i64> {
 fn account_id(uid: &str) -> String {
     format!(
         "{:x}",
-        Sha256::digest(format!("bingx:LIVE:{uid}").as_bytes())
+        Sha256::digest(format!("bingx:{ENVIRONMENT}:{uid}").as_bytes())
     )
 }
 fn client_id(c: &Checkpoint, p: &Value, exit: bool) -> String {
@@ -268,6 +293,14 @@ fn client_id(c: &Checkpoint, p: &Value, exit: bool) -> String {
     full[..40].into()
 }
 fn entry_id(p: &Value) -> String {
+    if let Some(signal) = p["sweep"]["signal_id"].as_str() {
+        return hash(&json!([
+            "bingx-live-sweep",
+            p["account_id"],
+            p["symbol"],
+            signal
+        ]));
+    }
     hash(&json!([
         p["account_id"],
         p["symbol"],
@@ -291,11 +324,18 @@ pub(super) fn market_access() -> Value {
 }
 fn access(write: bool) -> Value {
     let mut access = market_access();
-    access["network"].as_array_mut().unwrap().push(json!({"origin":ORIGIN,"methods":if write {json!(["GET","POST","DELETE"])} else {json!(["GET"])},"credential":"default"}));
-    access["credentials"] = json!({"default":[{"id":"api_key","label":"API key"},{"id":"secret_key","label":"Secret key"}]});
+    access["network"].as_array_mut().unwrap().push(json!({
+        "origin":TRADE_ORIGIN,
+        "methods":if !write {json!(["GET"])} else if SWEEP_EXECUTION {json!(["GET","POST"])} else {json!(["GET","POST","DELETE"])},
+        "credential":CREDENTIAL
+    }));
+    access["credentials"] = json!({(CREDENTIAL):[
+        {"id":"api_key","label":if SWEEP_EXECUTION {"BingX LIVE API key"} else {"API key"}},
+        {"id":"secret_key","label":if SWEEP_EXECUTION {"BingX LIVE secret key"} else {"Secret key"}}
+    ]});
     access
 }
-fn uri(path: &str, params: &BTreeMap<String, String>) -> String {
+fn uri(origin: &str, path: &str, params: &BTreeMap<String, String>) -> String {
     fn encode(s: &str) -> String {
         s.bytes()
             .map(|b| match b {
@@ -311,7 +351,7 @@ fn uri(path: &str, params: &BTreeMap<String, String>) -> String {
         .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
         .collect::<Vec<_>>()
         .join("&");
-    format!("{ORIGIN}{path}?{query}")
+    format!("{origin}{path}?{query}")
 }
 fn http(
     w: &mut Work,
@@ -324,9 +364,9 @@ fn http(
     w.sequence += 1;
     params.insert("timestamp".into(), now.to_string());
     let mut r = json!({"kind":"http.request","id":format!("request-{}",w.sequence),"continuation":"service_result",
-        "url":uri(path,&params),"method":method});
+        "url":uri(if signed {TRADE_ORIGIN} else {ORIGIN},path,&params),"method":method});
     if signed {
-        r["credential"] = json!("default");
+        r["credential"] = json!(CREDENTIAL);
         r["auth"] = json!({"headers":{"X-BX-APIKEY":{"field":"api_key"}},"hmac_query":{"parameter":"signature","field":"secret_key"}});
     }
     r
@@ -456,6 +496,11 @@ fn engine(
                 "quantity":receipt.filled_quantity,"position_id":entry.observed_position_id,
                 "tp_id":entry.profit_exit.as_ref().and_then(|e| e.evidence.as_ref()).and_then(|e| e.order_id.as_ref())}),
                 );
+                if let Some(sweep) = &entry.plan.sweep {
+                    let result = c.last_trade.as_mut().unwrap();
+                    result["fixed_target"] = json!(sweep.target);
+                    result["fixed_stop"] = json!(entry.plan.stop_price);
+                }
                 w.queue.retain(|j| j["kind"] != "trade.result.read");
                 queue_trade_result(c, w);
             }
@@ -668,9 +713,21 @@ fn receive_trade_result(
                 {
                     return Err("Last trade has duplicate or nonterminal reducing orders".into());
                 }
-                let kind = if tp && r["type"] == "LIMIT" {
+                let confirmed_target = matched_position
+                    && r["type"] == "TAKE_PROFIT_MARKET"
+                    && r["workingType"] == "CONTRACT_PRICE"
+                    && t["fixed_target"]
+                        .as_f64()
+                        .zip(number(&r["stopPrice"]).ok())
+                        .is_some_and(|(target, actual)| same_price(target, actual));
+                let stop_matches = t["fixed_stop"].as_f64().is_none_or(|stop| {
+                    r["workingType"] == "CONTRACT_PRICE"
+                        && number(&r["stopPrice"]).is_ok_and(|trigger| same_price(trigger, stop))
+                });
+                let kind = if (tp && r["type"] == "LIMIT") || confirmed_target {
                     "TP"
                 } else if matched_position
+                    && stop_matches
                     && matches!(r["type"].as_str(), Some("STOP" | "STOP_MARKET"))
                 {
                     "SL"
@@ -832,11 +889,18 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
         Some(view) => view,
         None => engine(c, &mut idle, "present", None, None, now)?,
     };
-    view["access"] = access(true);
+    view["access"] = access(!SWEEP_EXECUTION);
+    if SWEEP_EXECUTION {
+        view["title"] = json!("Jack Ventura");
+    }
     view["confirmation"] = Value::Null;
     if c.engine.account.is_some() {
-        view["schedule"] = json!({"version":2,"action":"cycle","interval_seconds":60,"access":access(true),
-            "description":"Run Jack Ventura with the settings selected at Start. Permit reading the account, placing and cancelling managed orders and reducing exits. The package enforces the selected settings; network permission is not a host financial-loss guarantee. Each Start replaces the previous run. Earlier exchange orders and positions remain at the exchange for the owner to manage. Revocation does not cancel them."});
+        view["schedule"] = json!({"version":2,"action":TRADE_CYCLE,"interval_seconds":60,"access":access(true),
+        "description":if SWEEP_EXECUTION {
+            "Run the selected timeframe on BingX LIVE. Allow real orders with a fixed stop and take-profit. Previous assignments stay under manual management."
+        } else {
+            "Run Jack Ventura with the settings selected at Start. Permit reading the account, placing and cancelling managed orders and reducing exits. The package enforces the selected settings; network permission is not a host financial-loss guarantee. Each Start replaces the previous run. Earlier exchange orders and positions remain at the exchange for the owner to manage. Revocation does not cancel them."
+        }});
     }
     if w.orders_view {
         return Ok(view);
@@ -892,7 +956,11 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
                 .into()
         }
     } else if c.engine.account.is_none() {
-        "Connect an account to trade\nChoose your instrument, entry margin and stop budget before Start.".into()
+        if SWEEP_EXECUTION {
+            "Connect a BingX LIVE account\nChoose your instrument and risk settings before starting real trading.".into()
+        } else {
+            "Connect an account to trade\nChoose your instrument, entry margin and stop budget before Start.".into()
+        }
     } else if w.running && c.new_entries {
         "Jack is running\nWaiting for an eligible entry. Orders and positions are managed automatically; no further entry confirmation is needed.".into()
     } else if c.engine.retired_before_ms > 0 {
@@ -924,27 +992,51 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
                 }
             }
         }
-        message.push_str(
-            &match c.engine.entry.as_ref().and_then(|e| e.profit_exit.as_ref()) {
-                Some(exit) => format!(
-                    "\nProfit exit: {} at {} · {} / {} filled",
-                    exit.evidence.as_ref().map(|e| e.status.as_str()).unwrap_or(
-                        if exit.attempted {
-                            "unverified"
-                        } else {
-                            "not sent"
-                        }
+        if SWEEP_EXECUTION {
+            message.push_str(&format!(
+                "\nTake-profit protection: {}",
+                protection
+                    .and(w.target_coverage.as_ref())
+                    .map(|p| p.summary.as_str())
+                    .unwrap_or("Unverified")
+            ));
+        } else {
+            message.push_str(
+                &match c.engine.entry.as_ref().and_then(|e| e.profit_exit.as_ref()) {
+                    Some(exit) => format!(
+                        "\nProfit exit: {} at {} · {} / {} filled",
+                        exit.evidence.as_ref().map(|e| e.status.as_str()).unwrap_or(
+                            if exit.attempted {
+                                "unverified"
+                            } else {
+                                "not sent"
+                            }
+                        ),
+                        exit.plan.price,
+                        exit.evidence
+                            .as_ref()
+                            .map(|e| e.filled_quantity)
+                            .unwrap_or(0.0),
+                        exit.plan.quantity
                     ),
-                    exit.plan.price,
-                    exit.evidence
-                        .as_ref()
-                        .map(|e| e.filled_quantity)
-                        .unwrap_or(0.0),
-                    exit.plan.quantity
-                ),
-                None => "\nProfit exit: no confirmed target yet.".into(),
-            },
-        );
+                    None => "\nProfit exit: no confirmed target yet.".into(),
+                },
+            );
+        }
+    }
+    if SWEEP_EXECUTION {
+        if let Some(entry) = c.engine.entry.as_ref() {
+            if let Some(sweep) = &entry.plan.sweep {
+                message.push_str(&format!(
+                    "\nConfirmed sweep and reclaim · {}\nPlanned entry {} · Stop {} · Fixed TP {}",
+                    entry.plan.timeframe, entry.plan.price, entry.plan.stop_price, sweep.target
+                ));
+            }
+        } else if let Some(observation) = c.observation.as_ref() {
+            let plan = observation.view(w.running, c.runner_generation.as_deref(), 0)?;
+            message.push_str("\n");
+            message.push_str(plan["message"].as_str().unwrap_or(""));
+        }
     }
     if c.engine.account.is_some() && c.engine.entry.is_none() {
         message.push_str("\nEach Start begins a new run. Earlier orders and positions stay at the exchange for you to manage.");
@@ -962,7 +1054,7 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
     }
     view["message"] = json!(message);
     view["summary"] = json!(format!(
-        "BingX · LIVE · {} · {}\n{} · Entry margin {} USDT · Stop budget {}% of margin",
+        "BingX · {ENVIRONMENT} · {} · {}\n{} · Entry margin {} USDT · Stop budget {}% of margin",
         c.engine.settings.symbol,
         if c.engine.settings.timeframes == "all" {
             "All six timeframes"
@@ -999,21 +1091,24 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
         .filter(|e| e.attempted && !e.not_sent());
     let mut actions = Vec::new();
     if connected {
-        actions.push(json!({"id":"start","label":"Start Jack","host":"workspace.start"}));
+        actions.push(json!({"id":"start","label":if SWEEP_EXECUTION {"Start LIVE"} else {"Start Jack"},"host":"workspace.start"}));
     }
     if connected && accepting_entries {
         actions.push(json!({"id":"stop","label":"Stop new entries","settings":false}));
     } else {
-        actions.push(json!({"id":"connect","label":if connected {"Refresh account"} else {"Connect account"},"host":"workspace.authorize","settings":!connected}));
+        actions.push(json!({"id":"connect","label":if connected {"Refresh account"} else if SWEEP_EXECUTION {"Connect BingX LIVE"} else {"Connect account"},"host":"workspace.authorize","settings":!connected}));
     }
     actions.extend(match managed {
         Some(entry) => Some(json!({"id":"refresh_order","label":if entry.position.is_some() {"Refresh position"} else {"Refresh order"},"settings":false})),
-        None if !w.running => Some(json!({"id":"inspect","label":"Preview market","settings":true,
+        None if !SWEEP_EXECUTION && !w.running => Some(json!({"id":"inspect","label":"Preview market","settings":true,
             "public_access":market_access()})),
         None => None,
     });
     if connected {
         actions.push(json!({"id":"list_orders","label":"Open orders","settings":false}));
+    }
+    if !w.running {
+        actions.push(json!({"id":"observe","label":"Observation mode","settings":false}));
     }
     view["actions"] = json!(actions);
     if let Some(field) = view["fields"]
@@ -1058,6 +1153,15 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
 }
 
 fn stop_coverage(raw: &Value, position: &PositionObservation) -> R<StopCoverage> {
+    conditional_coverage(raw, position, "STOP_MARKET", None)
+}
+
+fn conditional_coverage(
+    raw: &Value,
+    position: &PositionObservation,
+    kind: &str,
+    fixed_price: Option<f64>,
+) -> R<StopCoverage> {
     let rows = raw
         .get("orders")
         .unwrap_or(raw)
@@ -1077,7 +1181,7 @@ fn stop_coverage(raw: &Value, position: &PositionObservation) -> R<StopCoverage>
             "SHORT"
         };
         let flag = |field: &str| r[field] == true || r[field] == "true";
-        if r["type"] != "STOP_MARKET"
+        if r["type"] != kind
             || ![json!("NEW"), json!("PENDING")].contains(&r["status"])
             || r["side"] != side
             || !(r["positionSide"] == hedge_side
@@ -1089,6 +1193,8 @@ fn stop_coverage(raw: &Value, position: &PositionObservation) -> R<StopCoverage>
             if text(id)? != position.position_id {
                 continue;
             }
+        } else if fixed_price.is_some() {
+            continue;
         }
         let id = text(r.get("orderID").unwrap_or(&r["orderId"]))?;
         if id.len() > 30 || !id.bytes().all(|b| b.is_ascii_digit()) || !ids.insert(id.clone()) {
@@ -1100,6 +1206,11 @@ fn stop_coverage(raw: &Value, position: &PositionObservation) -> R<StopCoverage>
             || !["MARK_PRICE", "CONTRACT_PRICE", "INDEX_PRICE"].contains(&source.as_str())
         {
             return Err("Stop trigger is unavailable".into());
+        }
+        if fixed_price
+            .is_some_and(|expected| source != "CONTRACT_PRICE" || !same_price(expected, trigger))
+        {
+            continue;
         }
         let quantity = if flag("closePosition") {
             position.quantity
@@ -1119,9 +1230,12 @@ fn stop_coverage(raw: &Value, position: &PositionObservation) -> R<StopCoverage>
     }
     if stops.is_empty() {
         return Ok(StopCoverage {
-            summary: "No matching active STOP_MARKET confirmed".into(),
-            details: "A requested stop or a stop-limit is not verified market-stop coverage."
-                .into(),
+            summary: format!("No matching active {kind} confirmed"),
+            details: if kind == "STOP_MARKET" {
+                "A requested stop or a stop-limit is not verified market-stop coverage.".into()
+            } else {
+                "A target in the entry request is not verified exchange coverage.".into()
+            },
             trigger: None,
         });
     }
@@ -1202,7 +1316,7 @@ fn order(c: &Checkpoint, job: &Value, raw: &Value, now: i64, exit: bool) -> R<Va
     }
     let status = match r["status"].as_str() {
         Some("NEW" | "PENDING") => "open",
-        Some("PARTIALLY_FILLED") => "partial",
+        Some("PARTIALLYFILLED" | "PARTIALLY_FILLED") => "partial",
         Some("FILLED") => "filled",
         Some("CANCELED" | "CANCELLED") => "cancelled",
         Some("REJECTED") => "rejected",
@@ -1318,7 +1432,120 @@ fn contiguous_candle_rows(rows: &[Value], first: i64, span: i64) -> bool {
         .all(|(i, row)| row[0].as_i64() == Some(first + i as i64 * span))
 }
 
+fn prepare_sweep_entry(state: &mut State, signal: &Value, now: i64) -> R<()> {
+    if signal["symbol"] != state.settings.symbol || signal["timeframe"] != state.settings.timeframes
+    {
+        return Err("Signal belongs to a different contract or timeframe".into());
+    }
+    let decided = signal["decision_ms"]
+        .as_i64()
+        .ok_or("Signal timestamp unavailable")?;
+    if decided > now || now - decided >= 60_000 {
+        return Err("Confirmed signal is stale; no entry sent".into());
+    }
+    let side = match signal["side"].as_str() {
+        Some("BUY") => "long",
+        Some("SELL") => "short",
+        _ => return Err("Invalid signal side".into()),
+    };
+    let close = number(&signal["reclaim_close"])?;
+    let (price, quantity, _, margin, leverage) = sizing(state, side, close, now)?;
+    let account = state
+        .account
+        .as_ref()
+        .ok_or("Connect a BingX LIVE account")?;
+    let scale = 10f64.powi(account.price_precision as i32);
+    let extreme = number(&signal["actual_extreme"])?;
+    let target = number(&signal["paper_target"]["price"])?;
+    let (stop_price, target) = if side == "long" {
+        (
+            (extreme * scale).floor() / scale,
+            (target * scale).floor() / scale,
+        )
+    } else {
+        (
+            (extreme * scale).ceil() / scale,
+            (target * scale).ceil() / scale,
+        )
+    };
+    if (price - stop_price).abs() * quantity > margin * state.settings.stop_percent / 100.0 {
+        return Err("Structural stop exceeds the authorized loss budget at this size".into());
+    }
+    let entry = ManagedEntry {
+        plan: EntryPlan {
+            account_id: account.account_id.clone(),
+            symbol: state.settings.symbol.clone(),
+            side: side.into(),
+            timeframe: state.settings.timeframes.clone(),
+            origin: signal["zone"]["origin_ms"]
+                .as_i64()
+                .ok_or("Missing zone origin")?,
+            first_known: signal["zone"]["first_known_ms"]
+                .as_i64()
+                .ok_or("Missing zone confirmation")?,
+            line_price: close,
+            price,
+            quantity,
+            stop_price,
+            margin,
+            leverage: leverage as u32,
+            prepared_at_ms: now,
+            expires_at_ms: decided + 60_000,
+            sweep: Some(SweepOrder {
+                signal_id: text(&signal["id"])?,
+                target,
+            }),
+        },
+        attempted: false,
+        evidence: None,
+        validation: None,
+        observed_position_id: None,
+        lifecycle_observed_at_ms: None,
+        flat_observed_at_ms: None,
+        position: None,
+        profit_exit: None,
+    };
+    entry.validate()?;
+    state.entry = Some(entry);
+    Ok(())
+}
+
+fn validate_entry_book(plan: &Value, raw: &Value, now: i64) -> R<()> {
+    let book = &raw["book_ticker"];
+    let symbol = text(&plan["symbol"])?;
+    let timestamp = crate::paper::quote_observed_at(&json!({"code":0,"data":raw}), &symbol)
+        .ok_or("Missing book ticker evidence")?;
+    if timestamp > now
+        || now - timestamp > 60_000
+        || timestamp
+            < plan["expires_at_ms"]
+                .as_i64()
+                .ok_or("Missing plan expiry")?
+                - 60_000
+    {
+        return Err("Fresh quote for the planned contract is unavailable".into());
+    }
+    let price = number(&plan["price"])?;
+    let stop = number(&plan["stop_price"])?;
+    let target = number(&plan["sweep"]["target"])?;
+    let bid = number(&book["bid_price"])?;
+    let ask = number(&book["ask_price"])?;
+    let inside = if plan["side"] == "long" {
+        bid > stop && ask <= price && ask < target
+    } else {
+        ask < stop && bid >= price && bid > target
+    };
+    if bid <= 0.0 || ask < bid || !inside {
+        return Err("Quote is outside the confirmed order and protection prices".into());
+    }
+    Ok(())
+}
+
 fn request_for(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Option<Value>> {
+    if let Some(mut request) = w.signal_request.take() {
+        request["continuation"] = json!("service_result");
+        return Ok(Some(request));
+    }
     if w.read_retry_wait {
         w.read_retry_wait = false;
         return Ok(Some(json!({"kind":"runtime.wait","id":"read_retry",
@@ -1341,7 +1568,13 @@ fn request_for(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Option<Value>> {
                 w.rows.clear();
                 w.page = 0;
             } else if let Some(resume) = w.resume.take() {
-                engine(c, w, &resume, None, None, now)?;
+                if resume == "sweep_plan" {
+                    let signal = w.pending_signal.take().ok_or("Missing confirmed signal")?;
+                    prepare_sweep_entry(&mut c.engine, &signal, now)?;
+                    w.dirty = true;
+                } else {
+                    engine(c, w, &resume, None, None, now)?;
+                }
                 continue;
             } else if w.autonomous {
                 // The package, not the host, chooses whether its current plan
@@ -1350,13 +1583,17 @@ fn request_for(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Option<Value>> {
                 let action = if parsed.entry.as_ref().is_some_and(|e| !e.attempted) && c.new_entries
                 {
                     Some("place_entry")
-                } else if pending_cancellation(&parsed, now).is_some() && c.new_entries {
+                } else if !SWEEP_EXECUTION
+                    && pending_cancellation(parsed, now).is_some()
+                    && c.new_entries
+                {
                     Some("cancel_entry")
-                } else if parsed
-                    .entry
-                    .as_ref()
-                    .and_then(|e| e.profit_exit.as_ref())
-                    .is_some_and(|e| !e.attempted)
+                } else if !SWEEP_EXECUTION
+                    && parsed
+                        .entry
+                        .as_ref()
+                        .and_then(|e| e.profit_exit.as_ref())
+                        .is_some_and(|e| !e.attempted)
                 {
                     Some("place_exit")
                 } else {
@@ -1570,6 +1807,7 @@ fn request_for(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Option<Value>> {
                 p.insert("clientOrderId".into(), client_id(c, plan, exit));
                 ORDER
             }
+            "entry_quote" => ENTRY_BOOK,
             "mutation" => ORDER,
             _ => return Err("Unknown service stage".into()),
         };
@@ -1585,6 +1823,9 @@ fn request_for(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Option<Value>> {
                 return Err("Delivery is already uncertain; reconcile its exact ID".into());
             }
             let plan = &j["plan"];
+            if SWEEP_EXECUTION && (kind != "order.entry.place" || !plan["sweep"].is_object()) {
+                return Err("Only a confirmed sweep bracket can be sent".into());
+            }
             if kind != "order.entry.cancel" && now > plan["expires_at_ms"].as_i64().unwrap_or(0) {
                 return Err("Plan expired during preflight; no mutation sent".into());
             }
@@ -1605,6 +1846,8 @@ fn request_for(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Option<Value>> {
                         "timeInForce",
                         if exit {
                             "GTC".into()
+                        } else if SWEEP_EXECUTION {
+                            "IOC".into()
                         } else {
                             "PostOnly".into()
                         },
@@ -1634,6 +1877,9 @@ fn request_for(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Option<Value>> {
                     }
                 } else {
                     p.insert("stopLoss".into(),json!({"type":"STOP_MARKET","stopPrice":plan["stop_price"],"workingType":"CONTRACT_PRICE"}).to_string());
+                    if let Some(target) = plan["sweep"]["target"].as_f64() {
+                        p.insert("takeProfit".into(), json!({"type":"TAKE_PROFIT_MARKET","stopPrice":target,"workingType":"CONTRACT_PRICE"}).to_string());
+                    }
                 }
             }
             if c.intents.len() >= 128 {
@@ -1642,13 +1888,37 @@ fn request_for(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Option<Value>> {
             w.dirty = true;
             c.intents.insert(intent, kind.clone()); // Durable before host dispatch.
         }
-        let signed = stage != "contract";
+        let signed = !matches!(stage, "contract" | "entry_quote");
         w.job = Some(j);
         return Ok(Some(http(w, path, method, p, signed, now)));
     }
 }
 
 fn receive(c: &mut Checkpoint, w: &mut Work, result: &Value, now: i64) -> R<()> {
+    if let Some(mut read) = w.signal_read.take() {
+        let observation = c.observation.as_mut().ok_or("Missing signal calculation")?;
+        if !w.autonomous || !observation.accepts(&read, w.runner_generation.as_deref()) {
+            return Err("Signal result belongs to a previous or unauthorized cycle".into());
+        }
+        w.signal_request = observation.receive(&mut read, result)?;
+        w.dirty = true;
+        if w.signal_request.is_some() {
+            w.signal_read = Some(read);
+        } else if let Some(signal) = observation.fresh_signal(&read) {
+            w.pending_signal = Some(signal.clone());
+            let account = c
+                .engine
+                .account
+                .as_ref()
+                .ok_or("Connect a BingX LIVE account")?;
+            w.queue.push(
+                json!({"kind":"account.snapshot.read", "symbol":c.engine.settings.symbol,
+                "account_id":account.account_id}),
+            );
+            w.resume = Some("sweep_plan".into());
+        }
+        return Ok(());
+    }
     if matches!(
         result["id"].as_str(),
         Some("chunk" | "candle_wait" | "read_retry")
@@ -1791,7 +2061,7 @@ fn receive(c: &mut Checkpoint, w: &mut Work, result: &Value, now: i64) -> R<()> 
                 return Err("Reconnect the exact account owning the managed attempt".into());
             }
             w.verified = Some(id.clone());
-            w.account = json!({"account_id":id,"account_label":format!("BingX LIVE / account ending {}",&uid[uid.len().saturating_sub(4)..])});
+            w.account = json!({"account_id":id,"account_label":format!("BingX {ENVIRONMENT} / account ending {}",&uid[uid.len().saturating_sub(4)..])});
             j["stage"] = json!(
                 if kind == "account.connect" || kind == "account.snapshot.read" {
                     "balance"
@@ -1870,7 +2140,7 @@ fn receive(c: &mut Checkpoint, w: &mut Work, result: &Value, now: i64) -> R<()> 
             a["min_quantity"] = json!(number(&r["tradeMinQuantity"])?);
             a["min_notional"] = json!(number(&r["tradeMinUSDT"])?);
             a["symbol"] = symbol;
-            a["endpoint"] = json!("LIVE");
+            a["endpoint"] = json!(ENVIRONMENT);
             a["observed_at_ms"] = json!(now);
             engine(c, w, "account", Some(a), None, now)?;
             return Ok(());
@@ -1963,9 +2233,18 @@ fn receive(c: &mut Checkpoint, w: &mut Work, result: &Value, now: i64) -> R<()> 
                     .as_array()
                     .ok_or("Invalid open orders")?
                     .iter()
-                    .any(|r| r["symbol"] == symbol && r["clientOrderId"] == client)
+                    .any(|r| {
+                        (SWEEP_EXECUTION && !r["symbol"].is_string())
+                            || (r["symbol"] == symbol
+                                && (SWEEP_EXECUTION || r["clientOrderId"] == client))
+                    })
                 {
-                    return Err("This exact entry already exists".into());
+                    return Err(if SWEEP_EXECUTION {
+                        "An open order exists for this contract; no new entry sent"
+                    } else {
+                        "This exact entry already exists"
+                    }
+                    .into());
                 }
                 j["stage"] = json!("leverage");
             } else {
@@ -1987,6 +2266,7 @@ fn receive(c: &mut Checkpoint, w: &mut Work, result: &Value, now: i64) -> R<()> 
                 // adopting it. Presentation additionally requires the strategy's
                 // exact managed-fill match after lifecycle reconciliation.
                 w.protection = None;
+                w.target_coverage = None;
                 if let Some(rows) = w.lifecycle["positions"].as_array() {
                     if let [position] = rows.as_slice() {
                         let position: PositionObservation =
@@ -2004,11 +2284,26 @@ fn receive(c: &mut Checkpoint, w: &mut Work, result: &Value, now: i64) -> R<()> 
                         let at = j["positions_observed_at_ms"]
                             .as_i64()
                             .ok_or("Missing position observation time")?;
-                        w.protection = Some((
-                            position.clone(),
-                            at,
-                            stop_coverage(&json!(scoped), &position)?,
-                        ));
+                        let scoped = json!(scoped);
+                        let plan = c.engine.entry.as_ref().map(|entry| &entry.plan);
+                        let stop = match plan.and_then(|plan| plan.sweep.as_ref().map(|_| plan)) {
+                            Some(plan) => {
+                                w.target_coverage = Some(conditional_coverage(
+                                    &scoped,
+                                    &position,
+                                    "TAKE_PROFIT_MARKET",
+                                    plan.sweep.as_ref().map(|s| s.target),
+                                )?);
+                                conditional_coverage(
+                                    &scoped,
+                                    &position,
+                                    "STOP_MARKET",
+                                    Some(plan.stop_price),
+                                )?
+                            }
+                            None => stop_coverage(&scoped, &position)?,
+                        };
+                        w.protection = Some((position, at, stop));
                     }
                 }
                 w.lifecycle["orders"] = orders;
@@ -2030,6 +2325,11 @@ fn receive(c: &mut Checkpoint, w: &mut Work, result: &Value, now: i64) -> R<()> 
             engine(c, w, "lifecycle", Some(snapshot), None, now)?;
             return Ok(());
         }
+        "entry_quote" => {
+            validate_entry_book(&j["plan"], &raw, now)?;
+            j["kind"] = json!("entry.dispatch");
+            j["checked_at"] = json!(now);
+        }
         "mode" => {
             let hedge = match raw["dualSidePosition"].clone() {
                 Value::Bool(v) => v,
@@ -2038,6 +2338,11 @@ fn receive(c: &mut Checkpoint, w: &mut Work, result: &Value, now: i64) -> R<()> 
                 _ => return Err("Position mode unavailable".into()),
             };
             j["hedge"] = json!(hedge);
+            if kind == "order.entry.place" && SWEEP_EXECUTION {
+                j["stage"] = json!("entry_quote");
+                w.job = Some(j);
+                return Ok(());
+            }
             if kind == "order.entry.place" {
                 // Final market validation remains entirely package owned.
                 let tf = if j["plan"]["timeframe"] == "1m" {
@@ -2149,7 +2454,17 @@ struct PackageEnvelope {
 fn choices(input: &Invocation) -> R<PackageOutput> {
     let mut requests = Vec::new();
     let mut view = if input.action == "timeframes" {
-        json!({"title":"Choose timeframe","message":"All uses 1D, 4H, 1H, 30m, 15m and 5m. A managed order keeps its original plan.","options":["all","5m","1m"]})
+        if SWEEP_EXECUTION {
+            json!({"title":"Choose signal timeframe","options":crate::paper::SIGNAL_TIMEFRAMES})
+        } else {
+            json!({"title":"Choose timeframe","message":"All uses 1D, 4H, 1H, 30m, 15m and 5m. A managed order keeps its original plan.","options":["all","5m","1m"]})
+        }
+    } else if input.action == "observation_sources" {
+        json!({"title":"Choose observation source","options":["market","replay"],
+            "message":"Market uses the selected contract and timeframe. Replay always uses recorded ZIL-USDT 15m candles."})
+    } else if input.action == "observation_timeframes" {
+        json!({"title":"Choose signal timeframe","options":crate::paper::SIGNAL_TIMEFRAMES,
+            "message":"Market observation calculates the signal and target on this timeframe. Recorded replay uses 15m."})
     } else if input.action == "instruments" {
         requests.push(json!({"kind":"api.describe","id":"instrument-api","continuation":"instruments_capabilities"}));
         json!({"title":"Choose instrument","message":"Checking the common response capabilities"})
@@ -2173,7 +2488,7 @@ fn choices(input: &Invocation) -> R<PackageOutput> {
             return Err("Update Capsule to load the complete contract catalog; the common HTTP source bound is too small".into());
         }
         requests.push(json!({"kind":"http.request","id":"instruments","continuation":"instruments_result",
-            "url":format!("{ORIGIN}{CONTRACT}"),"method":"GET","max_response_bytes":1024*1024,
+            "url":format!("{TRADE_ORIGIN}{CONTRACT}"),"method":"GET","max_response_bytes":1024*1024,
             "response_json_paths":{"code":["code"],"symbols":["data","*","symbol"],"statuses":["data","*","status"],"open":["data","*","apiStateOpen"]}}));
         json!({"title":"Choose instrument","message":"Loading current available contracts"})
     } else {
@@ -2264,10 +2579,23 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
         if now <= 0 {
             return Err("Invalid observation time".into());
         }
-        let action = input.action.as_str();
+        let action = if SWEEP_EXECUTION {
+            match input.action.as_str() {
+                "sweep_cycle" => "cycle",
+                "cycle" => return Err("Start the new LIVE assignment before trading".into()),
+                action => action,
+            }
+        } else {
+            input.action.as_str()
+        };
         if matches!(
             action,
-            "timeframes" | "instruments" | "instruments_capabilities" | "instruments_result"
+            "timeframes"
+                | "observation_sources"
+                | "observation_timeframes"
+                | "instruments"
+                | "instruments_capabilities"
+                | "instruments_result"
         ) {
             return choices(&input);
         }
@@ -2284,12 +2612,33 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
         if c.version != 2 {
             return Err("Unsupported package checkpoint".into());
         }
+        if action == "observe" && SWEEP_EXECUTION {
+            if input
+                .execution
+                .as_ref()
+                .is_some_and(|e| e["running"] == true)
+            {
+                return Err("End the current assignment before switching to observation".into());
+            }
+            c.retire_assignment()?;
+            c.sweep_assignment = false;
+        }
+        if action == "observe" || (c.observation.is_some() && !c.sweep_assignment) {
+            return observation::run(&input, c);
+        }
+        if SWEEP_EXECUTION && action == "inspect" {
+            return Err("Open Observation mode for a read-only market preview".into());
+        }
         if action == "service_result" {
             c.engine.validate()?;
         }
         let execution = input.execution.as_ref().unwrap_or(&Value::Null);
         let generation = runner_generation(execution);
-        let scheduled = execution["running"] == true;
+        let scheduled = execution["running"] == true
+            && (!SWEEP_EXECUTION
+                || (c.sweep_assignment
+                    && execution["scope"]["action"] == TRADE_CYCLE
+                    && execution["scope"]["access"] == access(true)));
         let mut assignment_changed = false;
         if action != "service_result" && action != "start" && generation.is_some() {
             if scheduled && action == "cycle" && c.awaiting_runner {
@@ -2369,6 +2718,24 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
                 && next.detection_length == c.engine.settings.detection_length)
                 .then(|| std::mem::take(&mut c.engine.frames));
             engine(&mut c, &mut w, "start", None, Some(configured), now)?;
+            if SWEEP_EXECUTION {
+                if c.engine.account.is_none() {
+                    return Err("Connect a BingX LIVE account before Start".into());
+                }
+                if !crate::paper::SIGNAL_TIMEFRAMES.contains(&next.timeframes.as_str()) {
+                    return Err("Choose one signal timeframe (5m, 15m or 30m) before Start".into());
+                }
+                c.sweep_assignment = true;
+                let observation = match c.observation.take() {
+                    Some(observation) => observation,
+                    None => Observation::new(&next.symbol)?,
+                };
+                c.observation = Some(observation);
+                c.observation.as_mut().unwrap().start(
+                    &json!({"symbol":next.symbol,"timeframe":next.timeframes,"source":"market"}),
+                    generation,
+                )?;
+            }
             if let Some(mut frames) = candles {
                 for frame in &mut frames {
                     frame.checked_at_ms = None;
@@ -2435,11 +2802,35 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
                     proven_preflight_failure(&mut c, &mut w, now)?;
                 }
             }
-            engine(&mut c, &mut w, action, None, settings, now).map(|_| {
-                if matches!(action, "open" | "cycle" | "refresh_order") {
-                    queue_trade_result(&c, &mut w);
+            if SWEEP_EXECUTION && action == "cycle" {
+                if c.engine
+                    .entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.attempted && !entry.not_sent())
+                {
+                    engine(&mut c, &mut w, "refresh_order", None, None, now)?;
+                } else if enabled
+                    && c.new_entries
+                    && !c.blocked_symbols.contains(&c.engine.settings.symbol)
+                {
+                    c.engine.entry = None;
+                    let observation = c
+                        .observation
+                        .as_mut()
+                        .ok_or("Start a LIVE assignment first")?;
+                    let (read, request) = observation.begin(generation)?;
+                    w.signal_read = Some(read);
+                    w.signal_request = Some(request);
                 }
-            })
+                queue_trade_result(&c, &mut w);
+                Ok(())
+            } else {
+                engine(&mut c, &mut w, action, None, settings, now).map(|_| {
+                    if matches!(action, "open" | "cycle" | "refresh_order") {
+                        queue_trade_result(&c, &mut w);
+                    }
+                })
+            }
         };
         if let Err(error) = operation {
             if !unavailable_trade_result(&mut w, &error) {
@@ -2560,6 +2951,250 @@ mod tests {
             ..Checkpoint::default()
         }
     }
+
+    #[cfg(feature = "live-sweep")]
+    #[test]
+    fn live_sweep_bracket_survives_lost_receipt_and_reports_fills() {
+        use paper_workspace::reply_to_live_fixture;
+        const CLOSE: i64 = 1_795_954_500_000;
+        let generation = "b".repeat(64);
+        let mut settings = json!(Settings::default());
+        settings["symbol"] = json!("ZIL-USDT");
+        let call = |action: &str, previous: &Value, response: Value, now, owner: &str| {
+            let input = json!({
+                "api_version":2,"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
+                "action":if action=="cycle" {TRADE_CYCLE} else {action},"state":previous["state"],"context":previous["context"],"result":response,
+                "settings":settings,"observed_at_ms":now,
+                "execution":{"preparing_start":action=="start","running":action!="connect" && action!="start",
+                    "runner_generation":owner,"scope":{"action":TRADE_CYCLE,"access":access(true)}}
+            });
+            serde_json::from_slice::<Value>(&evaluate_json(&serde_json::to_vec(&input).unwrap()))
+                .unwrap()
+        };
+        let success = |envelope: Value| {
+            assert_eq!(envelope["status"], "executed", "{envelope}");
+            envelope["result"].clone()
+        };
+        let mut plan = Value::Null;
+        let mut sent = 0;
+        let mut mutation = Value::Null;
+        let mut service_exchange = |mut step: Value, now, confirmation, phase| {
+            for _ in 0..220 {
+                let request = &step["requests"][0];
+                if request.is_null() {
+                    return step;
+                }
+                let context: Work = serde_json::from_value(step["context"].clone()).unwrap();
+                let reply = if let Some(read) = context.signal_read {
+                    assert!(request["auth"].is_null());
+                    reply_to_live_fixture(read, confirmation).unwrap()
+                } else {
+                    let job = context.job.unwrap();
+                    let url = request["url"].as_str().unwrap();
+                    if request["auth"].is_object() {
+                        assert!(url.starts_with(TRADE_ORIGIN));
+                        assert_eq!(request["credential"], "default");
+                    }
+                    if request["method"] == "POST" {
+                        sent += 1;
+                        assert!(url.starts_with(TRADE_ORIGIN));
+                        assert!(url.contains("timeInForce=IOC"));
+                        assert!(url.contains("takeProfit=") && url.contains("stopLoss="));
+                        assert_eq!(step["state"]["intents"].as_object().unwrap().len(), 1);
+                        plan = job["plan"].clone();
+                        assert!(same_price(
+                            number(&plan["sweep"]["target"]).unwrap(),
+                            0.000824
+                        ));
+                        mutation = step.clone();
+                        json!({"id":request["id"], "outcome":"unknown"})
+                    } else {
+                        assert_eq!(request["method"], "GET");
+                        let quantity = plan["quantity"].as_f64().unwrap_or(0.0);
+                        let filled = (quantity * 0.4 * 1000.0).floor() / 1000.0;
+                        let client = plan.is_object().then(|| entry_id(&plan)[..40].to_owned());
+                        let entry = json!({"orderID":"123","symbol":"ZIL-USDT","clientOrderId":client,
+                            "positionID":"456","side":"BUY","positionSide":"LONG","type":"LIMIT",
+                            "origQty":quantity,"price":plan["price"],"executedQty":filled,"avgPrice":"0.0007979",
+                            "status":if phase < 2 {"PARTIALLYFILLED"} else {"CANCELLED"}});
+                        let target = json!({"orderID":"789","positionID":"456","symbol":"ZIL-USDT",
+                            "positionSide":"LONG","side":"SELL","type":"TAKE_PROFIT_MARKET","workingType":"CONTRACT_PRICE",
+                            "origQty":filled,"price":0,"stopPrice":plan["sweep"]["target"],
+                            "status":if phase < 2 {"NEW"} else {"FILLED"},"executedQty":if phase < 2 {0.0} else {filled}});
+                        let body = match job["stage"].as_str().unwrap() {
+                            "uid" => json!({"uid":"123456789"}),
+                            "balance" => json!([{"asset":"USDT","availableMargin":1000}]),
+                            "leverage" => json!({"longLeverage":2,"shortLeverage":2}),
+                            "contract" => {
+                                json!([{"symbol":"ZIL-USDT","status":1,"apiStateOpen":true,
+                                "pricePrecision":8,"quantityPrecision":3,"tradeMinQuantity":1,"tradeMinUSDT":0.1}])
+                            }
+                            "mode" => json!({"dualSidePosition":true}),
+                            "entry_quote" => json!({"book_ticker":{"symbol":"ZIL-USDT","time":now,
+                                "bid_price":0.000797,"ask_price":0.0007979}}),
+                            "order" | "result_order" => json!({"order":entry}),
+                            "positions" | "result_positions" if phase == 1 => {
+                                json!([{"symbol":"ZIL-USDT",
+                                "positionId":"456","positionSide":"LONG","positionAmt":filled,"avgPrice":"0.0007979"}])
+                            }
+                            "open" if phase == 1 => {
+                                json!({"orders":[target,{"orderID":"790","positionID":"456","symbol":"ZIL-USDT",
+                                "positionSide":"LONG","side":"SELL","type":"STOP_MARKET","workingType":"CONTRACT_PRICE",
+                                "origQty":filled,"price":0,"executedQty":0,"stopPrice":plan["stop_price"],"status":"NEW"}]})
+                            }
+                            "positions" | "open" | "result_positions" | "result_open" => json!([]),
+                            "result_history" => json!({"orders":[target]}),
+                            "result_fills" => {
+                                let opening = job["index"] == 0;
+                                json!({"fill_orders":[{"symbol":"ZIL-USDT","orderId":if opening {"123"} else {"789"},
+                                    "side":if opening {"BUY"} else {"SELL"},"filledTm":CLOSE + 3_000,
+                                    "volume":filled,"price":if opening {0.0007979} else {0.000825},
+                                    "commission":-0.01,"currency":"USDT"}]})
+                            }
+                            other => panic!("Unexpected LIVE request {other} at {url}"),
+                        };
+                        json!({"id":request["id"],"outcome":"response","status":200,
+                            "body":json!({"code":0,"data":body}).to_string()})
+                    }
+                };
+                step = success(call("service_result", &step, reply, now, &generation));
+            }
+            panic!("LIVE cycle exceeded fixture limit")
+        };
+        let legacy = json!({"api_version":2,"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
+            "action":"cycle","observed_at_ms":CLOSE,"execution":{"running":true,"runner_generation":generation}});
+        let refused: Value =
+            serde_json::from_slice(&evaluate_json(&serde_json::to_vec(&legacy).unwrap())).unwrap();
+        assert_eq!(refused["status"], "rejected");
+        let opened = success(call(
+            "connect",
+            &Value::Null,
+            Value::Null,
+            CLOSE - 900_000,
+            &generation,
+        ));
+        let connected = service_exchange(opened, CLOSE - 900_000, false, 0);
+        assert!(connected["view"]["access"]["network"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| rule["methods"] == json!(["GET"])));
+        assert_eq!(
+            connected["view"]["schedule"]["access"]["network"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|rule| rule["methods"].as_array().unwrap().contains(&json!("POST")))
+                .map(|rule| rule["origin"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [TRADE_ORIGIN]
+        );
+        let started = success(call("start", &connected, Value::Null, CLOSE - 900_000, ""));
+        assert_eq!(started["state"]["awaiting_runner"], true);
+        let invalid = json!({"api_version":2,"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
+            "state":started["state"],"action":TRADE_CYCLE,"observed_at_ms":CLOSE,
+            "execution":{"running":true,"runner_generation":generation,"scope":{"action":"cycle","access":access(true)}}});
+        let denied: Value =
+            serde_json::from_slice(&evaluate_json(&serde_json::to_vec(&invalid).unwrap())).unwrap();
+        assert_eq!(denied["result"]["requests"], json!([]));
+        let cold = success(call(
+            "cycle",
+            &started,
+            Value::Null,
+            CLOSE - 898_000,
+            &generation,
+        ));
+        let warmed = service_exchange(cold, CLOSE - 898_000, false, 0);
+        assert!(warmed["state"]["engine"]["entry"].is_null());
+        let next = success(call(
+            "cycle",
+            &warmed,
+            Value::Null,
+            CLOSE + 2_000,
+            &generation,
+        ));
+        let accepted = service_exchange(next, CLOSE + 2_000, true, 0);
+        assert_eq!(
+            accepted["state"]["engine"]["entry"]["evidence"]["status"], "partial",
+            "{}",
+            accepted["view"]["message"]
+        );
+        let next = success(call(
+            "cycle",
+            &accepted,
+            Value::Null,
+            CLOSE + 4_000,
+            &generation,
+        ));
+        let protected = service_exchange(next, CLOSE + 4_000, true, 1);
+        let info = protected["view"]["message"].as_str().unwrap();
+        assert!(
+            info.contains("Stop protection: Full observed quantity covered"),
+            "{info}"
+        );
+        assert!(
+            info.contains("Take-profit protection: Full observed quantity covered"),
+            "{info}"
+        );
+        let other_generation = "c".repeat(64);
+        let restarted = success(call(
+            "cycle",
+            &protected,
+            Value::Null,
+            CLOSE + 6_000,
+            &other_generation,
+        ));
+        assert_eq!(restarted["requests"], json!([]));
+        assert_eq!(restarted["state"]["manual_orders"][0]["order_id"], "123");
+        let next = success(call(
+            "cycle",
+            &protected,
+            Value::Null,
+            CLOSE + 8_000,
+            &generation,
+        ));
+        let completed = service_exchange(next, CLOSE + 8_000, true, 2);
+        let info = completed["view"]["message"].as_str().unwrap();
+        assert!(info.contains("Last trade") && info.contains("TP"), "{info}");
+        assert_eq!(sent, 1);
+        let late = call(
+            "service_result",
+            &mutation,
+            json!({"outcome":"unknown"}),
+            CLOSE + 10_000,
+            &other_generation,
+        );
+        assert_eq!(late["status"], "rejected");
+    }
+
+    #[test]
+    fn observation_preserves_previous_order_evidence_without_adoption_or_dispatch() {
+        let mut checkpoint = managed("partial", 0.5);
+        checkpoint.runner_generation = Some("a".repeat(64));
+        let plan = e(&checkpoint)["entry"]["plan"].clone();
+        checkpoint
+            .intents
+            .insert(entry_id(&plan), "order.entry.place".into());
+        let saved = json!(checkpoint);
+        let call = |execution| {
+            let raw = json!({
+                "schema_version":1,"api_version":2,"plugin_id":PLUGIN_ID,"host_method":"workspace",
+                "action":"observe","state":saved,"execution":execution,"observed_at_ms":100_000_001
+            });
+            serde_json::from_slice::<Value>(&evaluate_json(&serde_json::to_vec(&raw).unwrap()))
+                .unwrap()
+        };
+        assert_eq!(call(json!({"running":true}))["status"], "rejected");
+        let observer = call(json!({"running":false}));
+        assert_eq!(observer["status"], "executed");
+        assert_eq!(observer["result"]["requests"], json!([]));
+        let next = &observer["result"]["state"];
+        assert!(next["engine"]["entry"].is_null());
+        assert_eq!(next["intents"], saved["intents"]);
+        assert_eq!(next["manual_orders"][0]["order_id"], "123");
+        assert!(next["runner_generation"].is_null());
+    }
+
     fn observe(
         mut c: Checkpoint,
         status: &str,

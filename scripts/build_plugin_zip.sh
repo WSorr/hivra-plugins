@@ -22,6 +22,8 @@ if [[ "${2:-}" == "--paper" && "$PLUGIN_NAME" == "jack_ventura_plugin" && $# -eq
 elif [[ $# -ne 1 ]]; then
   echo "usage: $0 <plugin_dir_name> [--paper]"
   exit 1
+elif [[ "$PLUGIN_NAME" == "jack_ventura_plugin" ]]; then
+  FEATURE_ARGS=(--features live-sweep)
 fi
 
 if [[ ! -d "$PLUGIN_DIR" ]]; then

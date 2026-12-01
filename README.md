@@ -264,3 +264,27 @@ and does not model fees, slippage, queue priority, or fills between observations
 It runs on demand. Context reads at most one bounded page per action and
 neither delays nor authorizes a paper entry. The workspace shows the latest
 unfinished assignment retired to manual management.
+
+### Jack Ventura 0.2.11 LIVE test
+
+Import the verified Jack Ventura ZIP in **Capsule → Plugins → Add package**.
+Use Hivra test13 or a compatible build that passes the executor process
+generation through workspace Start. On a VPS, use the matching bundled runtime.
+Select a contract and one signal timeframe (**5m**, **15m** or **30m**).
+**Connect BingX LIVE** reads the account. **Start LIVE** delegates real
+order placement to this assignment. Stop or revoke through the existing
+workspace controls. Previous assignments' orders, positions and exchange-side
+SL/TP remain under manual management.
+
+The LIVE cycle waits for a new closed-bar sweep and reclaim and requires
+a same-timeframe target. Warm-up, gaps, stale quotes, conflicting exposure
+and incompatible sizing block a new entry. The entry is a price-limited
+IOC with fixed attached SL and TP. The workspace reports exchange-confirmed
+fills and protection separately from requested prices. A lost response is
+reconciled by exact client order ID. Stop and take-profit triggers can fill
+at different prices. Existing assignments are never adopted on restart.
+
+The offline fixture covers the same package workflow with recorded market
+data and mocked exchange responses. This prerelease is for controlled LIVE
+acceptance on the tester's designated account. Use **Observation mode**
+for public market reads.

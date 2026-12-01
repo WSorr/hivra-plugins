@@ -3,6 +3,8 @@ mod service;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 
+const SWEEP_EXECUTION: bool = cfg!(feature = "live-sweep");
+const ENVIRONMENT: &str = "LIVE";
 pub const PLUGIN_ID: &str = "hivra.contract.jack-ventura.v1";
 const TIMEFRAMES: [(&str, i64); 6] = [
     ("1d", 86_400_000),
@@ -40,7 +42,7 @@ struct Settings {
 }
 
 fn all_timeframes() -> String {
-    "all".into()
+    if SWEEP_EXECUTION { "15m" } else { "all" }.into()
 }
 
 fn is_all_timeframes(value: &String) -> bool {
@@ -83,8 +85,10 @@ impl Settings {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if !matches!(self.timeframes.as_str(), "all" | "5m" | "1m") {
-            return Err("Timeframes must be all, 5m or 1m".into());
+        let known = matches!(self.timeframes.as_str(), "all" | "5m" | "1m")
+            || (SWEEP_EXECUTION && paper::SIGNAL_TIMEFRAMES.contains(&self.timeframes.as_str()));
+        if !known {
+            return Err("Unknown timeframe".into());
         }
         let parts: Vec<_> = self.symbol.split('-').collect();
         if self.symbol.len() > 64
@@ -767,7 +771,7 @@ struct AccountSnapshot {
 
 impl AccountSnapshot {
     fn validate(&self) -> Result<(), String> {
-        if self.endpoint != "LIVE"
+        if self.endpoint != ENVIRONMENT
             || self.account_id.len() != 64
             || !self
                 .account_id
@@ -823,6 +827,15 @@ struct EntryPlan {
     leverage: u32,
     prepared_at_ms: i64,
     expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sweep: Option<SweepOrder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SweepOrder {
+    signal_id: String,
+    target: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1038,6 +1051,18 @@ impl ManagedEntry {
                 .any(|n| !n.is_finite() || *n <= 0.0)
             || (p.side == "long" && (p.price > p.line_price || p.stop_price >= p.price))
             || (p.side == "short" && (p.price < p.line_price || p.stop_price <= p.price))
+            || (!SWEEP_EXECUTION && p.sweep.is_some())
+            || p.sweep.as_ref().is_some_and(|sweep| {
+                sweep.signal_id.is_empty()
+                    || sweep.signal_id.len() > 128
+                    || !sweep.target.is_finite()
+                    || sweep.target <= 0.0
+                    || if p.side == "long" {
+                        sweep.target <= p.price
+                    } else {
+                        sweep.target >= p.price
+                    }
+            })
         {
             return Err("Invalid managed entry".into());
         }
@@ -1452,7 +1477,6 @@ fn evaluate_state(input: Input<'_>, mut state: State) -> Result<Output<'_>, Stri
             {
                 return Err("Settings changed; prepare an entry again".into());
             }
-            let current_price = state.current_price.ok_or("No current market quote")?;
             let entry = state.entry.as_mut().ok_or("Prepare an entry first")?;
             if entry.attempted && !entry.not_sent() {
                 return Err("This entry was already attempted; refresh its exact order".into());
@@ -1460,10 +1484,13 @@ fn evaluate_state(input: Input<'_>, mut state: State) -> Result<Output<'_>, Stri
             if observed > entry.plan.expires_at_ms || observed < entry.plan.prepared_at_ms {
                 return Err("Draft history window expired; prepare a fresh entry".into());
             }
-            if (entry.plan.side == "long" && current_price <= entry.plan.price)
-                || (entry.plan.side == "short" && current_price >= entry.plan.price)
-            {
-                return Err("Price already passed this entry; prepare a fresh entry".into());
+            if entry.plan.sweep.is_none() {
+                let current_price = state.current_price.ok_or("No current market quote")?;
+                if (entry.plan.side == "long" && current_price <= entry.plan.price)
+                    || (entry.plan.side == "short" && current_price >= entry.plan.price)
+                {
+                    return Err("Price already passed this entry; prepare a fresh entry".into());
+                }
             }
             entry.attempted = true;
             entry.evidence = None;
@@ -2030,6 +2057,7 @@ fn prepare_entry(state: &mut State, observed: i64) -> Result<(), String> {
             leverage: leverage as u32,
             prepared_at_ms: observed,
             expires_at_ms: observed + ENTRY_HISTORY_WINDOW,
+            sweep: None,
         },
         attempted: false,
         evidence: None,
