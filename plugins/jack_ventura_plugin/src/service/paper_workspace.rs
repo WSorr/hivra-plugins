@@ -1,7 +1,10 @@
-use super::{market_access, Invocation, PackageEnvelope, PackageOutput, R};
+#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+use super::PackageEnvelope;
+use super::{market_access, Invocation, PackageOutput, R};
 use crate::paper::{
     quote_observed_at, venue_time, CandlePage, Configuration, Review, VENUE_CLOCK_URL,
 };
+#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
 use crate::INPUT_LIMIT;
 use serde::{Deserialize, Serialize};
 use serde_json::{
@@ -11,6 +14,9 @@ use serde_json::{
 };
 use std::collections::BTreeMap;
 
+pub(in crate::service) mod observation;
+
+#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
 const ID: &str = "hivra.contract.jack-ventura-paper.v1";
 const ICP: &str = "review_icp";
 const MNT: &str = "review_mnt";
@@ -105,6 +111,7 @@ impl Trade {
         })
     }
 
+    #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
     fn status(&self) -> &'static str {
         if self.exit.is_some() {
             "Closed"
@@ -182,7 +189,7 @@ enum Step {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Read {
+pub(in crate::service) struct Read {
     preset: String,
     base_revision: u64,
     context_frame: Option<String>,
@@ -199,6 +206,8 @@ struct Read {
     retry: u8,
     generation: Option<String>,
     recorded_clock: Option<i64>,
+    #[serde(default)]
+    observing: bool,
 }
 
 impl Read {
@@ -225,6 +234,7 @@ impl Read {
             book: None,
             retry: 0,
             recorded_clock: None,
+            observing: false,
         }
     }
 
@@ -251,7 +261,7 @@ impl Read {
         } else if self.context_frame.is_some() {
             self.commit_context(saved)?;
             return Ok(None);
-        } else if let Some(page) = review.touch_page(self.clock) {
+        } else if let Some(page) = review.touch_page(self.clock).filter(|_| !self.observing) {
             self.step = Step::Touch;
             get("touch", page.public_url(&self.config().symbol)?)
         } else {
@@ -420,6 +430,9 @@ fn resume(saved: &mut Saved, run: &mut Read, result: &Value) -> R<Option<Value>>
         Step::Listing => {
             let review = run.review.as_mut().ok_or("Missing paper calculation")?;
             let changed = review.assess_listing(&response(result, "listing")?, run.clock)?;
+            if changed && run.observing && run.context_frame.is_some() {
+                return Err("Daily listing differs from active history".into());
+            }
             if run.retry_short_page {
                 if !changed {
                     return Err("Missing candles in the verified contract history".into());
@@ -607,6 +620,16 @@ fn quote(symbol: &str, time: i64, bid: f64, ask: f64) -> Value {
     }}})
 }
 
+#[cfg(all(test, feature = "live-sweep"))]
+pub(in crate::service) fn reply_to_live_fixture(mut read: Read, confirmation: bool) -> R<Value> {
+    read.recorded_clock = Some(if confirmation {
+        DEMO_CLOSE
+    } else {
+        DEMO_RECLAIM
+    });
+    recorded_reply(&read)
+}
+
 fn recorded_reply(run: &Read) -> R<Value> {
     let clock = run.recorded_clock.ok_or("Missing replay clock")?;
     let reply = match &run.step {
@@ -654,6 +677,7 @@ fn recorded_reply(run: &Read) -> R<Value> {
     Ok(reply)
 }
 
+#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
 fn recorded_order(trade: &mut Trade) -> R<()> {
     let (bid, ask, liquidity) = if trade.filled == 0.0 {
         (0.000796, 0.000797, 0.4)
@@ -666,6 +690,7 @@ fn recorded_order(trade: &mut Trade) -> R<()> {
     trade.observe(&quote("ZIL-USDT", clock, bid, ask), clock, liquidity)
 }
 
+#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
 fn view(saved: &Saved, reading: bool, error: Option<&str>, known: bool) -> Value {
     let status = if reading {
         "Reading closed BingX candles".into()
@@ -835,6 +860,7 @@ fn view(saved: &Saved, reading: bool, error: Option<&str>, known: bool) -> Value
         "rows":rows,"access":market_access()})
 }
 
+#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
 fn run(raw: &[u8]) -> R<PackageOutput> {
     if raw.len() > INPUT_LIMIT {
         return Err("Paper invocation exceeds its bound".into());
@@ -1030,6 +1056,7 @@ fn run(raw: &[u8]) -> R<PackageOutput> {
     })
 }
 
+#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
 pub(crate) fn evaluate(raw: &[u8]) -> Vec<u8> {
     let envelope = match run(raw) {
         Ok(output) => PackageEnvelope {

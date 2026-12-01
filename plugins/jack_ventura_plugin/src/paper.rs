@@ -14,6 +14,7 @@ const DAY_MS: i64 = 86_400_000;
 const WEEK_MS: i64 = 7 * DAY_MS;
 // The first Monday after the Unix epoch is 1970-01-05 00:00 UTC.
 const MONDAY_MS: i64 = 4 * DAY_MS;
+pub(crate) const SIGNAL_TIMEFRAMES: [&str; 3] = ["5m", "15m", "30m"];
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -58,7 +59,7 @@ impl Configuration {
             ..Settings::default()
         }
         .validate()?;
-        if !matches!(self.signal_timeframe.as_str(), "5m" | "15m" | "30m") {
+        if !SIGNAL_TIMEFRAMES.contains(&self.signal_timeframe.as_str()) {
             return Err("Signal timeframe must be 5m, 15m or 30m".into());
         }
         if self.context_timeframes.iter().enumerate().any(|(i, tf)| {
@@ -770,7 +771,6 @@ impl Review {
         provider_rows(raw).is_ok_and(|rows| rows.len() < limit as usize)
     }
 
-    #[cfg(all(feature = "paper-workspace", any(test, target_arch = "wasm32")))]
     pub(super) fn lane(&self, timeframe: &str) -> Result<Self> {
         let frame = self.frames.get(timeframe).ok_or("Unknown candle frame")?;
         Ok(Self {
@@ -782,7 +782,6 @@ impl Review {
         })
     }
 
-    #[cfg(all(feature = "paper-workspace", any(test, target_arch = "wasm32")))]
     pub(super) fn merge_lane(&mut self, mut lane: Self, clock_ms: i64) -> Result<bool> {
         self.plan(clock_ms)?;
         if lane.config != self.config
@@ -812,17 +811,15 @@ impl Review {
         Ok(changed_epoch)
     }
 
-    #[cfg(all(feature = "paper-workspace", any(test, target_arch = "wasm32")))]
     pub(super) fn needs_listing(&self) -> bool {
         self.listing_ms.is_none()
     }
 
-    #[cfg(all(feature = "paper-workspace", any(test, target_arch = "wasm32")))]
+    #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
     pub(super) fn latest_venue_time(&self) -> Option<i64> {
         self.last_venue_time_ms
     }
 
-    #[cfg(all(feature = "paper-workspace", any(test, target_arch = "wasm32")))]
     pub(super) fn frame_is_current(&self, timeframe: &str, clock_ms: i64) -> bool {
         self.frames.get(timeframe).is_some_and(|frame| {
             let span = frame_span(timeframe).expect("validated timeframe");
@@ -850,7 +847,6 @@ impl Review {
         )
     }
 
-    #[cfg(all(feature = "paper-workspace", any(test, target_arch = "wasm32")))]
     pub(super) fn workspace_page(&self, clock_ms: i64) -> Result<Option<CandlePage>> {
         let Some(mut page) = self.plan(clock_ms)?.into_iter().next() else {
             return Ok(None);
@@ -869,7 +865,6 @@ impl Review {
 
     /// A workspace continuation owns this staging copy. Its cursor becomes
     /// durable only when all required pages have been received and validated.
-    #[cfg(all(feature = "paper-workspace", any(test, target_arch = "wasm32")))]
     pub(super) fn stage_workspace_page(
         &mut self,
         clock_ms: i64,
