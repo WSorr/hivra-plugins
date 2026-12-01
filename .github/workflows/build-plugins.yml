@@ -91,6 +91,7 @@ jobs:
           python3 scripts/validate_plugins.py
           cargo fmt --all -- --check
           cargo test --workspace --locked
+          cargo test --locked -p hivra_jack_ventura_plugin --features live-sweep timeframe_chooser
           cargo test --locked -p hivra_jack_ventura_plugin --features live-sweep live_sweep_bracket
           python3 scripts/validate_catalog.py --self-test --dist-dir dist/candidate-a --allow-unbound-artifacts
 
