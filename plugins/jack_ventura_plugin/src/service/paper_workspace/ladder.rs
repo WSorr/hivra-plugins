@@ -2,7 +2,9 @@ use super::{
     market_access, to_raw_value, Invocation, PackageEnvelope, PackageOutput, Saved, Trade, ID,
     INPUT_LIMIT, R,
 };
-use crate::paper::{quote_observed_at, Configuration, EntryZone, PaperTarget, Review};
+use crate::paper::{
+    quote_observed_at, Configuration, EntryZone, PaperTarget, Review, LADDER_TARGET_FRAMES,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -16,6 +18,8 @@ const BAR: i64 = 900_000;
 const QUOTE_MAX_AGE: i64 = 60_000;
 const DEMO_SYMBOL: &str = "BTC-USDT";
 const SCHEMA: u32 = 2;
+const MARKET_CYCLE: &str = "paper_market_cycle";
+const MARKET_INTERVAL_SECONDS: u32 = 15;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum Mode {
@@ -47,6 +51,36 @@ struct Selection {
     mode: Mode,
     budget: f64,
     recorded: bool,
+    #[serde(default)]
+    scenario: Scenario,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+enum Scenario {
+    #[default]
+    Priority,
+    ThirtyMinutes,
+    Daily,
+}
+
+impl Scenario {
+    const ALL: [Self; 3] = [Self::Priority, Self::ThirtyMinutes, Self::Daily];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Priority => "15m priority",
+            Self::ThirtyMinutes => "30m fallback",
+            Self::Daily => "1D fallback, then 15m recovers",
+        }
+    }
+
+    fn has_initial_frame(self, frame: &str) -> bool {
+        match self {
+            Self::Priority => true,
+            Self::ThirtyMinutes => frame != ACTIVE,
+            Self::Daily => matches!(frame, ZONES | "1d"),
+        }
+    }
 }
 
 impl Default for Selection {
@@ -56,18 +90,21 @@ impl Default for Selection {
             mode: Mode::FirstSweep,
             budget: 3.0,
             recorded: false,
+            scenario: Scenario::default(),
         }
     }
 }
 
 impl Selection {
     fn calculation(&self) -> R<Review> {
-        Review::new(Configuration {
+        let mut review = Review::new(Configuration {
             symbol: self.symbol.clone(),
             signal_timeframe: ACTIVE.into(),
             context_timeframes: vec![ZONES.into()],
             ..Configuration::default()
-        })
+        })?;
+        review.enable_ladder_target_frames();
+        Ok(review)
     }
 
     fn read(value: Option<&Value>, previous: &Self, recorded: bool) -> R<Self> {
@@ -99,6 +136,13 @@ impl Selection {
             mode,
             budget,
             recorded,
+            scenario: match value["scenario"].as_str() {
+                Some(label) => Scenario::ALL
+                    .into_iter()
+                    .find(|scenario| scenario.label() == label)
+                    .ok_or("Choose a supported recorded target scenario")?,
+                None => previous.scenario,
+            },
         };
         selection.calculation()?;
         Ok(selection)
@@ -394,6 +438,10 @@ struct State {
     step: u8,
     gap: bool,
     note: String,
+    #[serde(default)]
+    maintenance_index: usize,
+    #[serde(default)]
+    market_clock: Option<i64>,
 }
 
 impl Default for State {
@@ -402,7 +450,7 @@ impl Default for State {
             paper_ladder_version: SCHEMA, selection: Selection::default(), generation: None,
             revision: 0, review: None, tick: None, watch: None, sweep: None,
             first_sweep_quote: None, ladder: None,
-            manual: Vec::new(), step: 0, gap: false,
+            manual: Vec::new(), step: 0, gap: false, maintenance_index: 0, market_clock: None,
             note: "Choose an entry mode and load a recorded scenario or start a public market simulation.".into(),
         }
     }
@@ -417,6 +465,9 @@ impl State {
         if matches!(marker["paper_ladder_version"].as_u64(), Some(1 | 2)) {
             let mut state: Self =
                 serde_json::from_str(raw.get()).map_err(|_| "Invalid paper ladder state")?;
+            if let Some(review) = &mut state.review {
+                review.enable_ladder_target_frames();
+            }
             if state.paper_ladder_version != SCHEMA {
                 state.paper_ladder_version = SCHEMA;
                 if state.selection.recorded && state.selection.mode == Mode::FirstSweep {
@@ -468,6 +519,8 @@ impl State {
         self.review = None;
         self.tick = None;
         self.step = 0;
+        self.maintenance_index = 0;
+        self.market_clock = None;
     }
 
     fn bind(&mut self, generation: &str) {
@@ -503,7 +556,7 @@ impl State {
             self.review = Some(selection.calculation()?);
         }
         self.selection = selection;
-        self.note = "Loading closed 4H and 15m candles.".into();
+        self.note = "Waiting for closed 4H history and a fresh quote. Target snapshots update independently.".into();
         Ok(())
     }
 
@@ -536,6 +589,9 @@ impl State {
         book: Option<Book>,
         problem: Option<&str>,
     ) -> R<()> {
+        if clock > 0 {
+            self.market_clock = Some(clock);
+        }
         if let Some(problem) = problem {
             self.gap = true;
             self.clear_watch();
@@ -554,46 +610,74 @@ impl State {
             return Ok(());
         }
         let review = self.review.as_ref().ok_or("Paper lane not initialized")?;
+        let decision_clock = book.map_or(clock, |quote| quote.at.max(clock));
+        self.market_clock = Some(decision_clock);
+        if !review.frame_is_current(ZONES, decision_clock) {
+            self.clear_watch();
+            self.gap = true;
+            self.note = "New entry blocked · Confirmed 4H history is not current.".into();
+            return Ok(());
+        }
         let candle = review
             .closed_candle(ACTIVE)
-            .ok_or("Missing closed 15m candle")?
-            .clone();
-        let timely = !self.gap && old_15m.is_some_and(|open| open + BAR == candle.0);
-        if old_15m.is_some_and(|open| open != candle.0) && !timely {
+            .filter(|_| {
+                self.selection.mode == Mode::ConfirmedRetest
+                    && review.frame_is_current(ACTIVE, decision_clock)
+            })
+            .cloned();
+        if self.selection.mode == Mode::ConfirmedRetest && candle.is_none() {
             self.clear_watch();
+            self.gap = true;
+            self.note =
+                "New entry blocked · Confirmed Retest needs current closed 15m history.".into();
+            return Ok(());
         }
-        self.gap = false;
-        if let Some(zone) = &self.watch {
-            if timely && zone.known_ms <= candle.0 && self.selection.mode == Mode::ConfirmedRetest {
-                let (extreme, side) = if zone.buy {
-                    (candle.3, -1.0)
-                } else {
-                    (candle.2, 1.0)
-                };
-                if side * (extreme - zone.far) > 0.0 && self.sweep.is_none() {
-                    self.sweep = Some(Sweep {
-                        breached_at: candle.0 + BAR,
-                        extreme,
-                        reclaimed_at: None,
-                    });
-                }
-                if let Some(sweep) = &mut self.sweep {
-                    if sweep.reclaimed_at.is_none() {
-                        if side * (extreme - sweep.extreme) > 0.0 {
-                            sweep.extreme = extreme;
-                        }
-                        if side * (candle.4 - zone.line) < 0.0 {
-                            sweep.reclaimed_at = Some(candle.0 + BAR);
+        if let Some(candle) = &candle {
+            let timely = !self.gap && old_15m.is_some_and(|open| open + BAR == candle.0);
+            if old_15m.is_some_and(|open| open != candle.0) && !timely {
+                self.clear_watch();
+            }
+            if let Some(zone) = &self.watch {
+                if timely && zone.known_ms <= candle.0 {
+                    let (extreme, side) = if zone.buy {
+                        (candle.3, -1.0)
+                    } else {
+                        (candle.2, 1.0)
+                    };
+                    if side * (extreme - zone.far) > 0.0 && self.sweep.is_none() {
+                        self.sweep = Some(Sweep {
+                            breached_at: candle.0 + BAR,
+                            extreme,
+                            reclaimed_at: None,
+                        });
+                    }
+                    if let Some(sweep) = &mut self.sweep {
+                        if sweep.reclaimed_at.is_none() {
+                            if side * (extreme - sweep.extreme) > 0.0 {
+                                sweep.extreme = extreme;
+                            }
+                            if side * (candle.4 - zone.line) < 0.0 {
+                                sweep.reclaimed_at = Some(candle.0 + BAR);
+                            }
                         }
                     }
                 }
             }
         }
+        self.gap = false;
+        if self.selection.mode == Mode::FirstSweep && book.is_none() {
+            self.first_sweep_quote = None;
+            self.note = "New entry blocked · Fresh paper bid and ask are unavailable.".into();
+            return Ok(());
+        }
         if self.watch.is_none() {
+            let reference = book
+                .map(Book::midpoint)
+                .or_else(|| candle.as_ref().map(|bar| bar.4));
             self.watch = self
                 .review
                 .as_ref()
-                .and_then(|review| review.entry_zone(clock, book.map_or(candle.4, Book::midpoint)));
+                .and_then(|review| review.entry_zone(clock, reference?));
         }
         let Some(zone) = self.watch.clone() else {
             self.note = "Waiting for a known, unswept 4H zone with usable depth.".into();
@@ -607,9 +691,9 @@ impl State {
                         "New entry blocked · Fresh paper bid and ask are unavailable.".into();
                     return Ok(());
                 };
-                if book.at < (candle.0 + BAR).max(zone.known_ms) {
+                if book.at < zone.known_ms {
                     self.first_sweep_quote = None;
-                    self.note = "Waiting for a quote after the latest confirmed candles.".into();
+                    self.note = "Waiting for a quote after confirmation of the 4H line.".into();
                     return Ok(());
                 }
                 match self.first_sweep_crossing(&zone, book) {
@@ -628,11 +712,19 @@ impl State {
                             .into();
                     return Ok(());
                 };
-                if sweep.reclaimed_at.is_none() {
+                let Some(reclaimed) = sweep.reclaimed_at else {
                     self.note = "4H boundary swept · Waiting for the first 15m close back through the 4H line.".into();
                     return Ok(());
+                };
+                if book.is_some_and(|quote| quote.at < reclaimed) {
+                    self.note = "Waiting for a quote after the confirmed 15m reclaim.".into();
+                    return Ok(());
                 }
-                (sweep.extreme, candle.4, clock)
+                (
+                    sweep.extreme,
+                    candle.expect("confirmed retest requires a candle").4,
+                    decision_clock,
+                )
             }
         };
         let Some(book) = book else {
@@ -645,7 +737,7 @@ impl State {
             .and_then(|review| review.ladder_target(zone.buy, reference, known))
         else {
             self.note =
-                "New entry blocked · No eligible unused opposite 15m zone for a fixed target."
+                "New entry blocked · No eligible unused opposite zone in current 15m, 30m, 1H, 4H or 1D snapshots."
                     .into();
             return Ok(());
         };
@@ -690,13 +782,32 @@ fn at(time: i64) -> String {
     )
 }
 
-fn close_label(review: Option<&Review>, frame: &str, span: i64) -> String {
+fn close_label(review: Option<&Review>, frame: &str, clock: Option<i64>) -> String {
     review
-        .and_then(|review| review.closed_candle(frame))
-        .map_or_else(|| "Waiting for history".into(), |bar| at(bar.0 + span))
+        .and_then(|review| Some((review, review.closed_candle(frame)?)))
+        .map_or_else(
+            || "Unavailable".into(),
+            |(review, bar)| {
+                let close = at(bar.0 + crate::duration(frame).expect("known Paper timeframe"));
+                if clock.is_some_and(|clock| review.frame_is_current(frame, clock)) {
+                    close
+                } else {
+                    format!("{close} (not current)")
+                }
+            },
+        )
 }
 
-fn view(state: &State, known: bool) -> Value {
+fn frame_label(frame: &str) -> &str {
+    match frame {
+        "1h" => "1H",
+        "4h" => "4H",
+        "1d" => "1D",
+        _ => frame,
+    }
+}
+
+fn view(state: &State, known: bool, running: bool) -> Value {
     let selection = &state.selection;
     let review = state.review.as_ref();
     let mut message = format!(
@@ -708,8 +819,17 @@ fn view(state: &State, known: bool) -> Value {
     if !known {
         message.push_str("\nPaper changes are paused until the executor generation is available.");
     }
-    let mut details = format!("Closed 4H snapshot: {}\nClosed 15m snapshot: {}\nSimulated public bid/ask fills. One shared risk budget across the three entries.",
-        close_label(review,ZONES,16*BAR),close_label(review,ACTIVE,BAR));
+    let mut details = LADDER_TARGET_FRAMES
+        .into_iter()
+        .map(|frame| {
+            format!(
+                "Closed {} snapshot: {}",
+                frame_label(frame),
+                close_label(review, frame, state.market_clock)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     if let Some(zone) = state
         .ladder
         .as_ref()
@@ -765,13 +885,15 @@ fn view(state: &State, known: bool) -> Value {
         } else {
             "Fully filled".into()
         };
-        message.push_str(&format!("\n{status}\nFixed 15m TP {:.8} · SL {:.8}\nFilled {:.8} of {:.8} · Protected quantity {:.8}",
+        message.push_str(&format!("\n{status}\nFixed {} TP {:.8} · SL {:.8}\nFilled {:.8} of {:.8} · Protected quantity {:.8}",
+            frame_label(&ladder.target.timeframe),
             ladder.target.price,ladder.stop,quantity,ladder.quantity(all),if working { quantity } else {0.0}));
         if let Some(price) = ladder.average_entry {
             details.push_str(&format!("\nAverage simulated entry {:.8}", price));
         }
-        details.push_str(&format!("\nPlan activated at {} · Depth edge {:.8} · Shared risk {:.8} / {:.8} USDT\n15m target geometry known at {}.",
-            at(ladder.activated_at),ladder.depth_edge,ladder.reserved_risk,ladder.risk_budget,at(ladder.target.zone_first_known_ms)));
+        details.push_str(&format!("\nPlan activated at {} · Depth edge {:.8} · Shared risk {:.8} / {:.8} USDT\n{} target geometry known at {}.",
+            at(ladder.activated_at),ladder.depth_edge,ladder.reserved_risk,ladder.risk_budget,
+            frame_label(&ladder.target.timeframe),at(ladder.target.zone_first_known_ms)));
         if let Some(end) = &ladder.end {
             details.push_str(&format!("\nClosed or invalidated at {}. Unfilled remnants are cancelled inside this simulation.",at(end.at)));
         }
@@ -832,31 +954,47 @@ fn view(state: &State, known: bool) -> Value {
 
     let mut actions = Vec::new();
     if known {
-        actions.push(json!({"id":"load_ladder_demo","label":"Load recorded BTC 4H/15m scenario"}));
-        actions.push(json!({"id":"start_ladder_market","label":"Start public paper review","host":"workspace.authorize"}));
-        if state.review.is_some() && (!selection.recorded || state.step < 5) {
-            actions.push(if selection.recorded {
+        if running {
+            actions.push(json!({"id":"stop_ladder_market","label":"Stop public paper review","host":"workspace.stop","settings":false}));
+        } else {
+            actions
+                .push(json!({"id":"load_ladder_demo","label":"Load recorded BTC 4H/15m scenario"}));
+            actions.push(json!({"id":"start_ladder_market","label":"Start public paper review","host":"workspace.start"}));
+            if state.review.is_some() && selection.recorded && state.step < 5 {
+                actions.push(
                 json!({"id":"advance_ladder_demo","label":"Replay next observation","settings":false})
-            } else {
-                json!({"id":"refresh_ladder_market","label":"Refresh market and paper orders","host":"workspace.authorize","settings":false})
-            });
+                );
+            }
         }
     }
     json!({
         "title":"Jack Ventura Paper",
-        "summary":if selection.recorded { "Simulation only · Recorded synthetic 4H/15m data" } else { "Simulation only · Public BingX market data" },
+        "summary":if selection.recorded { format!("Simulation only · Recorded BTC data · {}",selection.scenario.label()) } else { "Simulation only · Public BingX market data".to_owned() },
         "message":message,"details":details,"details_title":"Paper calculation and execution",
         "actions":actions,"access":market_access(),
+        "schedule":{"version":2,"action":MARKET_CYCLE,"interval_seconds":MARKET_INTERVAL_SECONDS,
+            "access":market_access(),"description":"Observe a public BingX order book and update confirmed candles for local simulated orders. Uses public reads only."},
         "fields":[{"id":"symbol","type":"text","label":"BingX contract","value":selection.symbol},
             {"id":"mode","type":"choice","label":"Entry mode","value":selection.mode.label(),"source":{"action":"ladder_modes"}},
+            {"id":"scenario","type":"choice","label":"Recorded take-profit scenario","value":selection.scenario.label(),"source":{"action":"ladder_scenarios"}},
             {"id":"risk_budget","type":"text","label":"Shared paper risk (USDT)","value":selection.budget}],
         "columns":["Depth","Limit price","Quantity","Filled","Status"],"rows":rows
     })
 }
 
-fn modes() -> Value {
-    json!({"title":"Choose entry mode","message":"Place limits on the first observed crossing of the 4H line or wait for a confirmed 15m reclaim.",
-        "details":"","options":[Mode::FirstSweep.label(),Mode::ConfirmedRetest.label()],"fields":[],"actions":[],"columns":[],"rows":[]})
+fn choices(action: &str) -> Value {
+    let (title, options) = if action == "ladder_modes" {
+        (
+            "Choose entry mode",
+            vec![Mode::FirstSweep.label(), Mode::ConfirmedRetest.label()],
+        )
+    } else {
+        (
+            "Choose recorded take-profit scenario",
+            Scenario::ALL.map(Scenario::label).to_vec(),
+        )
+    };
+    json!({"title":title,"message":"","details":"","options":options,"fields":[],"actions":[],"columns":[],"rows":[]})
 }
 
 fn run(raw: &[u8]) -> R<PackageOutput> {
@@ -875,18 +1013,23 @@ fn run(raw: &[u8]) -> R<PackageOutput> {
         .execution
         .as_ref()
         .and_then(super::super::runner_generation);
-    if input.action == "ladder_modes" {
+    if matches!(input.action.as_str(), "ladder_modes" | "ladder_scenarios") {
         return Ok(PackageOutput {
             state: input
                 .state
                 .map(ToOwned::to_owned)
                 .unwrap_or(to_raw_value(&Value::Null).unwrap()),
             context: to_raw_value(&Value::Null).unwrap(),
-            view: modes(),
+            view: choices(&input.action),
             requests: Vec::new(),
         });
     }
     let mut state = State::read(input.state)?;
+    let execution = input.execution.as_ref().unwrap_or(&Value::Null);
+    let running = execution["running"] == true
+        && execution["scope"]["action"] == MARKET_CYCLE
+        && execution["scope"]["access"] == market_access();
+    let preparing = input.action == "start_ladder_market" && execution["preparing_start"] == true;
     let result_action = input.action == feed::CONTINUATION;
     if !result_action {
         if let Some(generation) = generation {
@@ -896,14 +1039,26 @@ fn run(raw: &[u8]) -> R<PackageOutput> {
 
     let reading = match input.action.as_str() {
         "open" | "present" => None,
-        "load_ladder_demo" | "start_ladder_market" => {
+        "start_ladder_market" if preparing => {
+            generation.ok_or("Executor generation unavailable; paper is read-only")?;
+            if execution["running"] == true {
+                return Err("Stop the current paper review before starting a new one".into());
+            }
+            let selection = Selection::read(input.settings.as_ref(), &state.selection, false)?;
+            if state.selection == selection && state.review.is_some() {
+                state.retire_execution();
+                state.note = "Waiting for a fresh observation in the new paper assignment.".into();
+            } else {
+                state.begin(selection)?;
+            }
+            None
+        }
+        "load_ladder_demo" if !running => {
             let generation =
                 generation.ok_or("Executor generation unavailable; paper is read-only")?;
-            let recorded = input.action == "load_ladder_demo";
-            let selection = Selection::read(input.settings.as_ref(), &state.selection, recorded)?;
+            let selection = Selection::read(input.settings.as_ref(), &state.selection, true)?;
             // Explicitly loading a finished recording starts a new simulation.
-            if recorded
-                && state.selection == selection
+            if state.selection == selection
                 && state
                     .ladder
                     .as_ref()
@@ -916,24 +1071,29 @@ fn run(raw: &[u8]) -> R<PackageOutput> {
             state.revision += 1;
             Some(feed::Read::begin(&state, generation))
         }
-        "advance_ladder_demo" | "refresh_ladder_market" => {
+        "advance_ladder_demo" if !running => {
             let generation =
                 generation.ok_or("Executor generation unavailable; paper is read-only")?;
-            if state.review.is_none()
-                || state.selection.recorded != (input.action == "advance_ladder_demo")
-            {
+            if state.review.is_none() || !state.selection.recorded {
                 return Err("Choose a paper market and entry mode first".into());
             }
-            if state.selection.recorded {
-                if state.step >= 5 {
-                    return Err("This recorded scenario is complete".into());
-                }
-                state.step += 1;
+            if state.step >= 5 {
+                return Err("This recorded scenario is complete".into());
             }
+            state.step += 1;
+            state.revision += 1;
+            Some(feed::Read::begin(&state, generation))
+        }
+        MARKET_CYCLE if running && !state.selection.recorded => {
+            let generation =
+                generation.ok_or("Executor generation unavailable; paper is read-only")?;
             state.revision += 1;
             Some(feed::Read::begin(&state, generation))
         }
         feed::CONTINUATION => {
+            if !state.selection.recorded && !running {
+                return Err("Public Paper observation is stopped".into());
+            }
             let context = input.context.ok_or("Missing paper continuation")?;
             let mut read: feed::Read =
                 serde_json::from_str(context.get()).map_err(|_| "Invalid paper continuation")?;
@@ -958,7 +1118,7 @@ fn run(raw: &[u8]) -> R<PackageOutput> {
         .transpose()?
         .into_iter()
         .collect();
-    let rendered = view(&state, generation.is_some());
+    let rendered = view(&state, generation.is_some(), running || preparing);
     let state = to_raw_value(&state).map_err(|_| "Cannot persist paper state")?;
     let context = to_raw_value(&reading).map_err(|_| "Cannot persist paper continuation")?;
     if state.get().len() > 32 * 1024 || context.get().len() > 16 * 1024 {
