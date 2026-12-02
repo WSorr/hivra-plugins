@@ -15,7 +15,11 @@ const WEEK_MS: i64 = 7 * DAY_MS;
 // The first Monday after the Unix epoch is 1970-01-05 00:00 UTC.
 const MONDAY_MS: i64 = 4 * DAY_MS;
 pub(crate) const SIGNAL_TIMEFRAMES: [&str; 3] = ["5m", "15m", "30m"];
-#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+#[cfg(any(
+    test,
+    feature = "live-first-sweep-mock",
+    all(feature = "paper-workspace", target_arch = "wasm32")
+))]
 pub(crate) const LADDER_TARGET_FRAMES: [&str; 5] = ["15m", "30m", "1h", "4h", "1d"];
 
 type Result<T> = std::result::Result<T, String>;
@@ -160,7 +164,11 @@ impl From<Level> for Geometry {
     }
 }
 
-#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+#[cfg(any(
+    test,
+    feature = "live-sweep",
+    all(feature = "paper-workspace", target_arch = "wasm32")
+))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct EntryZone {
     pub(crate) buy: bool,
@@ -168,6 +176,59 @@ pub(crate) struct EntryZone {
     pub(crate) known_ms: i64,
     pub(crate) line: f64,
     pub(crate) far: f64,
+}
+
+#[cfg(any(
+    test,
+    feature = "live-sweep",
+    all(feature = "paper-workspace", target_arch = "wasm32")
+))]
+impl EntryZone {
+    pub(crate) fn limit_prices(
+        &self,
+        edge: f64,
+        target: f64,
+        tick: f64,
+    ) -> Result<([f64; 3], f64)> {
+        let direction = if self.buy { -1.0 } else { 1.0 };
+        let depth = direction * (edge - self.line);
+        if depth <= 0.0 || !depth.is_finite() {
+            return Err("The tracked 4H zone has no usable depth behind its line".into());
+        }
+        let price_at_tick = |price: f64| {
+            let ticks = price / tick;
+            let nearest = ticks.round();
+            let ticks = if (ticks - nearest).abs() <= 2.0 * f64::EPSILON * ticks.abs() {
+                nearest
+            } else {
+                ticks
+            };
+            (if self.buy {
+                ticks.floor()
+            } else {
+                ticks.ceil()
+            }) * tick
+        };
+        let stop = price_at_tick(edge) + direction * tick;
+        let prices =
+            [0.2, 0.5, 0.8].map(|fraction| price_at_tick(self.line + direction * depth * fraction));
+        if stop <= 0.0
+            || prices.iter().any(|price| {
+                !price.is_finite()
+                    || *price <= 0.0
+                    || direction * (price - self.line) <= 0.0
+                    || direction * (edge - price) < -tick * 1e-8
+                    || direction * (stop - price) <= 0.0
+                    || direction * (price - target) <= 0.0
+            })
+            || prices.windows(2).any(|p| direction * (p[1] - p[0]) <= 0.0)
+        {
+            return Err(
+                "Price rounding cannot produce three distinct limits behind the 4H line".into(),
+            );
+        }
+        Ok((prices, stop))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -658,28 +719,14 @@ impl Review {
 
     #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
     pub(crate) fn entry_zone(&self, known: i64, reference: f64) -> Option<EntryZone> {
-        let frame = self.frames.get("4h")?;
-        [(true, &frame.sellside), (false, &frame.buyside)]
+        self.entry_zones(known)
             .into_iter()
-            .flat_map(|(buy, zones)| {
-                zones.iter().filter_map(move |zone| {
-                    let g = &zone.geometry;
-                    let far = if buy { g.bottom } else { g.top };
-                    (g.revised_ms <= known
-                        && zone.sweep.is_none()
-                        && if buy {
-                            far < g.line && g.line < reference
-                        } else {
-                            reference < g.line && g.line < far
-                        })
-                    .then_some(EntryZone {
-                        buy,
-                        origin_ms: g.origin_ms,
-                        known_ms: g.revised_ms,
-                        line: g.line,
-                        far,
-                    })
-                })
+            .filter(|zone| {
+                if zone.buy {
+                    zone.line < reference
+                } else {
+                    reference < zone.line
+                }
             })
             .min_by(|a, b| {
                 (a.line - reference)
@@ -690,7 +737,41 @@ impl Review {
             })
     }
 
-    #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+    #[cfg(any(
+        test,
+        feature = "live-first-sweep-mock",
+        all(feature = "paper-workspace", target_arch = "wasm32")
+    ))]
+    pub(crate) fn entry_zones(&self, known: i64) -> Vec<EntryZone> {
+        let Some(frame) = self.frames.get("4h") else {
+            return Vec::new();
+        };
+        [(true, &frame.sellside), (false, &frame.buyside)]
+            .into_iter()
+            .flat_map(|(buy, zones)| {
+                zones.iter().filter_map(move |zone| {
+                    let g = &zone.geometry;
+                    let far = if buy { g.bottom } else { g.top };
+                    (g.revised_ms <= known
+                        && zone.sweep.is_none()
+                        && if buy { far < g.line } else { g.line < far })
+                    .then_some(EntryZone {
+                        buy,
+                        origin_ms: g.origin_ms,
+                        known_ms: g.revised_ms,
+                        line: g.line,
+                        far,
+                    })
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(any(
+        test,
+        feature = "live-first-sweep-mock",
+        all(feature = "paper-workspace", target_arch = "wasm32")
+    ))]
     pub(crate) fn ladder_target(
         &self,
         buy: bool,
@@ -706,7 +787,11 @@ impl Review {
         })
     }
 
-    #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+    #[cfg(any(
+        test,
+        feature = "live-first-sweep-mock",
+        all(feature = "paper-workspace", target_arch = "wasm32")
+    ))]
     pub(crate) fn enable_ladder_target_frames(&mut self) {
         self.compact_ladder_observations();
         for timeframe in LADDER_TARGET_FRAMES {
@@ -717,7 +802,11 @@ impl Review {
         }
     }
 
-    #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+    #[cfg(any(
+        test,
+        feature = "live-first-sweep-mock",
+        all(feature = "paper-workspace", target_arch = "wasm32")
+    ))]
     pub(crate) fn compact_ladder_observations(&mut self) {
         // The ladder reads the last candle and zone geometry. Signal volume
         // windows are unused, and the swing and ATR state live separately.

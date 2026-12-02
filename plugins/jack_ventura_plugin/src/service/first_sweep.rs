@@ -1,0 +1,605 @@
+use super::{hash, structural_quantities, R};
+use crate::paper::{EntryZone, PaperTarget};
+use crate::State;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+const MAX_QUOTE_GAP_MS: i64 = 15_000;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Quote {
+    pub(super) bid: f64,
+    pub(super) ask: f64,
+    pub(super) at: i64,
+}
+
+impl Quote {
+    fn validate(self, now: i64) -> R<()> {
+        if self.bid <= 0.0
+            || self.ask < self.bid
+            || !self.bid.is_finite()
+            || !self.ask.is_finite()
+            || !(now.saturating_sub(MAX_QUOTE_GAP_MS)..=now).contains(&self.at)
+        {
+            return Err("Fresh BingX bid and ask are unavailable".into());
+        }
+        Ok(())
+    }
+
+    fn price(self, buy: bool) -> f64 {
+        if buy {
+            self.ask
+        } else {
+            self.bid
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Crossing {
+    previous: Option<Quote>,
+    entered: bool,
+}
+
+impl Crossing {
+    pub(super) fn observe(&mut self, zone: &EntryZone, quote: Quote, now: i64) -> R<bool> {
+        if let Err(error) = quote.validate(now) {
+            self.previous = None;
+            return Err(error);
+        }
+        if quote.at < zone.known_ms || self.entered {
+            return Ok(false);
+        }
+        let previous = self.previous;
+        if previous.is_some_and(|p| quote.at <= p.at) {
+            return Ok(false);
+        }
+        let direction = if zone.buy { -1.0 } else { 1.0 };
+        let depth = direction * (quote.price(zone.buy) - zone.line);
+        let fresh = previous.filter(|p| quote.at - p.at <= MAX_QUOTE_GAP_MS);
+        let armed = fresh.is_some_and(|p| direction * (p.price(zone.buy) - zone.line) < 0.0);
+        // Keep the outside sample when a quote lands exactly on the line.
+        if depth != 0.0 || !armed {
+            self.previous = Some(quote);
+        }
+        self.entered = armed && depth > 0.0;
+        Ok(self.entered)
+    }
+
+    pub(super) fn clear_quote(&mut self) {
+        self.previous = None;
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Leg {
+    pub(super) id: String,
+    #[cfg(feature = "live-first-sweep-mock")]
+    #[serde(default)]
+    pub(super) exchange_id: Option<String>,
+    pub(super) price: f64,
+    pub(super) quantity: f64,
+    pub(super) status: Status,
+    pub(super) filled: f64,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Status {
+    Planned,
+    DeliveryUnknown,
+    Open,
+    Partial,
+    Filled,
+    Cancelled,
+    Rejected,
+}
+
+impl Status {
+    pub(super) fn terminal(self) -> bool {
+        matches!(self, Self::Filled | Self::Cancelled | Self::Rejected)
+    }
+}
+
+impl Leg {
+    pub(super) fn begin_dispatch(&mut self) -> R<()> {
+        if self.status != Status::Planned {
+            return Err("Reconcile the existing client order ID before sending a mutation".into());
+        }
+        self.status = Status::DeliveryUnknown;
+        Ok(())
+    }
+
+    pub(super) fn observe(&mut self, status: Status, filled: f64) -> R<()> {
+        if !filled.is_finite() || filled < self.filled || filled > self.quantity {
+            return Err("Invalid or regressed executed quantity".into());
+        }
+        let compatible = if self.status.terminal() {
+            self.status == status && self.filled == filled
+        } else {
+            !matches!(self.status, Status::Planned)
+        };
+        let valid = match status {
+            Status::Planned | Status::DeliveryUnknown => false,
+            Status::Open | Status::Rejected => filled == 0.0,
+            Status::Partial => (0.0..self.quantity).contains(&filled) && filled > 0.0,
+            Status::Filled => filled == self.quantity,
+            Status::Cancelled => filled < self.quantity,
+        };
+        if !compatible || !valid {
+            return Err("Conflicting evidence for the managed limit order".into());
+        }
+        self.status = status;
+        self.filled = filled;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Ladder {
+    pub(super) zone: EntryZone,
+    pub(super) stop: f64,
+    pub(super) target: PaperTarget,
+    pub(super) legs: [Leg; 3],
+    pub(super) activated_at: i64,
+}
+
+impl Ladder {
+    pub(super) fn plan(
+        state: &State,
+        zone: EntryZone,
+        mut target: PaperTarget,
+        quote: Quote,
+        generation: &str,
+        revision: u64,
+        now: i64,
+    ) -> R<Self> {
+        quote.validate(now)?;
+        if generation.is_empty()
+            || quote.at < zone.known_ms
+            || target.zone_first_known_ms > quote.at
+        {
+            return Err("The runner and closed candle snapshots must precede activation".into());
+        }
+        let account = state
+            .account
+            .as_ref()
+            .ok_or("Connect a BingX LIVE account")?;
+        account.validate()?;
+        let scale = 10_f64.powi(account.price_precision as i32);
+        target.price = if zone.buy {
+            (target.price * scale).floor() / scale
+        } else {
+            (target.price * scale).ceil() / scale
+        };
+        let (prices, stop) = zone.limit_prices(zone.far, target.price, 1.0 / scale)?;
+        let market = quote.price(zone.buy);
+        let (side, inside) = if zone.buy {
+            ("long", prices[0] < market && market < zone.line)
+        } else {
+            ("short", zone.line < market && market < prices[0])
+        };
+        if !inside {
+            return Err("First Sweep would cross the current quote or chase missed limits".into());
+        }
+        let (sizes, _, _) = structural_quantities(state, side, prices, stop, now)?;
+        let legs = std::array::from_fn(|index| Leg {
+            id: hash(&json!([
+                "first_sweep",
+                generation,
+                revision,
+                state.settings.symbol,
+                zone.origin_ms,
+                zone.known_ms,
+                zone.buy,
+                quote.at,
+                index
+            ]))[..40]
+                .to_owned(),
+            #[cfg(feature = "live-first-sweep-mock")]
+            exchange_id: None,
+            price: prices[index],
+            quantity: sizes[index],
+            filled: 0.0,
+            status: Status::Planned,
+        });
+        Ok(Self {
+            zone,
+            stop,
+            target,
+            legs,
+            activated_at: quote.at,
+        })
+    }
+
+    pub(super) fn filled(&self) -> f64 {
+        self.legs.iter().map(|leg| leg.filled).sum()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Protection {
+    pub(super) stop: Leg,
+    pub(super) take: Leg,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Managed {
+    pub(super) ladder: Ladder,
+    pub(super) protection: Vec<Protection>,
+    pub(super) exiting: bool,
+    flat_at: Option<i64>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Decision {
+    ReadOrders,
+    Protect,
+    CancelEntries,
+    CancelProtection,
+    WaitForFlat,
+    Closed,
+}
+
+impl Managed {
+    pub(super) fn new(ladder: Ladder) -> Self {
+        Self {
+            ladder,
+            protection: Vec::new(),
+            exiting: false,
+            flat_at: None,
+        }
+    }
+
+    pub(super) fn confirmed_coverage(&self) -> (f64, f64) {
+        let open = |leg: &Leg| match leg.status {
+            Status::Open | Status::Partial => leg.quantity - leg.filled,
+            _ => 0.0,
+        };
+        (
+            self.protection.iter().map(|p| open(&p.stop)).sum(),
+            self.protection.iter().map(|p| open(&p.take)).sum(),
+        )
+    }
+
+    pub(super) fn decide(&mut self, quantity: f64, now: i64) -> R<Decision> {
+        if !quantity.is_finite() || quantity < 0.0 {
+            return Err("Invalid confirmed position quantity".into());
+        }
+        let exit_orders = self.protection.iter().flat_map(|p| [&p.stop, &p.take]);
+        let exited: f64 = exit_orders.clone().map(|leg| leg.filled).sum();
+        self.exiting |= exited > 0.0
+            || self
+                .ladder
+                .legs
+                .iter()
+                .any(|leg| leg.status == Status::Rejected);
+        let entered = self.ladder.filled();
+        let delta = entered - exited;
+        if quantity > 0.0 {
+            self.flat_at = None;
+        }
+        if !crate::same_price(quantity, delta) {
+            self.flat_at = None;
+            return Ok(Decision::ReadOrders);
+        }
+        if self
+            .ladder
+            .legs
+            .iter()
+            .any(|e| e.status == Status::DeliveryUnknown)
+            || exit_orders
+                .clone()
+                .any(|e| e.status == Status::DeliveryUnknown)
+        {
+            self.flat_at = None;
+            return Ok(Decision::ReadOrders);
+        }
+        if quantity > 0.0 {
+            let (stop, target) = self.confirmed_coverage();
+            if !crate::same_price(stop, quantity) || !crate::same_price(target, quantity) {
+                if self.exiting
+                    && !crate::same_price(stop, target)
+                    && !self
+                        .protection
+                        .iter()
+                        .flat_map(|p| [&p.stop, &p.take])
+                        .any(|leg| leg.status == Status::Planned)
+                {
+                    return Ok(Decision::CancelProtection);
+                }
+                return Ok(Decision::Protect);
+            }
+            if self.exiting && self.ladder.legs.iter().any(|leg| !leg.status.terminal()) {
+                return Ok(Decision::CancelEntries);
+            }
+            return Ok(Decision::WaitForFlat);
+        }
+        if self.exiting && self.ladder.legs.iter().any(|leg| !leg.status.terminal()) {
+            self.flat_at = None;
+            return Ok(Decision::CancelEntries);
+        }
+        if self.ladder.legs.iter().any(|leg| !leg.status.terminal()) {
+            return Ok(Decision::WaitForFlat);
+        }
+        if exit_orders.clone().any(|leg| !leg.status.terminal()) {
+            return Ok(Decision::CancelProtection);
+        }
+        if self.flat_at.is_some_and(|at| now > at) {
+            Ok(Decision::Closed)
+        } else {
+            self.flat_at = Some(now);
+            Ok(Decision::WaitForFlat)
+        }
+    }
+
+    pub(super) fn plan_protection(&mut self, quantity: f64) -> R<()> {
+        if !(quantity > 0.0 && quantity.is_finite())
+            || self.protection.len() >= 16
+            || self
+                .protection
+                .iter()
+                .flat_map(|p| [&p.stop, &p.take])
+                .any(|leg| matches!(leg.status, Status::Planned | Status::DeliveryUnknown))
+        {
+            return Err("Resolve existing protection before sizing additional coverage".into());
+        }
+        let (stop, take) = self.confirmed_coverage();
+        if !crate::same_price(stop, take) || stop >= quantity {
+            return Err(
+                "Resolve unequal or excessive exit coverage before placing protection".into(),
+            );
+        }
+        let index = self.protection.len();
+        let leg = |role: &str, price| Leg {
+            id: hash(&json!([self.ladder.legs[0].id, role, index]))[..40].to_owned(),
+            #[cfg(feature = "live-first-sweep-mock")]
+            exchange_id: None,
+            price,
+            quantity: quantity - stop,
+            status: Status::Planned,
+            filled: 0.0,
+        };
+        self.protection.push(Protection {
+            stop: leg("stop", self.ladder.stop),
+            take: leg("take", self.ladder.target.price),
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AccountSnapshot, Settings, ENVIRONMENT};
+
+    const NOW: i64 = 1_796_190_321_000;
+
+    fn doge() -> State {
+        let mut state = State::new(Settings {
+            symbol: "DOGE-USDT".into(),
+            entry_margin: 1.0,
+            stop_percent: 20.0,
+            ..Settings::default()
+        });
+        state.account = Some(AccountSnapshot {
+            symbol: "DOGE-USDT".into(),
+            endpoint: ENVIRONMENT.into(),
+            account_id: "a".repeat(64),
+            account_label: "Mock DOGE".into(),
+            available_margin: 1.0,
+            long_leverage: 300,
+            short_leverage: 300,
+            price_precision: 5,
+            quantity_precision: 0,
+            min_quantity: 1.0,
+            min_notional: 2.0,
+            observed_at_ms: NOW,
+        });
+        state
+    }
+
+    fn zone() -> EntryZone {
+        // This is a separate synthetic 4H Sellside scenario.
+        EntryZone {
+            buy: true,
+            origin_ms: NOW - 28_800_000,
+            known_ms: NOW - 14_400_000,
+            line: 0.06000,
+            far: 0.05970,
+        }
+    }
+
+    fn target() -> PaperTarget {
+        PaperTarget {
+            timeframe: "30m".into(),
+            price: 0.06050,
+            near_boundary: 0.06045,
+            zone_origin_ms: NOW - 1_800_000,
+            zone_first_known_ms: NOW - 1000,
+        }
+    }
+
+    fn quote(at: i64, ask: f64) -> Quote {
+        Quote {
+            bid: ask - 0.00001,
+            ask,
+            at,
+        }
+    }
+
+    fn entered(at: i64) -> Ladder {
+        let mut gate = Crossing::default();
+        let zone = zone();
+        assert!(!gate.observe(&zone, quote(at - 1000, 0.06001), at).unwrap());
+        assert!(gate.observe(&zone, quote(at, 0.05999), at).unwrap());
+        assert!(!gate.observe(&zone, quote(at, 0.05999), at).unwrap());
+        Ladder::plan(
+            &doge(),
+            zone,
+            target(),
+            quote(at, 0.05999),
+            "generation",
+            1,
+            at,
+        )
+        .unwrap()
+    }
+
+    fn dispatch_and_open(ladder: &mut Ladder) {
+        for leg in &mut ladder.legs {
+            leg.begin_dispatch().unwrap();
+            leg.observe(Status::Open, 0.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn first_sweep_requires_outside_then_inside_and_uses_one_budget() {
+        let mut gate = Crossing::default();
+        let zone = zone();
+        assert!(!gate.observe(&zone, quote(NOW, 0.05999), NOW).unwrap());
+        let outside = quote(NOW + 1000, 0.06001);
+        assert!(!gate.observe(&zone, outside, outside.at).unwrap());
+        let inside_after_gap = quote(NOW + 17_000, 0.05999);
+        assert!(!gate
+            .observe(&zone, inside_after_gap, inside_after_gap.at)
+            .unwrap());
+        gate.clear_quote();
+        assert!(!gate
+            .observe(&zone, quote(NOW + 18_000, 0.05999), NOW + 18_000)
+            .unwrap());
+        let ladder = entered(NOW);
+        assert_eq!(
+            ladder
+                .legs
+                .map(|leg| (leg.price * 100_000.0).round() as i64),
+            [5994, 5985, 5976]
+        );
+        let ladder = entered(NOW);
+        assert_eq!(ladder.target.timeframe, "30m");
+        let risk: f64 = ladder
+            .legs
+            .iter()
+            .map(|leg| (leg.price - ladder.stop) * leg.quantity)
+            .sum();
+        let notional: f64 = ladder.legs.iter().map(|leg| leg.price * leg.quantity).sum();
+        assert!(risk <= 0.2 && notional <= 300.0);
+        assert!(ladder.legs.iter().all(|l| l.price * l.quantity >= 2.0));
+        assert!(Ladder::plan(
+            &doge(),
+            zone,
+            target(),
+            quote(NOW, 0.05980),
+            "generation",
+            1,
+            NOW
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn two_managed_ladders_reconcile_protection_and_the_unfilled_remainder() {
+        let mut first = Managed::new(entered(NOW));
+        let first_ids = first.ladder.legs.clone().map(|leg| leg.id);
+        dispatch_and_open(&mut first.ladder);
+        first.ladder.legs[0].observe(Status::Partial, 10.0).unwrap();
+        assert_eq!(first.decide(10.0, NOW + 1000).unwrap(), Decision::Protect);
+        first.plan_protection(10.0).unwrap();
+        let guard = &mut first.protection[0];
+        for leg in [&mut guard.stop, &mut guard.take] {
+            leg.begin_dispatch().unwrap();
+            leg.observe(Status::Open, 0.0).unwrap();
+        }
+        assert_eq!(first.confirmed_coverage(), (10.0, 10.0));
+        first.protection[0]
+            .stop
+            .observe(Status::Filled, 10.0)
+            .unwrap();
+        assert_eq!(
+            first.decide(0.0, NOW + 2000).unwrap(),
+            Decision::CancelEntries
+        );
+        // A late partial execution changes the position during cancellation.
+        first.ladder.legs[0].observe(Status::Partial, 12.0).unwrap();
+        assert_eq!(first.decide(0.0, NOW + 3000).unwrap(), Decision::ReadOrders);
+        first.ladder.legs[0]
+            .observe(Status::Cancelled, 12.0)
+            .unwrap();
+        for leg in &mut first.ladder.legs[1..] {
+            leg.observe(Status::Cancelled, 0.0).unwrap();
+        }
+        assert_ne!(first.decide(2.0, NOW + 4000).unwrap(), Decision::Closed);
+        first.protection[0]
+            .take
+            .observe(Status::Cancelled, 0.0)
+            .unwrap();
+        first.plan_protection(2.0).unwrap();
+        let guard = &mut first.protection[1];
+        guard.stop.begin_dispatch().unwrap();
+        guard.stop.observe(Status::Filled, 2.0).unwrap();
+        guard.take.begin_dispatch().unwrap();
+        guard.take.observe(Status::Cancelled, 0.0).unwrap();
+        assert_eq!(
+            first.decide(0.0, NOW + 5000).unwrap(),
+            Decision::WaitForFlat
+        );
+        assert_eq!(
+            first.decide(0.0, NOW + 5000).unwrap(),
+            Decision::WaitForFlat
+        );
+        assert_eq!(first.decide(0.0, NOW + 6000).unwrap(), Decision::Closed);
+
+        let mut second = Managed::new(entered(NOW + 7000));
+        assert_ne!(first_ids, second.ladder.legs.clone().map(|leg| leg.id));
+        dispatch_and_open(&mut second.ladder);
+        let size = second.ladder.legs[0].quantity;
+        second.ladder.legs[0].observe(Status::Filled, size).unwrap();
+        assert_eq!(second.decide(size, NOW + 8000).unwrap(), Decision::Protect);
+        second.plan_protection(size).unwrap();
+        let guard = &mut second.protection[0];
+        guard.stop.begin_dispatch().unwrap();
+        guard.stop.observe(Status::Open, 0.0).unwrap();
+        guard.take.begin_dispatch().unwrap();
+        guard.take.observe(Status::Filled, size).unwrap();
+        assert_eq!(
+            second.decide(0.0, NOW + 9000).unwrap(),
+            Decision::CancelEntries
+        );
+        for leg in &mut second.ladder.legs[1..] {
+            leg.observe(Status::Cancelled, 0.0).unwrap();
+        }
+        assert_eq!(
+            second.decide(0.0, NOW + 10_000).unwrap(),
+            Decision::CancelProtection
+        );
+        second.protection[0]
+            .stop
+            .observe(Status::Cancelled, 0.0)
+            .unwrap();
+        assert_eq!(
+            second.decide(0.0, NOW + 11_000).unwrap(),
+            Decision::WaitForFlat
+        );
+        assert_eq!(second.decide(0.0, NOW + 12_000).unwrap(), Decision::Closed);
+    }
+
+    #[test]
+    fn separate_legs_with_a_rejection_and_lost_receipt_must_be_reconciled() {
+        let mut run = Managed::new(entered(NOW));
+        for leg in &mut run.ladder.legs {
+            leg.begin_dispatch().unwrap();
+        }
+        run.ladder.legs[0].observe(Status::Open, 0.0).unwrap();
+        run.ladder.legs[1].observe(Status::Rejected, 0.0).unwrap();
+        assert_eq!(run.decide(0.0, NOW + 1000).unwrap(), Decision::ReadOrders);
+        assert!(run.ladder.legs[2].begin_dispatch().is_err());
+        run.ladder.legs[2].observe(Status::Open, 0.0).unwrap();
+        assert_eq!(
+            run.decide(0.0, NOW + 2000).unwrap(),
+            Decision::CancelEntries
+        );
+        run.ladder.legs[0].observe(Status::Cancelled, 0.0).unwrap();
+        run.ladder.legs[2].observe(Status::Cancelled, 0.0).unwrap();
+        assert_eq!(run.decide(0.0, NOW + 3000).unwrap(), Decision::WaitForFlat);
+        assert_eq!(run.decide(0.0, NOW + 4000).unwrap(), Decision::Closed);
+    }
+}

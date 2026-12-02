@@ -4,8 +4,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 
 const SWEEP_EXECUTION: bool = cfg!(feature = "live-sweep");
+#[cfg(not(feature = "live-first-sweep-mock"))]
 const ENVIRONMENT: &str = "LIVE";
+#[cfg(feature = "live-first-sweep-mock")]
+const ENVIRONMENT: &str = "MOCK";
+#[cfg(not(feature = "live-first-sweep-mock"))]
 pub const PLUGIN_ID: &str = "hivra.contract.jack-ventura.v1";
+#[cfg(feature = "live-first-sweep-mock")]
+pub const PLUGIN_ID: &str = "hivra.contract.jack-ventura-first-sweep-mock.v1";
 const TIMEFRAMES: [(&str, i64); 6] = [
     ("1d", 86_400_000),
     ("4h", 14_400_000),
