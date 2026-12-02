@@ -1,7 +1,7 @@
 {
   "schema": "hivra.plugin.manifest",
   "version": 1,
-  "release_version": "0.2.12-first-sweep-mock.5",
+  "release_version": "0.2.12-first-sweep-mock.6",
   "plugin_id": "hivra.contract.jack-ventura-first-sweep-mock.v1",
   "display_name": "Jack Ventura First Sweep Mock",
   "wasm_module": "hivra_jack_ventura_plugin.wasm",

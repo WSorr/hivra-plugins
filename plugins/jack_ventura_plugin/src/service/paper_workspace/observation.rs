@@ -129,7 +129,10 @@ impl Observation {
                 let now = venue_time(&response(result, "clock")?)?;
                 let cache = self.market.calculation(&read.preset)?;
                 let timeframe = read.config().signal_timeframe;
-                if cache.frame_is_current(&timeframe, now) && report.is_some() {
+                if (!read.verifies_public_closes() || self.market.verified_close_history)
+                    && cache.frame_is_current(&timeframe, now)
+                    && report.is_some()
+                {
                     let span = crate::duration(&timeframe)?;
                     let before_next_close = span - now.rem_euclid(span);
                     // An optional read is admitted only between active closes.
@@ -530,12 +533,46 @@ mod tests {
                             .collect::<Vec<_>>();
                         mock_response("history", json!({"code":0,"data":rows}))
                     }
-                    Step::Wait => json!({"id":"wait"}),
+                    Step::Wait | Step::CloseWait(_) | Step::CloseNative(_) => json!({"id":"wait"}),
+                    Step::CloseMinutes(page) => {
+                        assert_eq!(request["id"], "close-minutes");
+                        let count = span / MINUTE;
+                        let rows = (0..count)
+                            .map(|offset| {
+                                json!({"time":page.end_ms-span+MINUTE*offset,
+                                    "open":1,"high":1,"low":1,"close":1,
+                                    "volume":if offset == 0 {100} else {0}})
+                            })
+                            .collect::<Vec<_>>();
+                        mock_response("close-minutes", json!({"code":0,"data":rows}))
+                    }
                     Step::Book => mock_response("book", quote("ZIL-USDT", now, 0.99, 1.01)),
                     _ => panic!("Unexpected market observation step"),
                 }
             };
             let warm = cycle(&first, 'a', feed(FIRST_CLOSE, false));
+            let reply = feed(FIRST_CLOSE + span, true);
+            let partial = cycle(&warm, 'a', |work, request| {
+                let result = reply(work, request);
+                if matches!(work.step, Step::Page(_)) {
+                    let mut history = response(&result, "history").unwrap();
+                    history["data"][0]["volume"] = json!(99);
+                    return mock_response("history", history);
+                }
+                result
+            });
+            let market = &partial["state"]["observation"]["market"];
+            let warm_market = &warm["state"]["observation"]["market"];
+            assert_eq!(market["report"], warm_market["report"]);
+            assert_eq!(market["review"], warm_market["review"]);
+            assert!(market["trade"].is_null());
+            assert!(partial["state"]["observation"]["decision"]["Blocked"].is_string());
+            let recovered = cycle(&partial, 'a', feed(FIRST_CLOSE + span, true));
+            assert_eq!(recovered["state"]["observation"]["decision"], "Historical");
+            assert_eq!(
+                recovered["state"]["observation"]["market"]["report"]["cursor"],
+                FIRST_CLOSE
+            );
             let next = cycle(&warm, 'a', feed(FIRST_CLOSE + span, true));
             let market = &next["state"]["observation"]["market"];
             assert_eq!(market["report"]["cursor"], FIRST_CLOSE);
@@ -619,7 +656,7 @@ mod tests {
                 }
                 let mut work: Read = serde_json::from_value(json!(work)).unwrap();
                 work.recorded_clock = Some(milliseconds);
-                recorded_reply(&work).unwrap()
+                public_fixture_reply(work).unwrap()
             }
         };
         let initial = start("market");
