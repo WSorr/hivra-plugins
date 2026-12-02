@@ -1,6 +1,10 @@
 //! Package-owned service protocol and workflow. The host sees only capability
 //! requests and opaque checkpoints; no service DTO crosses into host policy.
 use super::*;
+#[cfg(any(test, feature = "live-first-sweep-mock"))]
+mod first_sweep;
+#[cfg(feature = "live-first-sweep-mock")]
+mod first_sweep_runner;
 pub(super) mod paper_workspace;
 use paper_workspace::{
     observation::{self, Observation},
@@ -9,7 +13,10 @@ use paper_workspace::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(not(feature = "live-first-sweep-mock"))]
 pub(super) const ORIGIN: &str = "https://open-api.bingx.com";
+#[cfg(feature = "live-first-sweep-mock")]
+pub(super) const ORIGIN: &str = first_sweep_runner::MOCK;
 const TRADE_ORIGIN: &str = ORIGIN;
 const CREDENTIAL: &str = "default";
 const TRADE_CYCLE: &str = if SWEEP_EXECUTION {
@@ -66,6 +73,9 @@ struct Checkpoint {
     observation: Option<Observation>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sweep_assignment: bool,
+    #[cfg(feature = "live-first-sweep-mock")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_sweep: Option<first_sweep_runner::Runner>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -94,12 +104,16 @@ impl Default for Checkpoint {
             blocked_symbols: BTreeSet::new(),
             observation: None,
             sweep_assignment: false,
+            #[cfg(feature = "live-first-sweep-mock")]
+            first_sweep: None,
         }
     }
 }
 
 impl Checkpoint {
     fn retire_assignment(&mut self) -> R<()> {
+        #[cfg(feature = "live-first-sweep-mock")]
+        first_sweep_runner::detach(self);
         self.assignment_revision = self
             .assignment_revision
             .checked_add(1)
@@ -1091,12 +1105,18 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
         .filter(|e| e.attempted && !e.not_sent());
     let mut actions = Vec::new();
     if connected {
+        #[cfg(not(feature = "live-first-sweep-mock"))]
         actions.push(json!({"id":"start","label":if SWEEP_EXECUTION {"Start LIVE"} else {"Start Jack"},"host":"workspace.start"}));
+        #[cfg(feature = "live-first-sweep-mock")]
+        {
+            view["schedule"] = first_sweep_runner::schedule();
+            actions.push(json!({"id":first_sweep_runner::START,"label":"Start First Sweep mock","host":"workspace.start"}));
+        }
     }
     if connected && accepting_entries {
         actions.push(json!({"id":"stop","label":"Stop new entries","settings":false}));
     } else {
-        actions.push(json!({"id":"connect","label":if connected {"Refresh account"} else if SWEEP_EXECUTION {"Connect BingX LIVE"} else {"Connect account"},"host":"workspace.authorize","settings":!connected}));
+        actions.push(json!({"id":"connect","label":if connected {"Refresh account"} else if cfg!(feature = "live-first-sweep-mock") {"Connect mock account"} else if SWEEP_EXECUTION {"Connect BingX LIVE"} else {"Connect account"},"host":"workspace.authorize","settings":!connected}));
     }
     actions.extend(match managed {
         Some(entry) => Some(json!({"id":"refresh_order","label":if entry.position.is_some() {"Refresh position"} else {"Refresh order"},"settings":false})),
@@ -1107,7 +1127,7 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
     if connected {
         actions.push(json!({"id":"list_orders","label":"Open orders","settings":false}));
     }
-    if !w.running {
+    if !w.running && !cfg!(feature = "live-first-sweep-mock") {
         actions.push(json!({"id":"observe","label":"Observation mode","settings":false}));
     }
     view["actions"] = json!(actions);
@@ -1432,6 +1452,93 @@ fn contiguous_candle_rows(rows: &[Value], first: i64, span: i64) -> bool {
         .all(|(i, row)| row[0].as_i64() == Some(first + i as i64 * span))
 }
 
+fn structural_quantities<const N: usize>(
+    state: &State,
+    side: &str,
+    prices: [f64; N],
+    stop: f64,
+    now: i64,
+) -> R<([f64; N], f64, u32)> {
+    state.settings.validate()?;
+    if !matches!(side, "long" | "short") || N == 0 {
+        return Err("Invalid entry side or number of legs".into());
+    }
+    let account = state
+        .account
+        .as_ref()
+        .ok_or("Connect a BingX LIVE account")?;
+    account.validate()?;
+    if account.symbol != state.settings.symbol
+        || !(now.saturating_sub(60_000)..=now).contains(&account.observed_at_ms)
+    {
+        return Err("Fresh account limits for this contract are required".into());
+    }
+    let long = side == "long";
+    let leverage = if long {
+        account.long_leverage
+    } else {
+        account.short_leverage
+    };
+    let scale = 10_f64.powi(account.quantity_precision as i32);
+    let margin_cap = state.settings.entry_margin.min(account.available_margin);
+    let notional_cap = margin_cap * f64::from(leverage);
+    let risk_cap = state.settings.entry_margin * state.settings.stop_percent / 100.0;
+    let mut minimum_units = [0.0; N];
+    let mut distance = [0.0; N];
+    for (i, price) in prices.into_iter().enumerate() {
+        let risk = if long { price - stop } else { stop - price };
+        if !price.is_finite() || price <= 0.0 || !stop.is_finite() || stop <= 0.0 || risk <= 0.0 {
+            return Err("The structural stop must be beyond every entry price".into());
+        }
+        let required = account.min_quantity.max(account.min_notional / price);
+        let mut units = (required * scale).ceil().max(1.0);
+        if units / scale < account.min_quantity || units / scale * price < account.min_notional {
+            units += 1.0;
+        }
+        minimum_units[i] = units;
+        distance[i] = risk;
+    }
+    let exposure = |sizes: &[f64; N], weights: &[f64; N]| {
+        sizes
+            .iter()
+            .zip(weights)
+            .map(|(size, weight)| size * weight)
+            .sum::<f64>()
+    };
+    let minimum = minimum_units.map(|units| units / scale);
+    let minimum_notional = exposure(&minimum, &prices);
+    let minimum_risk = exposure(&minimum, &distance);
+    if !minimum_notional.is_finite() || minimum_notional > notional_cap {
+        return Err(format!(
+            "Exchange minimums for {N} leg(s) exceed the available margin cap"
+        ));
+    }
+    if !minimum_risk.is_finite() || minimum_risk > risk_cap {
+        return Err(format!(
+            "Exchange minimums for {N} leg(s) exceed the structural loss budget"
+        ));
+    }
+    let additional = ((notional_cap - minimum_notional) / prices.iter().sum::<f64>())
+        .min((risk_cap - minimum_risk) / distance.iter().sum::<f64>());
+    let units = (additional * scale).floor();
+    if !units.is_finite() || units >= (1_u64 << 53) as f64 {
+        return Err("Authorized quantity exceeds the exact exchange step range".into());
+    }
+    let quantities = minimum_units.map(|minimum| (minimum + units) / scale);
+    let quantities = if exposure(&quantities, &prices) <= notional_cap
+        && exposure(&quantities, &distance) <= risk_cap
+    {
+        quantities
+    } else {
+        minimum_units.map(|minimum| (minimum + (units - 1.0).max(0.0)) / scale)
+    };
+    let notional = exposure(&quantities, &prices);
+    if notional > notional_cap || exposure(&quantities, &distance) > risk_cap {
+        return Err("Rounded sizes exceed the authorized entry limits".into());
+    }
+    Ok((quantities, notional / f64::from(leverage), leverage))
+}
+
 fn prepare_sweep_entry(state: &mut State, signal: &Value, now: i64) -> R<()> {
     if signal["symbol"] != state.settings.symbol || signal["timeframe"] != state.settings.timeframes
     {
@@ -1449,7 +1556,6 @@ fn prepare_sweep_entry(state: &mut State, signal: &Value, now: i64) -> R<()> {
         _ => return Err("Invalid signal side".into()),
     };
     let close = number(&signal["reclaim_close"])?;
-    let (price, quantity, _, margin, leverage) = sizing(state, side, close, now)?;
     let account = state
         .account
         .as_ref()
@@ -1468,9 +1574,13 @@ fn prepare_sweep_entry(state: &mut State, signal: &Value, now: i64) -> R<()> {
             (target * scale).ceil() / scale,
         )
     };
-    if (price - stop_price).abs() * quantity > margin * state.settings.stop_percent / 100.0 {
-        return Err("Structural stop exceeds the authorized loss budget at this size".into());
-    }
+    let price = if side == "long" {
+        (close * scale).floor() / scale
+    } else {
+        (close * scale).ceil() / scale
+    };
+    let ([quantity], margin, leverage) =
+        structural_quantities(state, side, [price], stop_price, now)?;
     let entry = ManagedEntry {
         plan: EntryPlan {
             account_id: account.account_id.clone(),
@@ -1488,7 +1598,7 @@ fn prepare_sweep_entry(state: &mut State, signal: &Value, now: i64) -> R<()> {
             quantity,
             stop_price,
             margin,
-            leverage: leverage as u32,
+            leverage,
             prepared_at_ms: now,
             expires_at_ms: decided + 60_000,
             sweep: Some(SweepOrder {
@@ -2613,6 +2723,33 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
         if c.version != 2 {
             return Err("Unsupported package checkpoint".into());
         }
+        #[cfg(feature = "live-first-sweep-mock")]
+        if action == "connect"
+            && input
+                .settings
+                .as_ref()
+                .and_then(|settings| settings["symbol"].as_str())
+                .is_some_and(|symbol| symbol != c.engine.settings.symbol)
+            && c.engine.account.is_some()
+        {
+            if input
+                .execution
+                .as_ref()
+                .is_some_and(|execution| execution["running"] == true)
+            {
+                return Err("Stop the mock assignment before connecting another instrument".into());
+            }
+            c.retire_assignment()?;
+            c.engine.account = None;
+        }
+        #[cfg(feature = "live-first-sweep-mock")]
+        if first_sweep_runner::handles(action, &c) {
+            return first_sweep_runner::workspace(&input, c);
+        }
+        #[cfg(feature = "live-first-sweep-mock")]
+        if action == "start" || action == "cycle" || action == "observe" {
+            return Err("The offline candidate only runs the mock First Sweep assignment".into());
+        }
         if action == "observe" && SWEEP_EXECUTION {
             if input
                 .execution
@@ -2951,6 +3088,48 @@ mod tests {
             new_entries: true,
             ..Checkpoint::default()
         }
+    }
+
+    #[test]
+    fn doge_reclaim_size_is_capped_by_the_structural_stop() {
+        let now = 1_796_190_321_000;
+        let mut state = State::new(Settings {
+            symbol: "DOGE-USDT".into(),
+            timeframes: "5m".into(),
+            entry_margin: 1.0,
+            stop_percent: 20.0,
+            ..Settings::default()
+        });
+        state.account = Some(AccountSnapshot {
+            symbol: "DOGE-USDT".into(),
+            endpoint: ENVIRONMENT.into(),
+            account_id: "a".repeat(64),
+            account_label: "Mock".into(),
+            available_margin: 1.0,
+            long_leverage: 300,
+            short_leverage: 300,
+            price_precision: 5,
+            quantity_precision: 0,
+            min_quantity: 1.0,
+            min_notional: 2.0,
+            observed_at_ms: now,
+        });
+        let (entry, legacy_qty, _, legacy_margin, _) =
+            sizing(&state, "short", 0.05946, now).unwrap();
+        assert_eq!(legacy_qty, 5_045.0);
+        let stop = 0.05965;
+        assert!(same_price((stop - entry) * legacy_qty, 0.95855));
+        assert!((stop - entry) * legacy_qty > legacy_margin * 0.2);
+        let ([new_qty], actual_margin, leverage) =
+            structural_quantities(&state, "short", [entry], stop, now).unwrap();
+        assert_eq!((new_qty, leverage), (1_052.0, 300));
+        assert!(actual_margin <= 1.0);
+        assert!(same_price((stop - entry) * new_qty, 0.19988));
+        assert!((stop - entry) * (new_qty + 1.0) > 0.20);
+        state.account.as_mut().unwrap().min_quantity = 1_053.0;
+        assert!(structural_quantities(&state, "short", [entry], stop, now)
+            .unwrap_err()
+            .contains("structural loss budget"));
     }
 
     #[cfg(feature = "live-sweep")]

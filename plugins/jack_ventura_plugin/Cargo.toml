@@ -8,6 +8,7 @@ publish = false
 [features]
 paper-workspace = []
 live-sweep = []
+live-first-sweep-mock = ["live-sweep"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

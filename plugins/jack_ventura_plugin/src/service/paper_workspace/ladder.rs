@@ -268,37 +268,7 @@ impl Ladder {
             book,
         } = plan;
         let (price_step, quantity_step) = tick.steps();
-        let direction = if zone.buy { -1.0 } else { 1.0 };
-        let depth = direction * (edge - zone.line);
-        if depth <= 0.0 || !depth.is_finite() {
-            return Err("The tracked 4H zone has no usable depth behind its line".into());
-        }
-        let price_at_tick = |price: f64| {
-            let ticks = price / price_step;
-            (if zone.buy {
-                ticks.floor()
-            } else {
-                ticks.ceil()
-            }) * price_step
-        };
-        let stop = price_at_tick(edge) + direction * price_step;
-        let prices =
-            [0.2, 0.5, 0.8].map(|fraction| price_at_tick(zone.line + direction * depth * fraction));
-        if stop <= 0.0
-            || prices.iter().any(|price| {
-                !price.is_finite()
-                    || *price <= 0.0
-                    || direction * (price - zone.line) <= 0.0
-                    || direction * (edge - price) < -price_step * 1e-8
-                    || direction * (stop - price) <= 0.0
-                    || direction * (price - target.price) <= 0.0
-            })
-            || prices.windows(2).any(|p| direction * (p[1] - p[0]) <= 0.0)
-        {
-            return Err(
-                "Price rounding cannot produce three distinct limits behind the 4H line".into(),
-            );
-        }
+        let (prices, stop) = zone.limit_prices(edge, target.price, price_step)?;
         if book.crossed(zone.buy, prices[0]) {
             return Err(format!(
                 "{} limits would cross the current quote; waiting without chasing",
