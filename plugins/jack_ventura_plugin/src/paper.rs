@@ -110,6 +110,20 @@ impl CandlePage {
             self.limit
         ))
     }
+
+    pub(super) fn is_latest_at(&self, venue_ms: i64) -> Result<bool> {
+        Ok(self.end_ms == bar_open(venue_ms, frame_span(&self.timeframe)?))
+    }
+
+    pub(super) fn final_minutes(&self) -> Result<Self> {
+        let span = frame_span(&self.timeframe)?;
+        Ok(Self {
+            timeframe: "1m".into(),
+            start_ms: self.end_ms - span,
+            end_ms: self.end_ms,
+            limit: span / 60_000,
+        })
+    }
 }
 
 fn frame_span(timeframe: &str) -> Result<i64> {
@@ -140,6 +154,47 @@ fn expected_open(now_ms: i64, span: i64) -> i64 {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Bar(Candle, Option<f64>);
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct CloseReference {
+    candle: Candle,
+    volume: f64,
+    minutes: usize,
+}
+
+impl CloseReference {
+    pub(super) fn from_minutes(page: &CandlePage, raw: &Value) -> Result<Self> {
+        let rows = normalize_page(page, raw)?;
+        let first = rows.first().ok_or("Missing BingX confirmation candles")?;
+        let last = rows.last().ok_or("Missing BingX confirmation candles")?;
+        let (high, low, volume) = rows.iter().try_fold(
+            (first.0 .2, first.0 .3, 0.0),
+            |(high, low, volume), Bar(candle, quantity)| {
+                Ok::<_, String>((
+                    high.max(candle.2),
+                    low.min(candle.3),
+                    volume + quantity.ok_or("Missing BingX confirmation volume")?,
+                ))
+            },
+        )?;
+        Ok(Self {
+            candle: Candle(page.start_ms, first.0 .1, high, low, last.0 .4),
+            volume,
+            minutes: rows.len(),
+        })
+    }
+
+    pub(super) fn agrees_with(&self, page: &CandlePage, raw: &Value) -> Result<bool> {
+        let rows = normalize_page(page, raw)?;
+        let Bar(candle, volume) = rows.last().ok_or("Missing BingX native candle")?;
+        // Allow floating-point summation error only. A volume revision is
+        // meaningful even when all four prices are unchanged.
+        Ok(*candle == self.candle
+            && volume.is_some_and(|v| {
+                (v - self.volume).abs() <= self.volume * f64::EPSILON * self.minutes as f64
+            }))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Geometry {
@@ -1001,6 +1056,14 @@ impl Review {
 
     pub(super) fn needs_listing(&self) -> bool {
         self.listing_ms.is_none()
+    }
+
+    pub(super) fn clear_lane(&mut self, timeframe: &str) -> Result<()> {
+        *self
+            .frames
+            .get_mut(timeframe)
+            .ok_or("Unknown candle frame")? = ReviewFrame::default();
+        Ok(())
     }
 
     #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]

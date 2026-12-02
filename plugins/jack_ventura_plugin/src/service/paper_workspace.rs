@@ -2,7 +2,8 @@
 use super::PackageEnvelope;
 use super::{market_access, Invocation, PackageOutput, R};
 use crate::paper::{
-    quote_observed_at, venue_time, CandlePage, Configuration, Review, VENUE_CLOCK_URL,
+    quote_observed_at, venue_time, CandlePage, CloseReference, Configuration, Review,
+    VENUE_CLOCK_URL,
 };
 #[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
 use crate::INPUT_LIMIT;
@@ -28,6 +29,9 @@ const DEMO_FIRST: i64 = 1_795_424_400_000;
 const DEMO_LAST: i64 = 1_796_071_500_000;
 const DEMO_RECLAIM: i64 = 1_795_953_600_000;
 const DEMO_CLOSE: i64 = DEMO_RECLAIM + 900_000;
+const BINGX_CLOSE_GRACE_MS: i64 = 15_000;
+const BINGX_CLOSE_RETRY_MS: u32 = 4_000;
+const BINGX_PAGE_PACE_MS: u32 = 1_100;
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +50,8 @@ struct Saved {
     context_errors: BTreeMap<String, String>,
     #[serde(default)]
     recorded: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verified_close_history: bool,
     #[serde(default)]
     generation: Option<String>,
     #[serde(default)]
@@ -182,6 +188,9 @@ enum Step {
     Clock,
     Listing,
     Page(CandlePage),
+    CloseWait(CandlePage),
+    CloseMinutes(CandlePage),
+    CloseNative(CandlePage),
     Wait,
     Touch,
     Book,
@@ -210,6 +219,10 @@ pub(in crate::service) struct Read {
     recorded_clock: Option<i64>,
     #[serde(default)]
     observing: bool,
+    #[serde(default)]
+    close_retries: u8,
+    #[serde(default)]
+    close_reference: Option<CloseReference>,
 }
 
 impl Read {
@@ -237,6 +250,8 @@ impl Read {
             retry: 0,
             recorded_clock: None,
             observing: false,
+            close_retries: 0,
+            close_reference: None,
         }
     }
 
@@ -250,6 +265,16 @@ impl Read {
             .unwrap_or_else(|| self.config().signal_timeframe)
     }
 
+    fn verifies_public_closes(&self) -> bool {
+        self.observing && self.recorded_clock.is_none()
+    }
+
+    fn verifies_close(&self, page: &CandlePage) -> R<bool> {
+        Ok(self.verifies_public_closes()
+            && self.context_frame.is_none()
+            && page.is_latest_at(self.clock)?)
+    }
+
     fn next_history(&mut self, saved: &mut Saved) -> R<Option<Value>> {
         let review = self.review.as_ref().ok_or("Missing paper calculation")?;
         if self.context_frame.is_some() && self.history_reads != 0 {
@@ -257,9 +282,17 @@ impl Read {
             return Ok(None);
         }
         let request = if let Some(page) = review.workspace_page(self.clock)? {
-            let request = get("history", page.public_url(&self.config().symbol)?);
-            self.step = Step::Page(page);
-            request
+            if self.verifies_close(&page)? {
+                let delay = (page.end_ms + BINGX_CLOSE_GRACE_MS - self.clock).max(0) as u32;
+                if delay > 0 {
+                    self.step = Step::CloseWait(page);
+                    wait(delay)
+                } else {
+                    self.read_close_minutes(page)?
+                }
+            } else {
+                self.read_history_page(page)?
+            }
         } else if self.context_frame.is_some() {
             self.commit_context(saved)?;
             return Ok(None);
@@ -271,6 +304,30 @@ impl Read {
             get("book", review.book_url())
         };
         Ok(Some(request))
+    }
+
+    fn read_history_page(&mut self, page: CandlePage) -> R<Value> {
+        let request = get("history", page.public_url(&self.config().symbol)?);
+        self.step = Step::Page(page);
+        Ok(request)
+    }
+
+    fn read_close_minutes(&mut self, page: CandlePage) -> R<Value> {
+        let url = page.final_minutes()?.public_url(&self.config().symbol)?;
+        self.step = Step::CloseMinutes(page);
+        Ok(get("close-minutes", url))
+    }
+
+    fn retry_close(&mut self, page: CandlePage) -> R<Option<Value>> {
+        if self.close_retries >= 2 {
+            return Err(format!(
+                "BingX {} candle is not finalized: native OHLCV and closed minute data could not be reconciled",
+                page.timeframe
+            ));
+        }
+        self.close_retries += 1;
+        self.step = Step::CloseWait(page);
+        Ok(Some(wait(BINGX_CLOSE_RETRY_MS)))
     }
 
     fn commit_context(&mut self, saved: &mut Saved) -> R<()> {
@@ -323,6 +380,7 @@ impl Saved {
             self.latest.clear();
             self.context_errors.clear();
             self.interrupted = false;
+            self.verified_close_history = false;
         }
         Ok(())
     }
@@ -414,9 +472,17 @@ fn resume(saved: &mut Saved, run: &mut Read, result: &Value) -> R<Option<Value>>
     let request = match &run.step {
         Step::Clock => {
             run.clock = venue_time(&response(result, "clock")?)?;
-            let review = saved.calculation(&run.preset)?.lane(&run.frame())?;
+            let frame = run.frame();
+            let mut review = saved.calculation(&run.preset)?.lane(&frame)?;
+            let rebuild = run.verifies_public_closes()
+                && run.context_frame.is_none()
+                && !saved.verified_close_history;
+            if rebuild {
+                review.clear_lane(&frame)?;
+            }
             run.backfill = saved.preset.as_deref() != Some(&run.preset)
                 || saved.interrupted
+                || rebuild
                 || review.needs_listing();
             let needs_listing = review.needs_listing()
                 || (run.context_frame.is_none() && review.workspace_page(run.clock)?.is_some());
@@ -447,21 +513,30 @@ fn resume(saved: &mut Saved, run: &mut Read, result: &Value) -> R<Option<Value>>
         }
         Step::Page(page) => {
             let response = response(result, "history")?;
+            let close_reference = run.close_reference.take();
             let max_retries = if run.context_frame.is_some() { 1 } else { 2 };
             if response["code"] == 100410 && run.retry < max_retries {
                 run.retry += 1;
                 run.step = Step::Wait;
                 return Ok(Some(wait(5_000 * u32::from(run.retry))));
             }
-            let review = run.review.as_mut().ok_or("Missing paper calculation")?;
+            let review = run.review.as_ref().ok_or("Missing paper calculation")?;
             if !run.checked_short_page && Review::short_page(&response, page.limit) {
                 run.checked_short_page = true;
                 run.retry_short_page = true;
                 run.step = Step::Listing;
                 return Ok(Some(get("listing", review.contract_url())));
             }
+            if run.verifies_close(page)?
+                && !close_reference.is_some_and(|reference| {
+                    reference.agrees_with(page, &response).unwrap_or(false)
+                })
+            {
+                return run.retry_close(page.clone());
+            }
             run.history_reads += 1;
             run.backfill |= page.limit > 1 || run.history_reads > 1;
+            let review = run.review.as_mut().ok_or("Missing paper calculation")?;
             let latest = review.stage_workspace_page(run.clock, page, &response)?;
             if !latest.is_empty() {
                 run.latest = latest;
@@ -471,7 +546,34 @@ fn resume(saved: &mut Saved, run: &mut Read, result: &Value) -> R<Option<Value>>
                 return Ok(None);
             }
             run.step = Step::Wait;
-            wait(if run.retry > 0 { 5_000 } else { 1_100 })
+            wait(if run.retry > 0 {
+                5_000
+            } else {
+                BINGX_PAGE_PACE_MS
+            })
+        }
+        Step::CloseWait(page) => {
+            if result["id"] != "wait" {
+                return Err("Mismatched BingX close continuation".into());
+            }
+            run.read_close_minutes(page.clone())?
+        }
+        Step::CloseMinutes(page) => {
+            let minutes = page.final_minutes()?;
+            match response(result, "close-minutes")
+                .and_then(|raw| CloseReference::from_minutes(&minutes, &raw))
+            {
+                Ok(reference) => run.close_reference = Some(reference),
+                Err(_) => return run.retry_close(page.clone()),
+            }
+            run.step = Step::CloseNative(page.clone());
+            wait(BINGX_PAGE_PACE_MS)
+        }
+        Step::CloseNative(page) => {
+            if result["id"] != "wait" {
+                return Err("Mismatched BingX verification pacing continuation".into());
+            }
+            run.read_history_page(page.clone())?
         }
         Step::Wait => {
             if result["id"] != "wait" {
@@ -510,6 +612,9 @@ fn resume(saved: &mut Saved, run: &mut Read, result: &Value) -> R<Option<Value>>
                 return Err("Required closed history is incomplete".into());
             }
             run.commit_lane(saved)?;
+            if run.verifies_public_closes() {
+                saved.verified_close_history = true;
+            }
             if !run.latest.is_empty() {
                 for signal in &mut run.latest {
                     let decision = classify_target(
@@ -629,6 +734,32 @@ pub(in crate::service) fn reply_to_live_fixture(mut read: Read, confirmation: bo
     } else {
         DEMO_RECLAIM
     });
+    public_fixture_reply(read)
+}
+
+#[cfg(test)]
+fn public_fixture_reply(mut read: Read) -> R<Value> {
+    if matches!(read.step, Step::CloseWait(_) | Step::CloseNative(_)) {
+        return Ok(json!({"id":"wait"}));
+    }
+    if let Step::CloseMinutes(page) = &read.step {
+        let minutes = page.final_minutes()?;
+        read.step = Step::Page(page.clone());
+        let native = response(&recorded_reply(&read)?, "history")?;
+        let mut first = native["data"][0].clone();
+        let close = first["close"].clone();
+        first["time"] = json!(minutes.start_ms);
+        let rows: Vec<_> = std::iter::once(first)
+            .chain((1..minutes.limit).map(|offset| {
+                json!({"time":minutes.start_ms + offset * 60_000,
+                    "open":close,"high":close,"low":close,"close":close,"volume":0})
+            }))
+            .collect();
+        return Ok(mock_response(
+            "close-minutes",
+            json!({"code":0,"data":rows}),
+        ));
+    }
     recorded_reply(&read)
 }
 
