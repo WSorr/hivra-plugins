@@ -10,17 +10,10 @@ assert(modulePath, 'Pass the live-first-sweep-mock WASM path');
 const wasm = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(modulePath))).exports;
 assert.equal(wasm.hivra_plugin_abi_version(), 2);
 
-const HOUR = 3600000;
-const anchor = Math.floor(1796190300000 / (4 * HOUR)) * 4 * HOUR;
-const symbol = 'DOGE-USDT';
+const {Venue, symbol, venueCode} = require('./mock-venue.cjs');
 const pluginId = 'hivra.contract.jack-ventura-first-sweep-mock.v1';
-const origin = 'https://bingx-mock.invalid';
 const gen = 'a'.repeat(64);
 const settings = {symbol, timeframes: '5m', detection_length: 7, margin: 6.9, entry_margin: 1, stop_percent: 20};
-const span = {'4h':4*HOUR,'15m':HOUR/4,'30m':HOUR/2,'1h':HOUR,'1d':24*HOUR};
-const venueCode = (request, data, code = 0) => ({
-  id: request.id, outcome: 'response', status: 200, body: JSON.stringify({code, data}),
-});
 
 function invoke(action, current, now, execution = {}, more = {}, accept = true) {
   const input = Buffer.from(JSON.stringify({
@@ -52,168 +45,17 @@ function invoke(action, current, now, execution = {}, more = {}, accept = true) 
   return result.result;
 }
 
-function candle(frame, time) {
-  const offset = (time - anchor) / span[frame];
-  const highPivots = [-48, -28, -8];
-  const lowPivots = [-58, -38, -18];
-  let [o, h, l, c] = [105, 106, 104, 105];
-  if (frame === '4h') {
-    if (lowPivots.includes(offset)) l = 100 + (offset === -38 ? 0.3 : offset === -18 ? 0.2 : 0);
-    if (highPivots.includes(offset)) h = 108 + (offset === -28 ? 0.3 : offset === -8 ? 0.2 : 0);
-  } else {
-    const target = {'15m': 114, '30m': 111, '1h': 112, '1d': 113}[frame];
-    if (lowPivots.includes(offset)) h = target + (offset === -38 ? 0.3 : offset === -18 ? 0.2 : 0);
-    if (highPivots.includes(offset)) l = 101.5;
-  }
-  return {time, open:(o*0.0006).toFixed(7), high:(h*0.0006).toFixed(7),
-    low:(l*0.0006).toFixed(7), close:(c*0.0006).toFixed(7), volume:'10000'};
-}
 
-class Venue {
-  constructor() {
-    this.now = anchor + 60000;
-    this.orders = new Map();
-    this.batches = [];
-    this.sent = [];
-    this.bid = 0.06051;
-    this.ask = 0.06053;
-    this.openQuantity = 0;
-    this.openSide = 'LONG';
-    this.mode = 'normal';
-    this.calls = [];
-    this.delay = 180;
-    this.rejectFrame = null;
-  }
-
-  order(fields) {
-    assert(!fields.clientOrderId || !this.orders.has(fields.clientOrderId), 'An order ID was sent twice');
-    assert.equal(fields.positionSide, 'BOTH');
-    const order = {
-      symbol, clientOrderId:fields.clientOrderId ?? '', positionSide:fields.positionSide, side:fields.side,
-      orderID:String(1000 + this.orders.size), type:fields.type, price:fields.price ?? '0',
-      stopPrice:fields.stopPrice ?? '0', reduceOnly:fields.reduceOnly === 'true',
-      origQty:fields.quantity, executedQty:'0', status:'NEW',
-    };
-    this.orders.set(order.clientOrderId || order.orderID, order);
-    this.sent.push(order.clientOrderId || order.orderID);
-    return order;
-  }
-
-  fill(id, quantity) {
-    const order = this.orders.get(id) ?? [...this.orders.values()].find(row => row.orderID === id);
-    assert(order);
-    assert(['NEW','PARTIALLYFILLED'].includes(order.status));
-    const total = Number(order.executedQty) + quantity;
-    assert(total <= Number(order.origQty));
-    order.executedQty = String(total);
-    order.status = total === Number(order.origQty) ? 'FILLED' : 'PARTIALLYFILLED';
-    if (order.reduceOnly) this.openQuantity -= quantity;
-    else {
-      this.openQuantity += quantity;
-      this.openSide = order.side === 'BUY' ? 'LONG' : 'SHORT';
-    }
-    assert(this.openQuantity >= 0);
-  }
-
-  answer(request) {
-    const url = new URL(request.url);
-    assert.equal(url.origin, origin);
-    assert(!request.body && typeof request.method === 'string');
-    this.calls.push({method:request.method, path:url.pathname, now:this.now, signed:!!request.auth});
-    this.now += this.delay;
-    const q = Object.fromEntries(url.searchParams);
-    const success = data => venueCode(request, data);
-    switch (url.pathname) {
-      case '/openApi/swap/v2/server/time':
-        assert(!request.auth);
-        return success({serverTime:this.now});
-      case '/openApi/swap/v2/quote/bookTicker':
-        assert(!request.auth);
-        return success({book_ticker:{symbol,bid_price:this.bid,ask_price:this.ask,time:this.now}});
-      case '/openApi/swap/v2/quote/contracts':
-        assert(!request.auth);
-        return success([{symbol:q.symbol ?? symbol, launchTime:1635350400000, pricePrecision:5, quantityPrecision:0,
-          tradeMinQuantity:1,tradeMinUSDT:2,status:1,apiStateOpen:true}]);
-      case '/openApi/swap/v3/quote/klines': {
-        assert(!request.auth);
-        if (this.rejectFrame === q.interval) return venueCode(request, [], 100500);
-        const first = Number(q.startTime);
-        const end = Number(q.endTime);
-        const n = Number(q.limit);
-        assert.equal(end - first, n * span[q.interval]);
-        assert(end <= this.now);
-        return success(Array.from({length:n}, (_, i) => candle(q.interval, first + i * span[q.interval])));
-      }
-      case '/openApi/account/v1/uid':
-        assert(request.auth);
-        return success({uid:'123456789'});
-      case '/openApi/swap/v3/user/balance':
-        assert(request.auth);
-        return success([{asset:'USDT',availableMargin:'1.0'}]);
-      case '/openApi/swap/v2/trade/leverage':
-        assert(request.auth);
-        return success({longLeverage:300,shortLeverage:300});
-      case '/openApi/swap/v1/positionSide/dual':
-        assert(request.auth);
-        return success({dualSidePosition:false});
-      case '/openApi/swap/v2/user/positions':
-        assert(request.auth);
-        return success(this.openQuantity ? [{symbol,positionAmt:String(this.openQuantity),
-          positionSide:this.openSide,positionId:'888',avgPrice:'0.06'}] : []);
-      case '/openApi/swap/v2/trade/openOrders':
-        assert(request.auth);
-        return success({orders:Array.from(this.orders.values()).filter(o => o.status === 'NEW' || o.status === 'PARTIALLYFILLED')});
-      case '/openApi/swap/v2/trade/batchOrders': {
-        assert(request.auth && request.method === 'POST');
-        const orders = JSON.parse(q.batchOrders);
-        assert.equal(orders.length,3);
-        assert(orders.every(o => o.type === 'LIMIT' && o.timeInForce === 'GTC'));
-        assert.equal(new Set(orders.map(o => o.clientOrderId)).size,3);
-        this.batches.push(orders);
-        const accepted = [];
-        const failed = [];
-        for (const [i, order] of orders.entries()) {
-          if (this.mode === 'reject' && i === 1) failed.push({clientOrderId:order.clientOrderId,code:101001});
-          else accepted.push(this.order(order));
-        }
-        if (this.mode === 'lost') return {id:request.id,outcome:'unknown'};
-        return success({orders:accepted,errors:failed});
-      }
-      case '/openApi/swap/v2/trade/order': {
-        assert(request.auth);
-        if (request.method === 'POST') {
-          assert(['STOP_MARKET','TAKE_PROFIT_MARKET'].includes(q.type));
-          assert.equal(q.reduceOnly,'true');
-          assert.equal(q.clientOrderId,undefined);
-          assert(Number(q.quantity) <= this.openQuantity);
-          return success({order:this.order(q)});
-        }
-        const order = q.clientOrderId ? this.orders.get(q.clientOrderId)
-          : [...this.orders.values()].find(row => row.orderID === q.orderId);
-        if (!order) return venueCode(request, {}, 109421);
-        if (request.method === 'DELETE') {
-          assert(['NEW','PARTIALLYFILLED'].includes(order.status), 'Cancellation targeted terminal order');
-          if (this.lateFill && order.type === 'LIMIT') {
-            this.fill(order.clientOrderId,this.lateFill);
-            this.lateFill = 0;
-          }
-          order.status = 'CANCELLED';
-        } else assert.equal(request.method,'GET');
-        return success({order});
-      }
-      default: assert.fail('Unexpected offline call: ' + url.pathname);
-    }
-  }
-}
-
-function drain(venue, output, execution) {
+function drain(venue, output, execution, stopAfterBatch = false) {
   const firstCall = venue.calls.length;
   for (let steps = 0; output.requests.length; steps++) {
     assert(steps < 50,'Cycle continuation budget exceeded');
     const request = output.requests[0];
+    assert.match(request.id, /^[a-z][a-z0-9_.-]{0,63}$/, 'Hivra host request ID');
     assert.equal(output.requests.length,1);
-    const result = venue.answer(request);
+    const result = request.background ? venue.background(request) : venue.answer(request);
     output = invoke(request.continuation, output, venue.now, execution, {result});
+    if (stopAfterBatch && request.method === 'POST' && request.url.includes('/batchOrders?')) break;
   }
   return {output, calls:venue.calls.slice(firstCall)};
 }
@@ -237,19 +79,22 @@ function init(venue) {
 
 function warmed(venue) {
   let {output,execution} = init(venue);
+  const target = venue.rejectFrame === '15m' ? '30m' : '15m';
   let quotes = 0;
-  for (let i=0; i<125; ++i) {
+  for (let i=0; i<40; ++i) {
     const tick = cycle(venue,output,execution);
     output = tick.output;
     const quote = tick.calls.findIndex(r=>r.path.includes('bookTicker'));
     const history = tick.calls.findIndex(r=>r.path.endsWith('klines'));
     assert(quote >= 0 && (history < 0 || quote < history));
     quotes++;
-    const review = output.state.first_sweep.review;
-    if (review.frames['4h'].calculation.last_open !== null
-        && review.frames['30m'].calculation.last_open !== null
-        && output.state.first_sweep.watched !== null
-        && review.frames['30m'].buyside.length > 0) {
+    if (output.state.first_sweep.note.includes(`${target} target ready`)) {
+      const firstRequests = venue.calls.filter(call => call.interval !== null);
+      const lastRequired = firstRequests.findLastIndex(call => call.interval === target);
+      assert(lastRequired >= 0);
+      const priority = [...new Set(firstRequests.slice(0, lastRequired + 1)
+        .map(call => call.interval))];
+      assert.deepEqual(priority, target === '15m' ? ['4h', '15m'] : ['4h', '15m', '30m']);
       assert.equal(venue.batches.length,0);
       return {output,execution,quotes};
     }
@@ -283,6 +128,8 @@ function cross(venue, output, execution, buy, sequence) {
 const venue = new Venue();
 venue.rejectFrame = '15m';
 const {output:loaded,execution,quotes} = warmed(venue);
+assert(venue.calls.some(call => call.interval === '1h'), 'Background history did not start');
+assert(!venue.calls.some(call => call.interval === '1d'), 'Daily history delayed the first plan');
 let {output,elapsed:firstDelay} = cross(venue,loaded,execution,true,1);
 const first = output.state.first_sweep.managed.ladder;
 assert.equal(first.target.timeframe,'30m');
@@ -298,6 +145,14 @@ assert.equal(p1.stop.quantity,30);
 assert.equal(p1.take.quantity,30);
 assert.equal(p1.stop.status,'Open');
 assert.equal(p1.take.status,'Open');
+const currentView = invoke('open',output,venue.now,execution);
+assert.equal(currentView.view.rows.length,3);
+const reopened = invoke('open',output,venue.now,{...execution,runner_generation:'b'.repeat(64)});
+assert.match(reopened.view.message,/orders, position, and SL\/TP remain under manual management/);
+assert.deepEqual(reopened.view.rows,[]);
+assert.deepEqual(reopened.requests,[]);
+assert.deepEqual(reopened.state,output.state);
+
 venue.fill(p1.stop.exchange_id,30);
 output = waitUntil(venue,output,execution,out=>out.state.first_sweep.managed === null);
 assert.match(output.view.details,/closed · SL/);
@@ -321,10 +176,25 @@ assert.match(output.view.details,/closed · TP/);
 assert.equal(venue.openQuantity,0);
 assert.equal(venue.batches.length,2);
 
+const early = new Venue();
+early.rejectFrame = '15m';
+const earlyStart = init(early);
+const earlyReady = waitUntil(early,earlyStart.output,earlyStart.execution,
+  out=>out.state.first_sweep.note.includes('4h target ready'));
+assert.equal(earlyReady.state.first_sweep.review.frames['30m'].calculation.last_open,null);
+const earlyBatch = cross(early,earlyReady,earlyStart.execution,true,1).output;
+const earlyTarget = earlyBatch.state.first_sweep.managed.ladder.target;
+assert.equal(earlyTarget.timeframe,'4h');
+const withMoreHistory = waitUntil(early,earlyBatch,earlyStart.execution,
+  out=>out.state.first_sweep.review.frames['30m'].buyside.length > 0);
+assert.deepEqual(withMoreHistory.state.first_sweep.managed.ladder.target,earlyTarget);
+assert.equal(early.batches.length,1);
+
 const reject = new Venue();
 const rejectedSetup = warmed(reject);
 reject.mode = 'reject';
 let rejected = cross(reject,rejectedSetup.output,rejectedSetup.execution,true,1).output;
+assert.equal(rejected.state.first_sweep.managed.ladder.target.timeframe,'15m');
 assert.equal(rejected.state.first_sweep.managed.ladder.legs[1].status,'Rejected');
 rejected = waitUntil(reject,rejected,rejectedSetup.execution,out=>out.state.first_sweep.managed === null);
 assert.equal(reject.batches.length,1);
@@ -345,6 +215,90 @@ invoke(inFlight.requests[0].continuation,{...restarted,context:inFlight.context}
   changed,{result:venueCode(inFlight.requests[0],{})},false);
 assert.equal(uncertain.batches.length,1);
 assert.equal(uncertain.calls.filter(c=>c.method==='DELETE').length,0);
+
+const manual = new Venue();
+const manualSetup = warmed(manual);
+let manualActive = cross(manual,manualSetup.output,manualSetup.execution,true,1).output;
+manual.fill(manualActive.state.first_sweep.managed.ladder.legs[0].id,30);
+manualActive = waitUntil(manual,manualActive,manualSetup.execution,
+  x=>x.state.first_sweep.managed.protection.some(p=>p.stop.status==='Open' && p.take.status==='Open'));
+const takingOver = {...manualSetup.execution,runner_generation:'b'.repeat(64)};
+let manualState = invoke('first_sweep_cycle',manualActive,manual.now,takingOver);
+assert.deepEqual(manualState.state.blocked_symbols,[symbol]);
+assert.deepEqual(manualState.requests,[]);
+const check = {running:false,enabled:true,runner_generation:takingOver.runner_generation};
+const verify = (mock, state) =>
+  drain(mock,invoke('check_manual_close',state,mock.now,check),check);
+const inspectBlocked = out => {
+  assert.deepEqual(out.state.blocked_symbols,[symbol]);
+  assert(!out.view.actions.some(action=>action.id==='start_first_sweep'));
+};
+inspectBlocked(verify(manual,manualState).output);
+const legacyBlocked=structuredClone(manualState);
+delete legacyBlocked.state.first_sweep_manual;
+const legacyCheck=verify(manual,legacyBlocked);
+inspectBlocked(legacyCheck.output);
+assert.equal(legacyCheck.calls.length,0);
+const oldOrders = [...manual.orders.values()];
+for (const order of oldOrders) order.status='CANCELLED';
+inspectBlocked(verify(manual,manualState).output); // Position only.
+manual.openQuantity=0;
+const conditional = oldOrders.find(order=>order.type==='TAKE_PROFIT_MARKET');
+conditional.status='NEW';
+inspectBlocked(verify(manual,manualState).output); // Conditional order only.
+conditional.status='CANCELLED';
+for (const error of ['stale','incomplete','without-conditionals','other-account']) {
+  manual.evidence=error;
+  inspectBlocked(verify(manual,manualState).output);
+}
+manual.evidence=null;
+invoke('start_first_sweep',manualState,manual.now,
+  {...takingOver,preparing_start:true},{settings},false);
+const manualVerified = verify(manual,manualState);
+assert(manualVerified.calls.every(call=>call.method==='GET' && call.signed));
+assert.deepEqual(manualVerified.output.state.blocked_symbols,[]);
+assert.equal(manualVerified.output.state.new_entries,false);
+assert(manualVerified.output.view.actions.some(action=>action.id==='start_first_sweep'));
+assert.equal(manual.batches.length,1);
+const newStart=invoke('start_first_sweep',manualVerified.output,manual.now,
+  {...takingOver,preparing_start:true},{settings});
+assert.equal(newStart.state.assignment_revision,manualState.state.assignment_revision+1);
+assert.deepEqual(newStart.requests,[]);
+assert.equal(manual.batches.length,1);
+manual.bid=0.06051;
+manual.ask=0.06053;
+const newOutside=waitUntil(manual,newStart,takingOver,out=>out.state.first_sweep.watched?.[0]?.buy);
+let newTrade=cross(manual,newOutside,takingOver,true,2).output;
+for(let i=0;i<4;i++) newTrade=cycle(manual,newTrade,takingOver).output;
+assert.equal(manual.batches.length,2);
+assert.equal(new Set(manual.batches.flat().map(order=>order.clientOrderId)).size,6);
+assert(oldOrders.every(order=>order.status==='CANCELLED'));
+
+const unresolvedVenue=new Venue();
+const unresolvedSetup=warmed(unresolvedVenue);
+const unresolvedLine=unresolvedSetup.output.state.first_sweep.watched[0].line;
+unresolvedVenue.ask=+(unresolvedLine - 0.00002).toFixed(5);
+unresolvedVenue.bid=+(unresolvedVenue.ask - 0.00002).toFixed(5);
+unresolvedVenue.mode='lost';
+const interrupted=drain(unresolvedVenue,invoke('first_sweep_cycle',unresolvedSetup.output,
+  unresolvedVenue.now,unresolvedSetup.execution),unresolvedSetup.execution,true).output;
+assert(interrupted.state.first_sweep.managed.ladder.legs.every(leg=>leg.status==='DeliveryUnknown'));
+const unresolvedState=invoke('first_sweep_cycle',interrupted,unresolvedVenue.now,takingOver);
+const unresolvedIds=unresolvedState.state.first_sweep_manual[symbol].unresolved.map(order=>order.leg.id);
+assert.equal(unresolvedIds.length,3);
+for(const order of unresolvedVenue.orders.values()) order.status='CANCELLED';
+const missing=unresolvedVenue.orders.get(unresolvedIds[0]);
+unresolvedVenue.orders.delete(unresolvedIds[0]);
+const missingResult=verify(unresolvedVenue,unresolvedState);
+inspectBlocked(missingResult.output);
+assert(missingResult.calls.some(call=>call.path.endsWith('/trade/order')));
+assert(!missingResult.calls.some(call=>call.path.endsWith('/openOrders')));
+unresolvedVenue.orders.set(unresolvedIds[0],missing);
+const exact=verify(unresolvedVenue,unresolvedState);
+assert.equal(exact.calls.filter(call=>call.path.endsWith('/trade/order')).length,3);
+assert(exact.calls.every(call=>call.method==='GET'));
+assert.deepEqual(exact.output.state.blocked_symbols,[]);
+assert.equal(unresolvedVenue.batches.length,1);
 
 const slow = new Venue();
 const slowSetup = warmed(slow);

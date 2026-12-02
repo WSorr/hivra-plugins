@@ -14,9 +14,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const MOCK: &str = "https://bingx-mock.invalid";
 pub(super) const START: &str = "start_first_sweep";
+const CHECK_MANUAL: &str = "check_manual_close";
 const CYCLE: &str = "first_sweep_cycle";
 const RESULT: &str = "first_sweep_result";
 const BATCH: &str = "/openApi/swap/v2/trade/batchOrders";
+const CONTEXT_RETRY_MS: i64 = 60_000;
+const MANUAL_CHECK_MS: i64 = 15_000;
+const MANUAL_MANAGEMENT: &str =
+    "Earlier orders, position, and SL/TP remain under manual management. New entries are blocked.";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Runner {
@@ -26,11 +31,35 @@ pub(super) struct Runner {
     consumed: BTreeSet<(i64, bool)>,
     managed: Option<Managed>,
     note: String,
-    target_index: usize,
     last_closed: Option<String>,
     context_errors: BTreeMap<String, String>,
     #[serde(default)]
+    context_retry_at: BTreeMap<String, i64>,
+    #[serde(default)]
     pending_id: Option<String>,
+    #[serde(default)]
+    history_read: Option<HistoryRead>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct ManualHandoff {
+    account_id: String,
+    unresolved: Vec<UnresolvedOrder>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct UnresolvedOrder {
+    leg: Leg,
+    kind: String,
+    side: String,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum ManualCheck {
+    Account,
+    Exact(usize),
+    Orders,
+    Positions,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -48,11 +77,38 @@ struct Candidate {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+enum HistoryRead {
+    Listing(i64),
+    Page(i64, CandlePage),
+}
+
+impl HistoryRead {
+    fn request(&self, symbol: &str, now: i64) -> Value {
+        let mut fields = vec![("symbol", symbol.into())];
+        let path = match self {
+            Self::Listing(_) => CONTRACT,
+            Self::Page(_, page) => {
+                fields.extend([
+                    ("interval", page.timeframe.clone()),
+                    ("startTime", page.start_ms.to_string()),
+                    ("endTime", page.end_ms.to_string()),
+                    ("limit", page.limit.to_string()),
+                ]);
+                super::CANDLES
+            }
+        };
+        let mut request = io(path, "GET", &fields, false, now);
+        request["background"] = json!(true);
+        request
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 enum Step {
     Clock,
     Book(i64),
-    Listing(i64),
-    History(i64, CandlePage),
+    ManagedBook,
+    History(i64),
     CheckPosition(Candidate),
     CheckOrders(Candidate),
     CheckMode(Candidate),
@@ -65,6 +121,7 @@ enum Step {
     Position,
     Protect(Selector),
     Cancel(Selector),
+    VerifyManual(i64, ManualCheck),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,18 +130,24 @@ struct Pending {
     revision: u64,
     request_id: String,
     step: Step,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_book_at: Option<i64>,
 }
 
 pub(super) fn schedule() -> Value {
-    json!({"version":2,"action":CYCLE,"interval_seconds":5,"access":permissions(),
+    json!({"version":2,"action":CYCLE,"interval_seconds":5,"cadence":"fixed","access":permissions(),
         "description":"First Sweep — confirm 4H zones, then monitor fresh public quotes. Signed requests are addressed to the offline exchange mock."})
 }
 
 fn permissions() -> Value {
-    let mut access = access(true);
+    mock_access(true)
+}
+
+fn mock_access(write: bool) -> Value {
+    let mut access = access(write);
     for rule in access["network"].as_array_mut().unwrap() {
         rule["origin"] = json!(MOCK);
-        if rule["credential"].is_string() {
+        if write && rule["credential"].is_string() {
             rule["methods"] = json!(["GET", "POST", "DELETE"]);
         }
     }
@@ -101,7 +164,7 @@ fn io(path: &str, method: &str, fields: &[(&str, String)], signed: bool, now: i6
     }
     let url = uri(MOCK, path, &query);
     let mut request = json!({"kind":"http.request","method":method,"url":url,"max_response_bytes":16*1024,
-        "id":hash(&json!([url,method,now]))[..24],"continuation":RESULT});
+        "id":format!("fs-{}", &hash(&json!([url,method,now]))[..24]),"continuation":RESULT});
     if signed {
         request["credential"] = json!("default");
         request["auth"] = json!({"headers":{"X-BX-APIKEY":{"field":"api_key"}},
@@ -139,10 +202,11 @@ impl Runner {
             consumed: BTreeSet::new(),
             managed: None,
             note: "Waiting for confirmed 4H history and a fresh outside quote.".into(),
-            target_index: 0,
             last_closed: None,
             context_errors: BTreeMap::new(),
+            context_retry_at: BTreeMap::new(),
             pending_id: None,
+            history_read: None,
         })
     }
 
@@ -155,45 +219,79 @@ impl Runner {
         })
     }
 
-    fn history(&mut self, clock: i64, symbol: &str) -> R<Option<(Step, Value)>> {
-        if self.review.needs_listing() {
-            return Ok(Some((
-                Step::Listing(clock),
-                io(CONTRACT, "GET", &[("symbol", symbol.into())], false, clock),
-            )));
-        }
-        let frames: Vec<_> = if self.review.frame_is_current("4h", clock) {
-            let frame = LADDER_TARGET_FRAMES[self.target_index % LADDER_TARGET_FRAMES.len()];
-            self.target_index = (self.target_index + 1) % LADDER_TARGET_FRAMES.len();
-            vec![frame]
-        } else {
-            vec!["4h"]
-        };
-        for frame in frames {
-            let lane = self.review.lane(frame)?;
-            if let Some(page) = lane.workspace_page(clock)? {
-                if (page.end_ms..page.end_ms + 15_000).contains(&clock) {
-                    continue;
+    fn history(&mut self, clock: i64, symbol: &str, now: i64) -> R<Option<(Step, Value)>> {
+        if self.history_read.is_none() {
+            if self.review.needs_listing() {
+                self.history_read = Some(HistoryRead::Listing(clock));
+            } else {
+                let entry_current = self.review.frame_is_current("4h", clock);
+                let frames = if entry_current {
+                    LADDER_TARGET_FRAMES.as_slice()
+                } else {
+                    &["4h"]
+                };
+                for &frame in frames {
+                    if self.review.frame_is_current(frame, clock)
+                        || self
+                            .context_retry_at
+                            .get(frame)
+                            .is_some_and(|&retry| clock < retry)
+                    {
+                        continue;
+                    }
+                    if let Some(page) = self.review.lane(frame)?.workspace_page(clock)? {
+                        if !(page.end_ms..page.end_ms + 15_000).contains(&clock) {
+                            self.history_read = Some(HistoryRead::Page(clock, page));
+                            break;
+                        }
+                    }
                 }
-                // Keep the quote tick bounded. Injected historical responses use the
-                // same native candle page parser and incremental snapshot storage.
-                let request = io(
-                    super::CANDLES,
-                    "GET",
-                    &[
-                        ("symbol", symbol.into()),
-                        ("interval", frame.into()),
-                        ("startTime", page.start_ms.to_string()),
-                        ("endTime", page.end_ms.to_string()),
-                        ("limit", page.limit.to_string()),
-                    ],
-                    false,
-                    clock,
-                );
-                return Ok(Some((Step::History(clock, page), request)));
             }
         }
-        Ok(None)
+        Ok(self
+            .history_read
+            .as_ref()
+            .map(|read| (Step::History(clock), read.request(symbol, now))))
+    }
+
+    fn receive_history(&mut self, result: &Value, clock: i64) -> R<()> {
+        match self
+            .history_read
+            .take()
+            .ok_or("Missing background history request")?
+        {
+            HistoryRead::Listing(request_clock) => {
+                if self
+                    .review
+                    .assess_listing(&service_response(result)?, request_clock)?
+                {
+                    self.watched = None;
+                    self.consumed.clear();
+                    self.context_errors.clear();
+                    self.context_retry_at.clear();
+                }
+            }
+            HistoryRead::Page(request_clock, page) => {
+                let staged = (|| {
+                    let mut lane = self.review.lane(&page.timeframe)?;
+                    lane.stage_workspace_page(request_clock, &page, &service_response(result)?)?;
+                    lane.compact_ladder_observations();
+                    self.review.merge_lane(lane, request_clock)?;
+                    Ok(())
+                })();
+                if page.timeframe == "4h" {
+                    staged?;
+                } else if let Err(reason) = staged {
+                    self.context_retry_at
+                        .insert(page.timeframe.clone(), clock + CONTEXT_RETRY_MS);
+                    self.context_errors.insert(page.timeframe, reason);
+                } else {
+                    self.context_retry_at.remove(&page.timeframe);
+                    self.context_errors.remove(&page.timeframe);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn selected(&mut self, quote: Quote, clock: i64) -> R<Option<EntryZone>> {
@@ -234,7 +332,17 @@ impl Runner {
             return Ok(None);
         };
         if !crossing.observe(zone, quote, clock)? {
-            self.note = "Waiting for the first fresh crossing from outside the 4H line.".into();
+            self.note = if let Some(target) =
+                self.review
+                    .ladder_target(zone.buy, (quote.bid + quote.ask) / 2.0, clock)
+            {
+                format!(
+                    "Waiting for the first fresh crossing from outside the 4H line. {} target ready at {:.8}.",
+                    target.timeframe, target.price
+                )
+            } else {
+                "Waiting for the first fresh crossing from outside the 4H line. Warming target history.".into()
+            };
             return Ok(None);
         }
         let (zone, _) = self.watched.take().unwrap();
@@ -247,15 +355,32 @@ impl Runner {
         symbol: &str,
         running: bool,
         limits: Option<&crate::AccountSnapshot>,
+        manual_management: bool,
+        accepting_entries: bool,
     ) -> Value {
+        let message = if manual_management {
+            MANUAL_MANAGEMENT
+        } else {
+            &self.note
+        };
         let price_dp = limits.map_or(8, |account| account.price_precision as usize);
         let qty_dp = limits.map_or(8, |account| account.quantity_precision as usize);
         let mut view = json!({"title":"Jack Ventura First Sweep","summary":format!("{symbol} · 4H First Sweep · Offline exchange mock"),
-            "message":self.note,"details":"","details_title":"Orders and protection","fields":[],"actions":[],
+            "message":message,"details":"","details_title":"Orders and protection","fields":[],"actions":[],
             "rows":[],"columns":["Client order ID","Price","Quantity","Filled","Status"],"schedule":schedule()});
-        if running {
-            view["actions"] = json!([{"id":"stop","label":"Stop new entries","settings":false}]);
+        if manual_management {
+            view["access"] = mock_access(false);
+            view["actions"] = json!([{"id":CHECK_MANUAL,"label":"Check manual close","host":"workspace.authorize","settings":false}]);
+            if self.note.starts_with("Manual check:") {
+                view["message"] = json!(format!("{MANUAL_MANAGEMENT} {}", self.note));
+            }
+            return view;
         }
+        view["actions"] = if running && (accepting_entries || self.managed.is_some()) {
+            json!([{"id":"stop","label":"Stop new entries","settings":false}])
+        } else {
+            json!([{"id":START,"label":"Start First Sweep mock","host":"workspace.start","settings":false}])
+        };
         if let Some(last) = &self.last_closed {
             view["details"] = json!(last);
         }
@@ -371,44 +496,9 @@ impl Managed {
     }
 
     fn observe_exact(&mut self, selector: Selector, symbol: &str, raw: &Value) -> R<()> {
-        let row = raw.get("order").unwrap_or(raw);
-        let leg = self.leg(selector);
-        let entry = matches!(selector, Selector::Entry(_));
-        let exchange_id = text(row.get("orderID").unwrap_or(&row["orderId"]))?;
-        if exchange_id.len() > 30
-            || !exchange_id.bytes().all(|b| b.is_ascii_digit())
-            || leg
-                .exchange_id
-                .as_ref()
-                .is_some_and(|id| id != &exchange_id)
-            || row["symbol"] != symbol
-            || row["type"] != Self::order_kind(selector)
-            || row["positionSide"] != "BOTH"
-            || row["side"] != self.side(selector)
-            || (entry && row["clientOrderId"] != leg.id)
-            || !crate::same_price(number(&row["origQty"])?, leg.quantity)
-            || !crate::same_price(
-                number(&row[if entry { "price" } else { "stopPrice" }])?,
-                leg.price,
-            )
-            || (!entry && row["reduceOnly"] != true && row["reduceOnly"] != "true")
-        {
-            return Err(
-                "The order receipt does not match the owned client identity and scope".into(),
-            );
-        }
-        let status = match row["status"].as_str() {
-            Some("NEW" | "PENDING") => Status::Open,
-            Some("PARTIALLYFILLED" | "PARTIALLY_FILLED") => Status::Partial,
-            Some("FILLED") => Status::Filled,
-            Some("CANCELLED" | "CANCELED" | "EXPIRED") => Status::Cancelled,
-            Some("FAILED" | "REJECTED") => Status::Rejected,
-            _ => return Err("The exchange order status is unknown".into()),
-        };
-        let leg = self.leg_mut(selector);
-        leg.observe(status, number(&row["executedQty"])?)?;
-        leg.exchange_id = Some(exchange_id);
-        Ok(())
+        let kind = Self::order_kind(selector);
+        let side = self.side(selector);
+        observe_order(self.leg_mut(selector), symbol, kind, side, raw)
     }
 
     fn order_fields(
@@ -443,6 +533,7 @@ impl Managed {
         } else {
             fields.extend([
                 ("stopPrice", price),
+                ("clientOrderId", leg.id.clone()),
                 ("reduceOnly", "true".into()),
                 ("workingType", "CONTRACT_PRICE".into()),
             ]);
@@ -517,6 +608,43 @@ impl Managed {
         self.orders()
             .find(|&s| !matches!(s, Selector::Entry(_)) && self.leg(s).status == Status::Planned)
     }
+}
+
+fn observe_order(leg: &mut Leg, symbol: &str, kind: &str, side: &str, raw: &Value) -> R<()> {
+    let row = raw.get("order").unwrap_or(raw);
+    let entry = kind == "LIMIT";
+    let exchange_id = text(row.get("orderID").unwrap_or(&row["orderId"]))?;
+    if exchange_id.len() > 30
+        || !exchange_id.bytes().all(|b| b.is_ascii_digit())
+        || leg
+            .exchange_id
+            .as_ref()
+            .is_some_and(|id| id != &exchange_id)
+        || row["symbol"] != symbol
+        || row["type"] != kind
+        || row["positionSide"] != "BOTH"
+        || row["side"] != side
+        || ((entry || leg.exchange_id.is_none()) && row["clientOrderId"] != leg.id)
+        || !crate::same_price(number(&row["origQty"])?, leg.quantity)
+        || !crate::same_price(
+            number(&row[if entry { "price" } else { "stopPrice" }])?,
+            leg.price,
+        )
+        || (!entry && row["reduceOnly"] != true && row["reduceOnly"] != "true")
+    {
+        return Err("The order receipt does not match the owned client identity and scope".into());
+    }
+    let status = match row["status"].as_str() {
+        Some("NEW" | "PENDING") => Status::Open,
+        Some("PARTIALLYFILLED" | "PARTIALLY_FILLED") => Status::Partial,
+        Some("FILLED") => Status::Filled,
+        Some("CANCELLED" | "CANCELED" | "EXPIRED") => Status::Cancelled,
+        Some("FAILED" | "REJECTED") => Status::Rejected,
+        _ => return Err("The exchange order status is unknown".into()),
+    };
+    leg.observe(status, number(&row["executedQty"])?)?;
+    leg.exchange_id = Some(exchange_id);
+    Ok(())
 }
 
 fn next_for_position(
@@ -602,9 +730,147 @@ fn next_for_position(
     Ok(None)
 }
 
+fn manual_request(
+    symbol: &str,
+    handoff: &ManualHandoff,
+    started: i64,
+    index: usize,
+    now: i64,
+) -> (Step, Value) {
+    let mut fields = vec![("symbol", symbol.into())];
+    let (step, path) = match handoff.unresolved.get(index) {
+        Some(unresolved) => {
+            let leg = &unresolved.leg;
+            fields.push(match &leg.exchange_id {
+                Some(exchange_id) => ("orderId", exchange_id.clone()),
+                None => ("clientOrderId", leg.id.clone()),
+            });
+            (ManualCheck::Exact(index), ORDER)
+        }
+        None => (ManualCheck::Orders, OPEN),
+    };
+    (
+        Step::VerifyManual(started, step),
+        io(path, "GET", &fields, true, now),
+    )
+}
+
+fn verify_manual(
+    runner: &mut Runner,
+    c: &mut Checkpoint,
+    started: i64,
+    step: ManualCheck,
+    result: &Value,
+    now: i64,
+) -> R<Option<(Step, Value)>> {
+    let symbol = c.engine.settings.symbol.as_str();
+    let handoff = c
+        .first_sweep_manual
+        .get(symbol)
+        .ok_or("Missing previous assignment evidence")?;
+    let raw = service_response(result)?;
+    if now < started
+        || now - started > MANUAL_CHECK_MS
+        || !raw["observedAt"]
+            .as_i64()
+            .is_some_and(|at| (started..=now).contains(&at))
+    {
+        return Err("The mock account evidence is stale or missing its observation time".into());
+    }
+    if raw["code"] != 0 {
+        return Err(match step {
+            ManualCheck::Exact(_) => "The earlier order's exact delivery remains unverified",
+            _ => "The mock rejected the account check",
+        }
+        .into());
+    }
+    let data = &raw["data"];
+    match step {
+        ManualCheck::Account => {
+            let account = c
+                .engine
+                .account
+                .as_ref()
+                .ok_or("Missing authorized account")?;
+            if account.symbol != symbol
+                || account.account_id != handoff.account_id
+                || super::account_id(&text(&data["uid"])?) != handoff.account_id
+            {
+                return Err("Connect the account that held the previous DOGE assignment".into());
+            }
+            Ok(Some(manual_request(symbol, handoff, started, 0, now)))
+        }
+        ManualCheck::Exact(index) => {
+            let order = handoff
+                .unresolved
+                .get(index)
+                .ok_or("Missing exact delivery identity")?;
+            let mut observed = order.leg.clone();
+            observe_order(&mut observed, symbol, &order.kind, &order.side, data)?;
+            if !observed.status.terminal() {
+                return Err("An earlier order still requires manual management".into());
+            }
+            Ok(Some(manual_request(
+                symbol,
+                handoff,
+                started,
+                index + 1,
+                now,
+            )))
+        }
+        ManualCheck::Orders => {
+            let orders = data["orders"]
+                .as_array()
+                .ok_or("Incomplete open-order list")?;
+            if raw["complete"] != true
+                || raw["symbol"] != symbol
+                || data["includesConditional"] != true
+                || orders.iter().any(|row| row["symbol"] != symbol)
+            {
+                return Err(
+                    "The open-order list does not cover all regular and conditional orders".into(),
+                );
+            }
+            if !orders.is_empty() {
+                return Err(
+                    "Orders remain open on this contract, including conditional orders".into(),
+                );
+            }
+            Ok(Some((
+                Step::VerifyManual(started, ManualCheck::Positions),
+                io(POSITIONS, "GET", &[("symbol", symbol.into())], true, now),
+            )))
+        }
+        ManualCheck::Positions => {
+            if raw["complete"] != true
+                || raw["symbol"] != symbol
+                || !data
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().all(|row| row["symbol"] == symbol))
+            {
+                return Err("Incomplete position list for this contract".into());
+            }
+            if !super::positions(data, &json!(symbol))?
+                .as_array()
+                .unwrap()
+                .is_empty()
+            {
+                return Err("A position remains open on this contract".into());
+            }
+            c.first_sweep_manual.remove(symbol);
+            c.blocked_symbols.remove(symbol);
+            c.new_entries = false;
+            runner.watched = None;
+            runner.note =
+                "Position is flat and all orders are closed. Start to arm a new ladder.".into();
+            Ok(None)
+        }
+    }
+}
+
 fn receive(
     runner: &mut Runner,
-    c: &Checkpoint,
+    c: &mut Checkpoint,
     step: Step,
     result: &Value,
     now: i64,
@@ -613,6 +879,7 @@ fn receive(
     let symbol_field = [("symbol", symbol.to_string())];
     let read = |step, path| Some((step, io(path, "GET", &symbol_field, true, now)));
     match step {
+        Step::VerifyManual(started, step) => verify_manual(runner, c, started, step, result, now),
         Step::Clock => {
             let raw = service_response(result)?;
             let clock = crate::paper::venue_time(&raw)?;
@@ -632,7 +899,6 @@ fn receive(
             };
             if !c.new_entries || c.blocked_symbols.contains(symbol) {
                 runner.watched = None;
-                runner.note = "Blocked · new entries are disabled or earlier orders remain under manual management.".into();
                 return Ok(None);
             }
             if let Some(zone) = runner.selected(quote, now.max(clock))? {
@@ -653,36 +919,26 @@ fn receive(
                     POSITIONS,
                 ));
             }
-            // One optional page may follow a quote tick. A detected crossing or
-            // an open ladder never waits for a candle request.
-            runner.history(clock, symbol)
+            // The host schedules or polls this request without awaiting the
+            // transport. Only this serial cycle may apply a completed page.
+            runner.history(clock, symbol, now)
         }
-        Step::Listing(clock) => {
-            if runner
-                .review
-                .assess_listing(&service_response(result)?, clock)?
-            {
-                runner.watched = None;
-                runner.consumed.clear();
-            }
-            Ok(None)
+        Step::ManagedBook => {
+            // Protection reconciliation still runs if the public quote fails.
+            let run = runner
+                .managed
+                .as_ref()
+                .ok_or("Missing managed order ledger")?;
+            Ok(Some(run.read_exact(None, symbol, now)))
         }
-        Step::History(clock, page) => {
-            let staged = (|| {
-                let mut lane = runner.review.lane(&page.timeframe)?;
-                lane.stage_workspace_page(clock, &page, &service_response(result)?)?;
-                lane.compact_ladder_observations();
-                runner.review.merge_lane(lane, clock)?;
-                Ok(())
-            })();
-            if page.timeframe == "4h" {
-                staged?;
-            } else if let Err(reason) = staged {
-                runner.context_errors.insert(page.timeframe, reason);
-            } else {
-                runner.context_errors.remove(&page.timeframe);
+        Step::History(clock) => {
+            if result["outcome"] == "pending" {
+                return Ok(None);
             }
-            Ok(None)
+            runner.receive_history(result, clock)?;
+            // One completed page frees the slot. Start the next read now and
+            // yield again so the next quote never waits for candle transport.
+            runner.history(clock, symbol, now)
         }
         Step::CheckPosition(quote) => {
             let positions = super::positions(&response(result)?, &json!(symbol))?;
@@ -859,7 +1115,8 @@ fn receive(
 
 pub(super) fn handles(action: &str, c: &Checkpoint) -> bool {
     action == START
-        || (c.first_sweep.is_some() && matches!(action, "open" | "stop" | CYCLE | RESULT))
+        || (c.first_sweep.is_some()
+            && matches!(action, "open" | "stop" | CYCLE | RESULT | CHECK_MANUAL))
 }
 
 pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutput> {
@@ -882,6 +1139,14 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         if account.symbol != c.engine.settings.symbol {
             return Err("Refresh the mock account limits for the selected contract".into());
         }
+        if c.blocked_symbols.contains(&c.engine.settings.symbol)
+            || c.first_sweep
+                .as_ref()
+                .is_some_and(Runner::has_open_authority)
+        {
+            return Err("Check manual close before starting a new assignment".into());
+        }
+        let previous_settings = c.engine.settings.clone();
         if let Some(configured) = &input.settings {
             let next: crate::Settings = serde_json::from_value(configured.clone())
                 .map_err(|_| "Invalid First Sweep settings")?;
@@ -891,16 +1156,30 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             }
             c.engine.settings = next;
         }
+        let review = (previous_settings.symbol == c.engine.settings.symbol
+            && previous_settings.margin == c.engine.settings.margin
+            && previous_settings.detection_length == c.engine.settings.detection_length)
+            .then(|| {
+                c.first_sweep
+                    .as_ref()
+                    .map(|previous| previous.review.clone())
+            })
+            .flatten();
         c.retire_assignment()?;
         c.observation = None;
         c.sweep_assignment = false;
-        c.first_sweep = Some(Runner::new(&c, generation)?);
+        let mut runner = Runner::new(&c, generation)?;
+        if let Some(review) = review {
+            runner.review = review;
+        }
+        c.first_sweep = Some(runner);
         c.new_entries = true;
     }
     let mut runner = c
         .first_sweep
         .take()
         .ok_or("First Sweep has not been started")?;
+    let mut managed_book_at = None;
     let request = match action {
         START | "open" => None,
         "stop" => {
@@ -910,33 +1189,49 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                     .into();
             None
         }
-        CYCLE | RESULT if !active || generation.is_none() => {
-            if action == RESULT {
-                return Err("An active runner generation is required".into());
+        CHECK_MANUAL => {
+            let generation = generation.ok_or("The runner identity is unavailable")?;
+            if execution["enabled"] != true {
+                return Err("Allow read-only account verification first".into());
             }
+            bind_generation(&mut c, &mut runner, generation)?;
+            if !c.blocked_symbols.contains(&c.engine.settings.symbol) {
+                return Err("This contract is not waiting for manual close".into());
+            }
+            if !c.first_sweep_manual.contains_key(&c.engine.settings.symbol) {
+                runner.note =
+                    "Manual check: the previous assignment did not retain delivery evidence."
+                        .into();
+                None
+            } else {
+                runner.note = MANUAL_MANAGEMENT.into();
+                Some((
+                    Step::VerifyManual(now, ManualCheck::Account),
+                    io(super::UID, "GET", &[], true, now),
+                ))
+            }
+        }
+        CYCLE if !active || generation.is_none() => {
             runner.watched = None;
             runner.note = "Blocked · runner authority is unavailable.".into();
             None
         }
         CYCLE => {
-            if runner.generation.is_none() {
-                runner.generation = generation.map(str::to_owned);
-            }
-            if runner.generation.as_deref() != generation {
-                if runner.has_open_authority() {
-                    c.blocked_symbols.insert(c.engine.settings.symbol.clone());
-                    runner.note = "Previous runner stopped · its orders, position and SL/TP remain under manual management.".into();
-                }
-                runner.managed = None;
-                runner.watched = None;
-                runner.generation = generation.map(str::to_owned);
-                c.assignment_revision = c
-                    .assignment_revision
-                    .checked_add(1)
-                    .ok_or("Runner revision exhausted")?;
+            if bind_generation(&mut c, &mut runner, generation.unwrap())?
+                || (!c.new_entries && runner.managed.is_none())
+            {
                 None
-            } else if let Some(run) = &runner.managed {
-                Some(run.read_exact(None, &c.engine.settings.symbol, now))
+            } else if runner.managed.is_some() {
+                Some((
+                    Step::ManagedBook,
+                    io(
+                        ENTRY_BOOK,
+                        "GET",
+                        &[("symbol", c.engine.settings.symbol.clone())],
+                        false,
+                        now,
+                    ),
+                ))
             } else {
                 let path = VENUE_CLOCK_URL
                     .split_once(".com")
@@ -957,6 +1252,14 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 .result
                 .as_ref()
                 .ok_or("Missing First Sweep exchange receipt")?;
+            let checking_manual = matches!(context.step, Step::VerifyManual(..));
+            if if checking_manual {
+                execution["enabled"] != true
+            } else {
+                !active
+            } {
+                return Err("The runner does not have authority for this receipt".into());
+            }
             if Some(context.generation.as_str()) != generation
                 || context.revision != c.assignment_revision
                 || runner.generation.as_deref() != generation
@@ -976,8 +1279,26 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                     return Err("Continuation references an unknown order".into());
                 }
             }
-            match receive(&mut runner, &c, context.step, result, now) {
+            managed_book_at = match context.step {
+                Step::ManagedBook => service_response(result)
+                    .ok()
+                    .and_then(|raw| {
+                        crate::paper::quote_observed_at(&raw, &c.engine.settings.symbol)
+                    })
+                    .filter(|&at| (at..=at + 15_000).contains(&now)),
+                _ => context.managed_book_at,
+            };
+            match receive(&mut runner, &mut c, context.step, result, now) {
+                Ok(None) if managed_book_at.is_some() => {
+                    let clock = managed_book_at.take().unwrap();
+                    // Apply or start background reads only after order checks.
+                    runner.history(clock, &c.engine.settings.symbol, now)?
+                }
                 Ok(request) => request,
+                Err(reason) if checking_manual => {
+                    runner.note = format!("Manual check: {reason}.");
+                    None
+                }
                 Err(reason) => {
                     if !runner.has_open_authority() {
                         runner.managed = None;
@@ -997,13 +1318,28 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         revision: c.assignment_revision,
         request_id: text(&request["id"]).unwrap(),
         step: step.clone(),
+        managed_book_at,
     });
-    if matches!(action, START | CYCLE | RESULT | "stop") {
+    if matches!(action, START | CYCLE | RESULT | "stop" | CHECK_MANUAL) {
         runner.pending_id = zip_context
             .as_ref()
             .map(|pending| pending.request_id.clone());
     }
-    let view = runner.status(&c.engine.settings.symbol, active, c.engine.account.as_ref());
+    let symbol = &c.engine.settings.symbol;
+    // Open projects the same ownership boundary as the scheduled cycle.
+    // Leave the checkpoint and handoff transition to that cycle.
+    let previous_runner = generation
+        .zip(runner.generation.as_deref())
+        .is_some_and(|(current, previous)| current != previous);
+    let manual_management = c.blocked_symbols.contains(symbol)
+        || (action == "open" && previous_runner && runner.has_open_authority());
+    let view = runner.status(
+        symbol,
+        active,
+        c.engine.account.as_ref(),
+        manual_management,
+        c.new_entries,
+    );
     c.first_sweep = Some(runner);
     let state = to_raw_value(&c).map_err(|_| "Cannot save First Sweep checkpoint")?;
     let context = to_raw_value(&zip_context).map_err(|_| "Cannot save First Sweep continuation")?;
@@ -1018,10 +1354,54 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     })
 }
 
+fn remember_manual_handoff(c: &mut Checkpoint, runner: &Runner) {
+    if !runner.has_open_authority() {
+        return;
+    }
+    let symbol = &c.engine.settings.symbol;
+    c.blocked_symbols.insert(symbol.clone());
+    if let (Some(account), Some(managed)) = (&c.engine.account, &runner.managed) {
+        let unresolved = managed
+            .orders()
+            .filter_map(|selector| {
+                let leg = managed.leg(selector);
+                (leg.status == Status::DeliveryUnknown).then(|| UnresolvedOrder {
+                    leg: leg.clone(),
+                    kind: Managed::order_kind(selector).into(),
+                    side: managed.side(selector).into(),
+                })
+            })
+            .collect();
+        c.first_sweep_manual
+            .entry(symbol.clone())
+            .or_insert_with(|| ManualHandoff {
+                account_id: account.account_id.clone(),
+                unresolved,
+            });
+    }
+}
+
+fn bind_generation(c: &mut Checkpoint, runner: &mut Runner, generation: &str) -> R<bool> {
+    let previous = runner.generation.replace(generation.into());
+    if previous.as_deref().is_none_or(|value| value == generation) {
+        return Ok(false);
+    }
+    remember_manual_handoff(c, runner);
+    if runner.has_open_authority() {
+        runner.note = MANUAL_MANAGEMENT.into();
+    }
+    runner.managed = None;
+    runner.watched = None;
+    runner.history_read = None;
+    c.assignment_revision = c
+        .assignment_revision
+        .checked_add(1)
+        .ok_or("Runner revision exhausted")?;
+    Ok(true)
+}
+
 pub(super) fn detach(c: &mut Checkpoint) {
     if let Some(runner) = c.first_sweep.take() {
-        if runner.has_open_authority() {
-            c.blocked_symbols.insert(c.engine.settings.symbol.clone());
-        }
+        remember_manual_handoff(c, &runner);
     }
 }

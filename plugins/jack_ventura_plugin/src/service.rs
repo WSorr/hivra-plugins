@@ -76,6 +76,9 @@ struct Checkpoint {
     #[cfg(feature = "live-first-sweep-mock")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_sweep: Option<first_sweep_runner::Runner>,
+    #[cfg(feature = "live-first-sweep-mock")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    first_sweep_manual: BTreeMap<String, first_sweep_runner::ManualHandoff>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -106,6 +109,8 @@ impl Default for Checkpoint {
             sweep_assignment: false,
             #[cfg(feature = "live-first-sweep-mock")]
             first_sweep: None,
+            #[cfg(feature = "live-first-sweep-mock")]
+            first_sweep_manual: BTreeMap::new(),
         }
     }
 }

@@ -10,7 +10,7 @@ module=target/wasm32-unknown-unknown/release/hivra_jack_ventura_plugin.wasm
 node plugins/jack_ventura_plugin/tests/mock/doge-first-sweep.cjs "$module" /tmp/jack-mock-invocations.jsonl
 python3 scripts/package_plugin.py \
   plugins/jack_ventura_plugin/manifest.first-sweep-mock.json "$module" \
-  /tmp/jack-ventura-first-sweep-mock.1.zip
+  /tmp/jack-ventura-first-sweep-mock.5.zip
 ```
 
 The mock runs normal workspace ABI actions on the compiled module, including
@@ -45,10 +45,52 @@ The 4H mock scenario uses synthetic candles and independently specified quotes.
 
 The ZIP has a separate plugin identity and a reserved mock origin. The Node
 fixture supplies the exchange transport. An ordinary Hivra installation
-resolves no exchange at that origin by itself. The 5-second host interval
-schedules the next tick after the previous invocation completes. It is not a
-guarantee under slow network responses. This candidate checks one-way mode and
+resolves no exchange at that origin by itself. The local host schedules 5-second ticks on a fixed cadence.
+One public history read can run in the background. Each completed page is
+followed by the next eligible page in the same tick. The runner completes
+4H before trying target frames in priority order, skips failed optional
+frames for 60 seconds, and continues the remaining history after order
+reconciliation. Every entry uses the first eligible target already current.
+Foreground requests can still make a cycle overrun its interval. This candidate checks one-way mode and
 quantity-scoped reduce-only protection. It deliberately pauses if the exchange
 does not identify the result of a protection request. The mock run does not
 establish live execution, exchange-specific protections, fee or slippage
 bounds, or production API limits.
+
+For desktop acceptance, start `desktop-mock.cjs` with an isolated Hivra
+profile path, a fresh JSONL audit file, and a loopback port. The companion
+desktop fixture installs the package, prepares an isolated Proto capsule and
+uses a transport restricted to that loopback venue. Open Plugins, open Jack
+Ventura First Sweep Mock, click **Start First Sweep mock on this device**,
+and confirm the fixture permission. The mock delays the first 4H, 15m, and 1H history replies by 12 seconds.
+It records quote arrivals, ready targets and whether entry dispatch overlaps
+the delayed 1H read. Once the 4H
+zone and 30m target are ready, it drives the BUY ladder through a partial
+fill and SL, then the SELL ladder through a fill and TP. Both run under the
+same generation. Append `early-4h` after the port to trigger BUY as soon as
+the 4H target is ready. This scenario keeps the first take-profit order open
+until a current 30m target is available, then checks the original plan,
+exchange order ID, price and protected quantity. It runs the second ladder
+with the 30m target. The mock order book has a separate account and uses
+synthetic fills.
+
+Append `restart-buy` to hold the partially filled BUY and both protections
+while the Hivra process is closed and reopened. Use the restart-capable
+desktop fixture, which restores only synthetic secure-storage entries.
+Open Jack again and verify the manual-management notice on the first view,
+then let the existing local cycle resume. The mock records
+the generation handoff and repeats the BUY crossing. Compare the old
+orders and position before and after the restart and audit all requests
+for any order mutation.
+
+Append `manual-close` to run the same restart and hold the position open.
+Select **Check manual close** in Hivra and confirm that Start remains blocked.
+At the `await-manual-close` stage, send a local POST to `/owner/close` on
+the mock server to simulate the owner's manual close and cancellations.
+Select **Check manual close** again. The package checks account identity,
+exact IDs for unresolved deliveries, complete open-order coverage including
+conditionals, and position size. Once Start appears, approve it and let the
+mock feed a fresh crossing. The audit must show one new batch with three
+different client IDs and the original orders still in their manual terminal
+statuses. The mock supplies freshness and completeness evidence. A previously
+blocked checkpoint that lacks the required delivery evidence stays blocked.
