@@ -20,6 +20,9 @@ pub(super) const START_LABEL: &str = if MOCK {
 };
 pub(super) const START: &str = "start_first_sweep";
 const CHECK_MANUAL: &str = "check_manual_close";
+const PREPARE_SWITCH: &str = "prepare_first_sweep_instrument";
+const START_SWITCH_PREFIX: &str = "switch_first_sweep_";
+const CANCEL_SWITCH: &str = "cancel_first_sweep_instrument";
 const CYCLE: &str = "first_sweep_cycle";
 const RESULT: &str = "first_sweep_result";
 const BATCH: &str = "/openApi/swap/v2/trade/batchOrders";
@@ -44,6 +47,10 @@ pub(super) struct Runner {
     pending_id: Option<String>,
     #[serde(default)]
     history_read: Option<HistoryRead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_account: Option<crate::AccountSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    switch_request_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -128,6 +135,7 @@ enum Step {
     ConfirmProtection(Selector),
     Cancel(Selector),
     VerifyManual(i64, ManualCheck),
+    PrepareInstrument(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -202,6 +210,8 @@ impl Runner {
             context_retry_at: BTreeMap::new(),
             pending_id: None,
             history_read: None,
+            next_account: None,
+            switch_request_id: None,
         })
     }
 
@@ -410,6 +420,43 @@ impl Runner {
             ));
         }
         view
+    }
+
+    fn switch_action(&self) -> Option<String> {
+        let account = self.next_account.as_ref()?;
+        let confirmation = hash(&json!([
+            self.generation,
+            account.symbol,
+            account.account_id
+        ]));
+        Some(format!("{START_SWITCH_PREFIX}{}", &confirmation[..24]))
+    }
+
+    fn instrument_controls(&self, view: &mut Value, symbol: &str) {
+        let next = self.next_account.as_ref();
+        view["fields"] = json!([{
+            "id":"symbol", "label":"Next instrument", "type":"choice",
+            "value":next.map_or(symbol, |account| account.symbol.as_str()),
+            "source":{"action":"instruments", "access":super::market_access()}
+        }]);
+        view["access"] = access(false);
+        let actions = view["actions"].as_array_mut().unwrap();
+        actions.push(json!({"id":PREPARE_SWITCH,"label":"Review instrument change","host":"workspace.authorize"}));
+        if let (Some(account), Some(switch_action)) = (next, self.switch_action()) {
+            actions.retain(|action| action["id"] != START);
+            actions.insert(
+                0,
+                json!({
+                    "id":switch_action, "label":format!("Start {}", account.symbol),
+                    "host":"workspace.start", "settings":false
+                }),
+            );
+            actions.push(json!({"id":CANCEL_SWITCH,"label":"Cancel instrument change","host":"workspace.authorize","settings":false}));
+            view["message"] = json!(format!(
+                "{}\nNext assignment: {}. Confirming Start ends Jack's authority for {}. Earlier limits, positions and exchange SL/TP remain under manual management.",
+                view["message"].as_str().unwrap(), account.symbol, symbol,
+            ));
+        }
     }
 }
 
@@ -925,6 +972,25 @@ fn receive(
     let read = |step, path| Some((step, io(path, "GET", &symbol_field, true, now)));
     match step {
         Step::VerifyManual(started, step) => verify_manual(runner, c, started, step, result, now),
+        Step::PrepareInstrument(next_symbol) => {
+            let raw = response(result)?;
+            let row = super::contract_row(&raw, &next_symbol)?;
+            let mut account = c
+                .engine
+                .account
+                .clone()
+                .ok_or("The account is no longer connected")?;
+            account.symbol = next_symbol;
+            account.price_precision = super::contract_precision(&row["pricePrecision"])?;
+            account.quantity_precision = super::contract_precision(&row["quantityPrecision"])?;
+            account.min_quantity = number(&row["tradeMinQuantity"])?;
+            account.min_notional = number(&row["tradeMinUSDT"])?;
+            // Balance, leverage and account identity are re-read for this
+            // contract before a new crossing can submit orders.
+            account.validate()?;
+            runner.next_account = Some(account);
+            Ok(None)
+        }
         Step::Clock => {
             let raw = service_response(result)?;
             let clock = crate::paper::venue_time(&raw)?;
@@ -1195,8 +1261,12 @@ fn receive(
 
 pub(super) fn handles(action: &str, c: &Checkpoint) -> bool {
     action == START
+        || action.starts_with(START_SWITCH_PREFIX)
         || (c.first_sweep.is_some()
-            && matches!(action, "open" | "stop" | CYCLE | RESULT | CHECK_MANUAL))
+            && matches!(
+                action,
+                "open" | "stop" | CYCLE | RESULT | CHECK_MANUAL | PREPARE_SWITCH | CANCEL_SWITCH
+            ))
 }
 
 pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutput> {
@@ -1206,8 +1276,9 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         && execution["scope"]["action"] == CYCLE
         && execution["scope"]["access"] == access(true);
     let action = input.action.as_str();
+    let switching = action.starts_with(START_SWITCH_PREFIX);
     let now = input.observed_at_ms;
-    if action == START {
+    if action == START || switching {
         if execution["preparing_start"] != true {
             return Err("Owner-authorized Start for First Sweep is required".into());
         }
@@ -1219,26 +1290,43 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         if account.symbol != c.engine.settings.symbol {
             return Err("Refresh the account limits for the selected contract".into());
         }
-        if c.blocked_symbols.contains(&c.engine.settings.symbol)
-            || c.first_sweep
-                .as_ref()
-                .is_some_and(Runner::has_open_authority)
+        if action == START
+            && (c.blocked_symbols.contains(&c.engine.settings.symbol)
+                || c.first_sweep
+                    .as_ref()
+                    .is_some_and(Runner::has_open_authority))
         {
             return Err("Check manual close before starting a new assignment".into());
         }
         let previous_settings = c.engine.settings.clone();
-        if let Some(configured) = &input.settings {
-            let next: crate::Settings = serde_json::from_value(configured.clone())
+        let mut next = previous_settings.clone();
+        let target_account = if switching {
+            let target = c
+                .first_sweep
+                .as_ref()
+                .filter(|runner| runner.switch_action().as_deref() == Some(action))
+                .and_then(|runner| runner.next_account.as_ref())
+                .filter(|target| {
+                    target.symbol != previous_settings.symbol
+                        && target.account_id == account.account_id
+                })
+                .ok_or("Review the next instrument before changing the assignment")?;
+            next.symbol = target.symbol.clone();
+            Some(target.clone())
+        } else if let Some(configured) = &input.settings {
+            next = serde_json::from_value(configured.clone())
                 .map_err(|_| "Invalid First Sweep settings")?;
-            next.validate()?;
             if next.symbol != account.symbol {
                 return Err("Connect the account to this instrument before Start".into());
             }
-            c.engine.settings = next;
-        }
-        let review = (previous_settings.symbol == c.engine.settings.symbol
-            && previous_settings.margin == c.engine.settings.margin
-            && previous_settings.detection_length == c.engine.settings.detection_length)
+            None
+        } else {
+            None
+        };
+        next.validate()?;
+        let review = (previous_settings.symbol == next.symbol
+            && previous_settings.margin == next.margin
+            && previous_settings.detection_length == next.detection_length)
             .then(|| {
                 c.first_sweep
                     .as_ref()
@@ -1246,6 +1334,12 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             })
             .flatten();
         c.retire_assignment()?;
+        if let Some(account) = target_account {
+            c.engine = crate::State::new(next);
+            c.engine.account = Some(account);
+        } else {
+            c.engine.settings = next;
+        }
         c.observation = None;
         c.sweep_assignment = false;
         let mut runner = Runner::new(&c, generation)?;
@@ -1253,15 +1347,48 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             runner.review = review;
         }
         c.first_sweep = Some(runner);
-        c.new_entries = true;
+        c.new_entries = !c.blocked_symbols.contains(&c.engine.settings.symbol);
     }
     let mut runner = c
         .first_sweep
         .take()
         .ok_or("First Sweep has not been started")?;
     let mut managed_book_at = None;
+    let mut settling_switch = false;
+    let can_prepare = (active || execution["enabled"] == true)
+        && generation.is_some()
+        && runner.generation.as_deref() == generation;
     let request = match action {
         START | "open" => None,
+        _ if switching => None,
+        PREPARE_SWITCH => {
+            if !can_prepare {
+                return Err(
+                    "Wait for the current runner to reconnect before changing instrument".into(),
+                );
+            }
+            let symbol = input
+                .settings
+                .as_ref()
+                .and_then(|s| s["symbol"].as_str())
+                .ok_or("Choose the next instrument first")?;
+            if symbol == c.engine.settings.symbol {
+                return Err("Choose an instrument different from the current assignment".into());
+            }
+            let mut next = c.engine.settings.clone();
+            next.symbol = symbol.into();
+            next.validate()?;
+            runner.next_account = None;
+            Some((
+                Step::PrepareInstrument(symbol.into()),
+                io(CONTRACT, "GET", &[("symbol", symbol.into())], false, now),
+            ))
+        }
+        CANCEL_SWITCH => {
+            runner.next_account = None;
+            runner.switch_request_id = None;
+            None
+        }
         "stop" => {
             c.new_entries = false;
             runner.note =
@@ -1333,7 +1460,10 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 .as_ref()
                 .ok_or("Missing First Sweep exchange receipt")?;
             let checking_manual = matches!(context.step, Step::VerifyManual(..));
-            if if checking_manual {
+            settling_switch = matches!(context.step, Step::PrepareInstrument(_));
+            if if settling_switch {
+                !can_prepare
+            } else if checking_manual {
                 execution["enabled"] != true
             } else {
                 !active
@@ -1344,7 +1474,13 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 || context.revision != c.assignment_revision
                 || runner.generation.as_deref() != generation
                 || result["id"] != context.request_id
-                || runner.pending_id.as_deref() != Some(context.request_id.as_str())
+                || (if settling_switch {
+                    &runner.switch_request_id
+                } else {
+                    &runner.pending_id
+                })
+                .as_deref()
+                    != Some(context.request_id.as_str())
             {
                 return Err("The receipt belongs to a previous or unauthorized runner".into());
             }
@@ -1377,6 +1513,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                     runner.history(clock, &c.engine.settings.symbol, now)?
                 }
                 Ok(request) => request,
+                Err(reason) if settling_switch => return Err(reason),
                 Err(reason) if checking_manual => {
                     runner.note = format!("Manual check: {reason}.");
                     None
@@ -1402,7 +1539,11 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         step: step.clone(),
         managed_book_at,
     });
-    if matches!(action, START | CYCLE | RESULT | "stop" | CHECK_MANUAL) {
+    if action == PREPARE_SWITCH || settling_switch {
+        runner.switch_request_id = zip_context
+            .as_ref()
+            .map(|pending| pending.request_id.clone());
+    } else if switching || matches!(action, START | CYCLE | RESULT | "stop" | CHECK_MANUAL) {
         runner.pending_id = zip_context
             .as_ref()
             .map(|pending| pending.request_id.clone());
@@ -1415,13 +1556,32 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         .is_some_and(|(current, previous)| current != previous);
     let manual_management = c.blocked_symbols.contains(symbol)
         || (action == "open" && previous_runner && runner.has_open_authority());
-    let view = runner.status(
+    let mut view = runner.status(
         symbol,
         active,
         c.engine.account.as_ref(),
         manual_management,
         c.new_entries,
     );
+    if can_prepare {
+        runner.instrument_controls(&mut view, symbol);
+    }
+    if !c.first_sweep_manual.is_empty()
+        && c.first_sweep_manual
+            .keys()
+            .any(|previous| previous != symbol)
+    {
+        view["message"] = json!(format!(
+            "{}\nEarlier assignments remain under manual management: {}.",
+            view["message"].as_str().unwrap(),
+            c.first_sweep_manual
+                .keys()
+                .filter(|previous| previous.as_str() != symbol)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
     c.first_sweep = Some(runner);
     let state = to_raw_value(&c).map_err(|_| "Cannot save First Sweep checkpoint")?;
     let context = to_raw_value(&zip_context).map_err(|_| "Cannot save First Sweep continuation")?;
@@ -1475,6 +1635,8 @@ fn bind_generation(c: &mut Checkpoint, runner: &mut Runner, generation: &str) ->
     runner.managed = None;
     runner.watched = None;
     runner.history_read = None;
+    runner.next_account = None;
+    runner.switch_request_id = None;
     c.assignment_revision = c
         .assignment_revision
         .checked_add(1)
