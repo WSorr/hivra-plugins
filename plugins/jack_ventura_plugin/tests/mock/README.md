@@ -94,3 +94,33 @@ mock feed a fresh crossing. The audit must show one new batch with three
 different client IDs and the original orders still in their manual terminal
 statuses. The mock supplies freshness and completeness evidence. A previously
 blocked checkpoint that lacks the required delivery evidence stays blocked.
+
+## Verify the LIVE candidate with synthetic exchange responses
+
+Build the production-origin WASM and run the same workflow against the
+in-memory venue. The fixture never opens a network connection. It rejects
+unexpected endpoints and uses the LIVE wire format, including unfiltered
+open-order reads, conditional receipts without client IDs and exchange IDs
+larger than a JavaScript safe integer.
+
+```sh
+cargo build --locked -p hivra_jack_ventura_plugin --release \
+  --target wasm32-unknown-unknown --features live-first-sweep
+module=target/wasm32-unknown-unknown/release/hivra_jack_ventura_plugin.wasm
+JACK_LIVE_WIRE=1 node plugins/jack_ventura_plugin/tests/mock/doge-first-sweep.cjs "$module" /tmp/jack-live-wire-invocations.jsonl
+python3 scripts/package_plugin.py \
+  plugins/jack_ventura_plugin/manifest.first-sweep-live.json "$module" \
+  /tmp/Jack-Ventura-0.2.13-first-sweep.rc.1.zip
+```
+
+The same ZIP can be exercised through the Hivra Linux runner in a disposable
+guest with outbound traffic blocked at the VM boundary. Resolve the production
+origin to the guest's loopback mock and trust its test CA on that guest only.
+Use synthetic credentials in an isolated Hivra profile. The standalone LIVE
+ZIP has the production origin and must be treated as a trading package.
+
+A confirmed conditional order is bound by the exchange ID returned to its
+placement request and checked by an exact order read. If that first response
+is lost, the runner displays unconfirmed protection and does not send a
+replacement or adopt a matching open order. An empty order list cannot resolve
+that missing receipt.

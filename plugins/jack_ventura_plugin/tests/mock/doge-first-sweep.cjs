@@ -6,12 +6,12 @@ const modulePath = process.argv[2];
 const tracePath = process.argv[3];
 if (tracePath) fs.writeFileSync(tracePath, '');
 const workspaceViews = {};
-assert(modulePath, 'Pass the live-first-sweep-mock WASM path');
+assert(modulePath, 'Pass the First Sweep WASM path');
 const wasm = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(modulePath))).exports;
 assert.equal(wasm.hivra_plugin_abi_version(), 2);
 
-const {Venue, symbol, venueCode} = require('./mock-venue.cjs');
-const pluginId = 'hivra.contract.jack-ventura-first-sweep-mock.v1';
+const {Venue, symbol, venueCode, origin, liveWire} = require('./mock-venue.cjs');
+const pluginId = liveWire ? 'hivra.contract.jack-ventura.v1' : 'hivra.contract.jack-ventura-first-sweep-mock.v1';
 const gen = 'a'.repeat(64);
 const settings = {symbol, timeframes: '5m', detection_length: 7, margin: 6.9, entry_margin: 1, stop_percent: 20};
 
@@ -71,6 +71,8 @@ function init(venue) {
   assert.equal(output.state.engine.account.symbol,symbol,JSON.stringify(output.view));
   const schedule = output.view.schedule;
   assert.equal(schedule.interval_seconds,5);
+  assert(schedule.access.network.every(rule=>rule.origin===origin));
+  if (liveWire) assert(!output.view.fields.some(field=>field.id==='timeframes'));
   assert(output.view.actions.some(action => action.id === 'start_first_sweep'));
   const execution = {running:true,runner_generation:gen,scope:schedule};
   output = invoke('start_first_sweep',output,venue.now,{...execution,preparing_start:true},{settings});
@@ -347,6 +349,25 @@ assert.match(raceRun.view.details,/SL · Filled 32/);
 assert.equal(race.openQuantity,0);
 assert.equal(race.batches.length,1);
 
+if (liveWire) {
+  const unknownProtection = new Venue();
+  const setup = warmed(unknownProtection);
+  const started = cross(unknownProtection,setup.output,setup.execution,true,1).output;
+  unknownProtection.fill(started.state.first_sweep.managed.ladder.legs[0].id,30);
+  unknownProtection.loseProtectionReply = true;
+  let unknown = waitUntil(unknownProtection,started,setup.execution,
+    out=>out.view.message.includes('protection delivery is unconfirmed'));
+  unknownProtection.loseProtectionReply = false;
+  for (let i=0; i<4; i++) unknown=cycle(unknownProtection,unknown,setup.execution).output;
+  const protection = unknown.state.first_sweep.managed.protection[0];
+  assert.equal(protection.stop.status,'DeliveryUnknown');
+  assert.equal(protection.stop.exchange_id,null);
+  assert.equal(protection.take.status,'Planned');
+  assert.equal(unknownProtection.sent.length,4,'Unknown protection must not be sent again');
+  assert.equal(unknownProtection.batches.length,1);
+  assert.match(unknown.view.message,/Verify SL\/TP on BingX/);
+}
+
 assert.deepEqual(Object.keys(workspaceViews).sort(), ['blocked','protected','waiting']);
 if (tracePath) fs.writeFileSync(tracePath + '.views.json', JSON.stringify(workspaceViews,null,2)+'\n');
 console.log(JSON.stringify({symbol, warmQuoteTicks:quotes,
@@ -358,4 +379,4 @@ console.log(JSON.stringify({symbol, warmQuoteTicks:quotes,
   restart:'old results rejected, prior orders left under manual management',
   instrumentSwitch:'DOGE orders left unchanged when connecting ETH',
   slowPreflight:'blocked without submitting a batch when the crossing timestamp expired',
-  verifiedMockOnly:true},null,2));
+  productionEndpointContract:liveWire, verifiedMockOnly:true},null,2));

@@ -1,9 +1,9 @@
 //! Package-owned service protocol and workflow. The host sees only capability
 //! requests and opaque checkpoints; no service DTO crosses into host policy.
 use super::*;
-#[cfg(any(test, feature = "live-first-sweep-mock"))]
+#[cfg(any(test, feature = "live-first-sweep"))]
 mod first_sweep;
-#[cfg(feature = "live-first-sweep-mock")]
+#[cfg(feature = "live-first-sweep")]
 mod first_sweep_runner;
 pub(super) mod paper_workspace;
 use paper_workspace::{
@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(feature = "live-first-sweep-mock"))]
 pub(super) const ORIGIN: &str = "https://open-api.bingx.com";
 #[cfg(feature = "live-first-sweep-mock")]
-pub(super) const ORIGIN: &str = first_sweep_runner::MOCK;
+pub(super) const ORIGIN: &str = "https://bingx-mock.invalid";
 const TRADE_ORIGIN: &str = ORIGIN;
 const CREDENTIAL: &str = "default";
 const TRADE_CYCLE: &str = if SWEEP_EXECUTION {
@@ -73,10 +73,10 @@ struct Checkpoint {
     observation: Option<Observation>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sweep_assignment: bool,
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(feature = "live-first-sweep")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_sweep: Option<first_sweep_runner::Runner>,
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(feature = "live-first-sweep")]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     first_sweep_manual: BTreeMap<String, first_sweep_runner::ManualHandoff>,
 }
@@ -107,9 +107,9 @@ impl Default for Checkpoint {
             blocked_symbols: BTreeSet::new(),
             observation: None,
             sweep_assignment: false,
-            #[cfg(feature = "live-first-sweep-mock")]
+            #[cfg(feature = "live-first-sweep")]
             first_sweep: None,
-            #[cfg(feature = "live-first-sweep-mock")]
+            #[cfg(feature = "live-first-sweep")]
             first_sweep_manual: BTreeMap::new(),
         }
     }
@@ -117,7 +117,7 @@ impl Default for Checkpoint {
 
 impl Checkpoint {
     fn retire_assignment(&mut self) -> R<()> {
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(feature = "live-first-sweep")]
         first_sweep_runner::detach(self);
         self.assignment_revision = self
             .assignment_revision
@@ -345,7 +345,7 @@ fn access(write: bool) -> Value {
     let mut access = market_access();
     access["network"].as_array_mut().unwrap().push(json!({
         "origin":TRADE_ORIGIN,
-        "methods":if !write {json!(["GET"])} else if SWEEP_EXECUTION {json!(["GET","POST"])} else {json!(["GET","POST","DELETE"])},
+        "methods":if !write {json!(["GET"])} else if SWEEP_EXECUTION && !cfg!(feature = "live-first-sweep") {json!(["GET","POST"])} else {json!(["GET","POST","DELETE"])},
         "credential":CREDENTIAL
     }));
     access["credentials"] = json!({(CREDENTIAL):[
@@ -1110,12 +1110,12 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
         .filter(|e| e.attempted && !e.not_sent());
     let mut actions = Vec::new();
     if connected {
-        #[cfg(not(feature = "live-first-sweep-mock"))]
+        #[cfg(not(feature = "live-first-sweep"))]
         actions.push(json!({"id":"start","label":if SWEEP_EXECUTION {"Start LIVE"} else {"Start Jack"},"host":"workspace.start"}));
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(feature = "live-first-sweep")]
         {
             view["schedule"] = first_sweep_runner::schedule();
-            actions.push(json!({"id":first_sweep_runner::START,"label":"Start First Sweep mock","host":"workspace.start"}));
+            actions.push(json!({"id":first_sweep_runner::START,"label":first_sweep_runner::START_LABEL,"host":"workspace.start"}));
         }
     }
     if connected && accepting_entries {
@@ -1144,6 +1144,17 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
         field["label"] = json!("Timeframe");
         field["source"] = json!({"action":"timeframes"});
         field.as_object_mut().unwrap().remove("advanced");
+    }
+    #[cfg(feature = "live-first-sweep")]
+    {
+        view["fields"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|field| field["id"] != "timeframes");
+        view["summary"] = json!(format!(
+            "BingX · {} · {} · 4H First Sweep",
+            ENVIRONMENT, c.engine.settings.symbol
+        ));
     }
     if !c.manual_orders.is_empty() {
         let manual = c
@@ -2728,7 +2739,7 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
         if c.version != 2 {
             return Err("Unsupported package checkpoint".into());
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(feature = "live-first-sweep")]
         if action == "connect"
             && input
                 .settings
@@ -2742,18 +2753,24 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
                 .as_ref()
                 .is_some_and(|execution| execution["running"] == true)
             {
-                return Err("Stop the mock assignment before connecting another instrument".into());
+                return Err(
+                    "Stop the current assignment before connecting another instrument".into(),
+                );
             }
             c.retire_assignment()?;
             c.engine.account = None;
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(feature = "live-first-sweep")]
         if first_sweep_runner::handles(action, &c) {
             return first_sweep_runner::workspace(&input, c);
         }
+        #[cfg(feature = "live-first-sweep")]
+        if action == "start" || action == "cycle" {
+            return Err("This package requires the First Sweep Start action".into());
+        }
         #[cfg(feature = "live-first-sweep-mock")]
-        if action == "start" || action == "cycle" || action == "observe" {
-            return Err("The offline candidate only runs the mock First Sweep assignment".into());
+        if action == "observe" {
+            return Err("Open the offline First Sweep workspace".into());
         }
         if action == "observe" && SWEEP_EXECUTION {
             if input
@@ -3137,7 +3154,7 @@ mod tests {
             .contains("structural loss budget"));
     }
 
-    #[cfg(feature = "live-sweep")]
+    #[cfg(all(feature = "live-sweep", not(feature = "live-first-sweep")))]
     #[test]
     fn live_sweep_bracket_survives_lost_receipt_and_reports_fills() {
         use paper_workspace::reply_to_live_fixture;
@@ -4589,15 +4606,19 @@ mod tests {
             Value::Null,
             100_000_001,
         );
-        let field = view["result"]["view"]["fields"]
+        let timeframe = view["result"]["view"]["fields"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|f| f["id"] == "timeframes")
-            .unwrap();
-        assert_eq!(field["type"], "choice");
-        assert_eq!(field["source"]["action"], "timeframes");
-        assert_ne!(field["advanced"], true);
+            .find(|f| f["id"] == "timeframes");
+        if cfg!(feature = "live-first-sweep") {
+            assert!(timeframe.is_none());
+        } else {
+            let field = timeframe.unwrap();
+            assert_eq!(field["type"], "choice");
+            assert_eq!(field["source"]["action"], "timeframes");
+            assert_ne!(field["advanced"], true);
+        }
     }
 
     #[test]

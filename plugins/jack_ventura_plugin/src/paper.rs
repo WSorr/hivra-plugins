@@ -17,7 +17,7 @@ const MONDAY_MS: i64 = 4 * DAY_MS;
 pub(crate) const SIGNAL_TIMEFRAMES: [&str; 3] = ["5m", "15m", "30m"];
 #[cfg(any(
     test,
-    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep",
     all(feature = "paper-workspace", target_arch = "wasm32")
 ))]
 pub(crate) const LADDER_TARGET_FRAMES: [&str; 5] = ["15m", "30m", "1h", "4h", "1d"];
@@ -794,7 +794,7 @@ impl Review {
 
     #[cfg(any(
         test,
-        feature = "live-first-sweep-mock",
+        feature = "live-first-sweep",
         all(feature = "paper-workspace", target_arch = "wasm32")
     ))]
     pub(crate) fn entry_zones(&self, known: i64) -> Vec<EntryZone> {
@@ -824,7 +824,7 @@ impl Review {
 
     #[cfg(any(
         test,
-        feature = "live-first-sweep-mock",
+        feature = "live-first-sweep",
         all(feature = "paper-workspace", target_arch = "wasm32")
     ))]
     pub(crate) fn ladder_target(
@@ -844,7 +844,7 @@ impl Review {
 
     #[cfg(any(
         test,
-        feature = "live-first-sweep-mock",
+        feature = "live-first-sweep",
         all(feature = "paper-workspace", target_arch = "wasm32")
     ))]
     pub(crate) fn enable_ladder_target_frames(&mut self) {
@@ -859,7 +859,7 @@ impl Review {
 
     #[cfg(any(
         test,
-        feature = "live-first-sweep-mock",
+        feature = "live-first-sweep",
         all(feature = "paper-workspace", target_arch = "wasm32")
     ))]
     pub(crate) fn compact_ladder_observations(&mut self) {
