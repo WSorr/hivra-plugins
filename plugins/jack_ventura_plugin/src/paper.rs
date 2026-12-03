@@ -245,10 +245,20 @@ impl EntryZone {
         target: f64,
         tick: f64,
     ) -> Result<([f64; 3], f64)> {
+        self.resting_prices(edge, target, tick, [0.2, 0.5, 0.8])
+    }
+
+    pub(crate) fn resting_prices<const N: usize>(
+        &self,
+        edge: f64,
+        target: f64,
+        tick: f64,
+        depths: [f64; N],
+    ) -> Result<([f64; N], f64)> {
         let direction = if self.buy { -1.0 } else { 1.0 };
         let depth = direction * (edge - self.line);
         if depth <= 0.0 || !depth.is_finite() {
-            return Err("The tracked 4H zone has no usable depth behind its line".into());
+            return Err("The tracked zone has no usable depth behind its line".into());
         }
         let price_at_tick = |price: f64| {
             let ticks = price / tick;
@@ -265,8 +275,7 @@ impl EntryZone {
             }) * tick
         };
         let stop = price_at_tick(edge) + direction * tick;
-        let prices =
-            [0.2, 0.5, 0.8].map(|fraction| price_at_tick(self.line + direction * depth * fraction));
+        let prices = depths.map(|fraction| price_at_tick(self.line + direction * depth * fraction));
         if stop <= 0.0
             || prices.iter().any(|price| {
                 !price.is_finite()
@@ -278,9 +287,12 @@ impl EntryZone {
             })
             || prices.windows(2).any(|p| direction * (p[1] - p[0]) <= 0.0)
         {
-            return Err(
-                "Price rounding cannot produce three distinct limits behind the 4H line".into(),
-            );
+            return Err(if N == 1 {
+                "Price rounding cannot produce a valid limit behind the zone line"
+            } else {
+                "Price rounding cannot produce three distinct limits behind the zone line"
+            }
+            .into());
         }
         Ok((prices, stop))
     }
@@ -798,7 +810,16 @@ impl Review {
         all(feature = "paper-workspace", target_arch = "wasm32")
     ))]
     pub(crate) fn entry_zones(&self, known: i64) -> Vec<EntryZone> {
-        let Some(frame) = self.frames.get("4h") else {
+        self.entry_zones_for("4h", known)
+    }
+
+    #[cfg(any(
+        test,
+        feature = "live-first-sweep",
+        all(feature = "paper-workspace", target_arch = "wasm32")
+    ))]
+    pub(crate) fn entry_zones_for(&self, timeframe: &str, known: i64) -> Vec<EntryZone> {
+        let Some(frame) = self.frames.get(timeframe) else {
             return Vec::new();
         };
         [(true, &frame.sellside), (false, &frame.buyside)]
@@ -850,10 +871,19 @@ impl Review {
     pub(crate) fn enable_ladder_target_frames(&mut self) {
         self.compact_ladder_observations();
         for timeframe in LADDER_TARGET_FRAMES {
-            if !self.frames.contains_key(timeframe) {
-                self.frames.insert(timeframe.into(), ReviewFrame::default());
-                self.config.context_timeframes.push(timeframe.into());
-            }
+            self.enable_ladder_frame(timeframe);
+        }
+    }
+
+    #[cfg(any(
+        test,
+        feature = "live-first-sweep",
+        all(feature = "paper-workspace", target_arch = "wasm32")
+    ))]
+    pub(crate) fn enable_ladder_frame(&mut self, timeframe: &str) {
+        if !self.frames.contains_key(timeframe) {
+            self.frames.insert(timeframe.into(), ReviewFrame::default());
+            self.config.context_timeframes.push(timeframe.into());
         }
     }
 

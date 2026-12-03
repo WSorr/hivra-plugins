@@ -11,14 +11,16 @@ const venueCode = (request, data, code = 0) => ({
   id: request.id, outcome: 'response', status: 200, body: JSON.stringify({code, data}),
 });
 
-function candle(frame, time, anchor) {
-  const offset = (time - anchor) / span[frame];
+function candle(frame, time, anchor, dailyEntry = false) {
+  const offset = (time - Math.floor(anchor / span[frame]) * span[frame]) / span[frame];
   const highPivots = [-48, -28, -8];
   const lowPivots = [-58, -38, -18];
   let [o, h, l, c] = [105, 106, 104, 105];
-  if (frame === '4h') {
-    if (lowPivots.includes(offset)) l = 100 + (offset === -38 ? 0.3 : offset === -18 ? 0.2 : 0);
-    if (highPivots.includes(offset)) h = 108 + (offset === -28 ? 0.3 : offset === -8 ? 0.2 : 0);
+  if (frame === '4h' || (frame === '1d' && dailyEntry)) {
+    const buyLine = frame === '1d' ? 98 : 100;
+    const sellLine = frame === '1d' ? 110 : 108;
+    if (lowPivots.includes(offset)) l = buyLine + (offset === -38 ? 0.3 : offset === -18 ? 0.2 : 0);
+    if (highPivots.includes(offset)) h = sellLine + (offset === -28 ? 0.3 : offset === -8 ? 0.2 : 0);
   } else {
     const target = {'15m': 114, '30m': 111, '1h': 112, '1d': 113}[frame];
     if (lowPivots.includes(offset)) h = target + (offset === -38 ? 0.3 : offset === -18 ? 0.2 : 0);
@@ -34,6 +36,7 @@ class Venue {
     this.now = this.anchor + 60000;
     this.orders = new Map();
     this.batches = [];
+    this.singleLimits = [];
     this.sent = [];
     this.bid = 0.06051;
     this.ask = 0.06053;
@@ -45,6 +48,8 @@ class Venue {
     this.rejectFrame = null;
     this.backgroundSlot = null;
     this.historyDelay = 0;
+    this.dailyEntry = false;
+    this.contracts = [symbol];
   }
 
   order(fields) {
@@ -123,8 +128,9 @@ class Venue {
         return success({book_ticker:{symbol:q.symbol ?? symbol,bid_price:this.bid,ask_price:this.ask,time:this.now}});
       case '/openApi/swap/v2/quote/contracts':
         assert(!request.auth);
-        return success([{symbol:q.symbol ?? symbol, launchTime:1635350400000, pricePrecision:5, quantityPrecision:0,
-          tradeMinQuantity:1,tradeMinUSDT:2,status:1,apiStateOpen:true}]);
+        return success((q.symbol ? [q.symbol] : this.contracts).map(contract=>({symbol:contract,
+          launchTime:1635350400000, pricePrecision:5, quantityPrecision:0,
+          tradeMinQuantity:1,tradeMinUSDT:2,status:1,apiStateOpen:'true'})));
       case '/openApi/swap/v3/quote/klines': {
         assert(!request.auth);
         if (this.rejectFrame === q.interval) return venueCode(request, [], 100500);
@@ -133,7 +139,7 @@ class Venue {
         const n = Number(q.limit);
         assert.equal(end - first, n * span[q.interval]);
         assert(end <= this.now);
-        return success(Array.from({length:n}, (_, i) => candle(q.interval, first + i * span[q.interval], this.anchor)));
+        return success(Array.from({length:n}, (_, i) => candle(q.interval, first + i * span[q.interval], this.anchor, this.dailyEntry)));
       }
       case '/openApi/account/v1/uid':
         assert(request.auth);
@@ -183,6 +189,12 @@ class Venue {
       case '/openApi/swap/v2/trade/order': {
         assert(request.auth);
         if (request.method === 'POST') {
+          if (q.type === 'LIMIT') {
+            assert.equal(q.timeInForce, 'GTC');
+            const order = this.order(q);
+            this.singleLimits.push(order.clientOrderId);
+            return this.mode === 'lost' ? {id:request.id,outcome:'unknown'} : success({order});
+          }
           assert(['STOP_MARKET','TAKE_PROFIT_MARKET'].includes(q.type));
           assert.equal(q.reduceOnly,'true');
           if (liveWire) assert.equal(q.clientOrderId,undefined);

@@ -1171,12 +1171,17 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
     }
     #[cfg(feature = "live-first-sweep")]
     {
-        view["fields"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|field| field["id"] != "timeframes");
+        let fields = view["fields"].as_array_mut().unwrap();
+        fields.retain(|field| field["id"] != "timeframes");
+        let settings = &c.engine.settings;
+        for (index, field) in first_sweep_runner::entry_fields(settings, false)
+            .into_iter()
+            .enumerate()
+        {
+            fields.insert(index + 1, field);
+        }
         view["summary"] = json!(format!(
-            "BingX · {} · {} · 4H First Sweep",
+            "BingX · {} · {} · Not started",
             ENVIRONMENT, c.engine.settings.symbol
         ));
     }
@@ -2587,7 +2592,17 @@ struct PackageEnvelope {
 // Choices never interpret or rewrite the strategy checkpoint.
 fn choices(input: &Invocation) -> R<PackageOutput> {
     let mut requests = Vec::new();
-    let mut view = if input.action == "timeframes" {
+    let mut view = if input.action == "entry_modes" && cfg!(feature = "live-first-sweep") {
+        json!({"title":"Choose entry mode","options":["One limit","First Sweep (3 limits)"],
+            "message":"One limit rests in a known zone. First Sweep waits for the first observed crossing into that zone."})
+    } else if input.action == "zone_timeframes" && cfg!(feature = "live-first-sweep") {
+        #[cfg(feature = "live-first-sweep")]
+        let frames = crate::ZONE_TIMEFRAMES.as_slice();
+        #[cfg(not(feature = "live-first-sweep"))]
+        let frames: &[&str] = &[];
+        json!({"title":"Choose zone timeframe","options":frames,
+            "message":"Only this timeframe supplies the confirmed entry zone."})
+    } else if input.action == "timeframes" {
         if SWEEP_EXECUTION {
             json!({"title":"Choose signal timeframe","options":crate::paper::SIGNAL_TIMEFRAMES,
                 "message":"The entry signal and its target use this timeframe."})
@@ -2726,6 +2741,8 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
         if matches!(
             action,
             "timeframes"
+                | "entry_modes"
+                | "zone_timeframes"
                 | "observation_sources"
                 | "observation_timeframes"
                 | "instruments"

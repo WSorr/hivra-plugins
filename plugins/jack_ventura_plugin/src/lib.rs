@@ -45,6 +45,30 @@ struct Settings {
     entry_margin: f64,
     #[serde(default = "default_stop_percent")]
     stop_percent: f64,
+    #[cfg(feature = "live-first-sweep")]
+    #[serde(default)]
+    entry_mode: EntryMode,
+    #[cfg(feature = "live-first-sweep")]
+    #[serde(default = "default_zone_timeframe")]
+    zone_timeframe: String,
+}
+
+#[cfg(feature = "live-first-sweep")]
+const ZONE_TIMEFRAMES: [&str; 7] = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
+
+#[cfg(feature = "live-first-sweep")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum EntryMode {
+    #[serde(rename = "One limit")]
+    OneLimit,
+    #[default]
+    #[serde(rename = "First Sweep (3 limits)")]
+    FirstSweep,
+}
+
+#[cfg(feature = "live-first-sweep")]
+fn default_zone_timeframe() -> String {
+    "4h".into()
 }
 
 fn all_timeframes() -> String {
@@ -71,6 +95,10 @@ impl Default for Settings {
             timeframes: all_timeframes(),
             entry_margin: default_entry_margin(),
             stop_percent: default_stop_percent(),
+            #[cfg(feature = "live-first-sweep")]
+            entry_mode: EntryMode::default(),
+            #[cfg(feature = "live-first-sweep")]
+            zone_timeframe: default_zone_timeframe(),
         }
     }
 }
@@ -95,6 +123,10 @@ impl Settings {
             || (SWEEP_EXECUTION && paper::SIGNAL_TIMEFRAMES.contains(&self.timeframes.as_str()));
         if !known {
             return Err("Unknown timeframe".into());
+        }
+        #[cfg(feature = "live-first-sweep")]
+        if !ZONE_TIMEFRAMES.contains(&self.zone_timeframe.as_str()) {
+            return Err("Choose a supported zone timeframe".into());
         }
         let parts: Vec<_> = self.symbol.split('-').collect();
         if self.symbol.len() > 64
