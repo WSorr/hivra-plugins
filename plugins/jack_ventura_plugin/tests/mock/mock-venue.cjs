@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const HOUR = 3600000;
 const defaultAnchor = Math.floor(1796190300000 / (4 * HOUR)) * 4 * HOUR;
 const symbol = 'DOGE-USDT';
-const origin = 'https://bingx-mock.invalid';
+const liveWire = process.env.JACK_LIVE_WIRE === '1';
+const origin = liveWire ? 'https://open-api.bingx.com' : 'https://bingx-mock.invalid';
 const span = {'4h':4*HOUR,'15m':HOUR/4,'30m':HOUR/2,'1h':HOUR,'1d':24*HOUR};
 const venueCode = (request, data, code = 0) => ({
   id: request.id, outcome: 'response', status: 200, body: JSON.stringify({code, data}),
@@ -51,7 +52,7 @@ class Venue {
     assert.equal(fields.positionSide, 'BOTH');
     const order = {
       symbol, clientOrderId:fields.clientOrderId ?? '', positionSide:fields.positionSide, side:fields.side,
-      orderID:String(1000 + this.orders.size), type:fields.type, price:fields.price ?? '0',
+      orderID:liveWire ? String(90071992547409930n + BigInt(this.orders.size)) : String(1000 + this.orders.size), type:fields.type, price:fields.price ?? '0',
       stopPrice:fields.stopPrice ?? '0', reduceOnly:fields.reduceOnly === 'true',
       origQty:fields.quantity, executedQty:'0', status:'NEW',
     };
@@ -99,10 +100,11 @@ class Venue {
     assert(!request.body && typeof request.method === 'string');
     this.calls.push({method:request.method, path:url.pathname, now:this.now,
       signed:!!request.auth, interval:url.searchParams.get('interval')});
-    this.now += this.delay;
+    this.now += this.evidence === 'stale' && liveWire && request.auth ? 6001 : this.delay;
     const q = Object.fromEntries(url.searchParams);
     const success = data => {
       const result = venueCode(request, data);
+      if (liveWire) return result;
       const envelope = JSON.parse(result.body);
       envelope.observedAt = this.now - (this.evidence === 'stale' ? 60000 : 0);
       if (['/openApi/swap/v2/user/positions','/openApi/swap/v2/trade/openOrders'].includes(url.pathname)) {
@@ -151,9 +153,15 @@ class Venue {
           positionSide:this.openSide,positionId:'888',avgPrice:'0.06'}] : []);
       case '/openApi/swap/v2/trade/openOrders':
         assert(request.auth);
+        const orders = Array.from(this.orders.values()).filter(o => o.status === 'NEW' || o.status === 'PARTIALLYFILLED');
+        if (liveWire) {
+          if (this.evidence === 'incomplete') return success({orders:null});
+          if (this.evidence === 'without-conditionals') return success([{symbol:'ETH-USDT'}]);
+          return success(orders);
+        }
         return success({
           includesConditional: this.evidence !== 'without-conditionals',
-          orders:Array.from(this.orders.values()).filter(o => o.status === 'NEW' || o.status === 'PARTIALLYFILLED'),
+          orders,
         });
       case '/openApi/swap/v2/trade/batchOrders': {
         assert(request.auth && request.method === 'POST');
@@ -176,9 +184,15 @@ class Venue {
         if (request.method === 'POST') {
           assert(['STOP_MARKET','TAKE_PROFIT_MARKET'].includes(q.type));
           assert.equal(q.reduceOnly,'true');
-          assert.match(q.clientOrderId, /^[0-9a-f]{40}$/);
+          if (liveWire) assert.equal(q.clientOrderId,undefined);
+          else assert.match(q.clientOrderId, /^[0-9a-f]{40}$/);
           assert(Number(q.quantity) <= this.openQuantity);
-          return success({order:this.order(q)});
+          const order = this.order(q);
+          if (this.loseProtectionReply) return {id:request.id,outcome:'unknown'};
+          if (!liveWire) return success({order});
+          const {executedQty, reduceOnly, ...receipt} = order;
+          return success({order:{...receipt,workingType:q.workingType}});
+
         }
         const order = q.clientOrderId ? this.orders.get(q.clientOrderId)
           : [...this.orders.values()].find(row => row.orderID === q.orderId);
@@ -198,4 +212,4 @@ class Venue {
   }
 }
 
-module.exports = {Venue, symbol, venueCode, defaultAnchor, HOUR, origin};
+module.exports = {Venue, symbol, venueCode, defaultAnchor, HOUR, origin, liveWire};

@@ -1,4 +1,4 @@
-//! Offline trading-runner candidate. The same workspace ABI and persistence
+//! First Sweep trading runner. The same workspace ABI and persistence
 //! boundary apply to every generated exchange request.
 use super::first_sweep::{Crossing, Ladder, Leg, Managed, Quote, Status};
 use super::{
@@ -12,7 +12,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, value::to_raw_value, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const MOCK: &str = "https://bingx-mock.invalid";
+const MOCK: bool = cfg!(feature = "live-first-sweep-mock");
+pub(super) const START_LABEL: &str = if MOCK {
+    "Start First Sweep mock"
+} else {
+    "Start LIVE First Sweep"
+};
 pub(super) const START: &str = "start_first_sweep";
 const CHECK_MANUAL: &str = "check_manual_close";
 const CYCLE: &str = "first_sweep_cycle";
@@ -120,6 +125,7 @@ enum Step {
     Exact(Selector),
     Position,
     Protect(Selector),
+    ConfirmProtection(Selector),
     Cancel(Selector),
     VerifyManual(i64, ManualCheck),
 }
@@ -135,23 +141,12 @@ struct Pending {
 }
 
 pub(super) fn schedule() -> Value {
-    json!({"version":2,"action":CYCLE,"interval_seconds":5,"cadence":"fixed","access":permissions(),
-        "description":"First Sweep — confirm 4H zones, then monitor fresh public quotes. Signed requests are addressed to the offline exchange mock."})
-}
-
-fn permissions() -> Value {
-    mock_access(true)
-}
-
-fn mock_access(write: bool) -> Value {
-    let mut access = access(write);
-    for rule in access["network"].as_array_mut().unwrap() {
-        rule["origin"] = json!(MOCK);
-        if write && rule["credential"].is_string() {
-            rule["methods"] = json!(["GET", "POST", "DELETE"]);
-        }
-    }
-    access
+    json!({"version":2,"action":CYCLE,"interval_seconds":5,"cadence":"fixed","access":access(true),
+    "description":if MOCK {
+        "First Sweep uses confirmed 4H zones and submits orders to the offline exchange mock."
+    } else {
+        "First Sweep uses confirmed 4H zones and manages orders on the connected BingX Futures account."
+    }})
 }
 
 fn io(path: &str, method: &str, fields: &[(&str, String)], signed: bool, now: i64) -> Value {
@@ -162,7 +157,7 @@ fn io(path: &str, method: &str, fields: &[(&str, String)], signed: bool, now: i6
     if signed {
         query.insert("timestamp".into(), now.to_string());
     }
-    let url = uri(MOCK, path, &query);
+    let url = uri(super::ORIGIN, path, &query);
     let mut request = json!({"kind":"http.request","method":method,"url":url,"max_response_bytes":16*1024,
         "id":format!("fs-{}", &hash(&json!([url,method,now]))[..24]),"continuation":RESULT});
     if signed {
@@ -176,7 +171,7 @@ fn io(path: &str, method: &str, fields: &[(&str, String)], signed: bool, now: i6
 fn response(result: &Value) -> R<Value> {
     let p = service_response(result)?;
     if p["code"] != 0 {
-        return Err("The mock returned a service error".into());
+        return Err("BingX rejected the request".into());
     }
     Ok(p["data"].clone())
 }
@@ -365,11 +360,11 @@ impl Runner {
         };
         let price_dp = limits.map_or(8, |account| account.price_precision as usize);
         let qty_dp = limits.map_or(8, |account| account.quantity_precision as usize);
-        let mut view = json!({"title":"Jack Ventura First Sweep","summary":format!("{symbol} · 4H First Sweep · Offline exchange mock"),
+        let mut view = json!({"title":"Jack Ventura First Sweep","summary":format!("{symbol} · 4H First Sweep · {}", if MOCK { "Offline exchange mock" } else { "BingX LIVE" }),
             "message":message,"details":"","details_title":"Orders and protection","fields":[],"actions":[],
             "rows":[],"columns":["Client order ID","Price","Quantity","Filled","Status"],"schedule":schedule()});
         if manual_management {
-            view["access"] = mock_access(false);
+            view["access"] = access(false);
             view["actions"] = json!([{"id":CHECK_MANUAL,"label":"Check manual close","host":"workspace.authorize","settings":false}]);
             if self.note.starts_with("Manual check:") {
                 view["message"] = json!(format!("{MANUAL_MANAGEMENT} {}", self.note));
@@ -379,7 +374,7 @@ impl Runner {
         view["actions"] = if running && (accepting_entries || self.managed.is_some()) {
             json!([{"id":"stop","label":"Stop new entries","settings":false}])
         } else {
-            json!([{"id":START,"label":"Start First Sweep mock","host":"workspace.start","settings":false}])
+            json!([{"id":START,"label":START_LABEL,"host":"workspace.start","settings":false}])
         };
         if let Some(last) = &self.last_closed {
             view["details"] = json!(last);
@@ -533,10 +528,12 @@ impl Managed {
         } else {
             fields.extend([
                 ("stopPrice", price),
-                ("clientOrderId", leg.id.clone()),
                 ("reduceOnly", "true".into()),
                 ("workingType", "CONTRACT_PRICE".into()),
             ]);
+            if MOCK {
+                fields.push(("clientOrderId", leg.id.clone()));
+            }
         }
         Ok(fields)
     }
@@ -579,7 +576,10 @@ impl Managed {
             if self.leg(selector).status == Status::DeliveryUnknown {
                 if let Some(rows) = raw["errors"].as_array() {
                     if rows.iter().any(|row| {
-                        row["clientOrderId"] == id && row["code"].as_i64().is_some_and(|x| x != 0)
+                        row["clientOrderId"] == id
+                            && row["code"]
+                                .as_i64()
+                                .is_some_and(|x| !matches!(x, 0 | 101481))
                     }) {
                         self.leg_mut(selector).observe(Status::Rejected, 0.0)?;
                     }
@@ -610,10 +610,15 @@ impl Managed {
     }
 }
 
-fn observe_order(leg: &mut Leg, symbol: &str, kind: &str, side: &str, raw: &Value) -> R<()> {
-    let row = raw.get("order").unwrap_or(raw);
+fn receipt_identity(leg: &Leg, symbol: &str, kind: &str, side: &str, row: &Value) -> R<String> {
     let entry = kind == "LIMIT";
     let exchange_id = text(row.get("orderID").unwrap_or(&row["orderId"]))?;
+    let contradicts_reduce_only = row
+        .get("reduceOnly")
+        .is_some_and(|flag| flag != true && flag != "true");
+    let contradicts_trigger_source = row
+        .get("workingType")
+        .is_some_and(|source| source != "CONTRACT_PRICE");
     if exchange_id.len() > 30
         || !exchange_id.bytes().all(|b| b.is_ascii_digit())
         || leg
@@ -624,16 +629,22 @@ fn observe_order(leg: &mut Leg, symbol: &str, kind: &str, side: &str, raw: &Valu
         || row["type"] != kind
         || row["positionSide"] != "BOTH"
         || row["side"] != side
-        || ((entry || leg.exchange_id.is_none()) && row["clientOrderId"] != leg.id)
+        || ((entry || (MOCK && leg.exchange_id.is_none())) && row["clientOrderId"] != leg.id)
         || !crate::same_price(number(&row["origQty"])?, leg.quantity)
         || !crate::same_price(
             number(&row[if entry { "price" } else { "stopPrice" }])?,
             leg.price,
         )
-        || (!entry && row["reduceOnly"] != true && row["reduceOnly"] != "true")
+        || (!entry && (contradicts_reduce_only || contradicts_trigger_source))
     {
-        return Err("The order receipt does not match the owned client identity and scope".into());
+        return Err("The order receipt does not match the owned order and scope".into());
     }
+    Ok(exchange_id)
+}
+
+fn observe_order(leg: &mut Leg, symbol: &str, kind: &str, side: &str, raw: &Value) -> R<()> {
+    let row = raw.get("order").unwrap_or(raw);
+    let exchange_id = receipt_identity(leg, symbol, kind, side, row)?;
     let status = match row["status"].as_str() {
         Some("NEW" | "PENDING") => Status::Open,
         Some("PARTIALLYFILLED" | "PARTIALLY_FILLED") => Status::Partial,
@@ -656,7 +667,7 @@ fn next_for_position(
 ) -> R<Option<(Step, Value)>> {
     use super::first_sweep::Decision;
     let run = runner.managed.as_mut().ok_or("Missing managed ladder")?;
-    let positions = super::positions(raw, &json!(symbol))?;
+    let positions = scoped_positions(raw, symbol)?;
     let rows = positions.as_array().unwrap();
     let quantity = match rows.as_slice() {
         [] => 0.0,
@@ -667,8 +678,17 @@ fn next_for_position(
     };
     match run.decide(quantity, now)? {
         Decision::ReadOrders => {
-            runner.note =
-                "Blocked · order delivery or executable position needs reconciliation.".into()
+            runner.note = if !MOCK
+                && run.orders().any(|selector| {
+                    !matches!(selector, Selector::Entry(_))
+                        && run.leg(selector).status == Status::DeliveryUnknown
+                        && run.leg(selector).exchange_id.is_none()
+                }) {
+                "Blocked · protection delivery is unconfirmed. Verify SL/TP on BingX."
+            } else {
+                "Blocked · order delivery or executable position needs reconciliation."
+            }
+            .into();
         }
         Decision::Protect => {
             if let Some(next) = run.pending_protection() {
@@ -769,18 +789,18 @@ fn verify_manual(
         .get(symbol)
         .ok_or("Missing previous assignment evidence")?;
     let raw = service_response(result)?;
-    if now < started
-        || now - started > MANUAL_CHECK_MS
-        || !raw["observedAt"]
-            .as_i64()
-            .is_some_and(|at| (started..=now).contains(&at))
+    if !(started..=started + MANUAL_CHECK_MS).contains(&now)
+        || (MOCK
+            && !raw["observedAt"]
+                .as_i64()
+                .is_some_and(|at| (started..=now).contains(&at)))
     {
-        return Err("The mock account evidence is stale or missing its observation time".into());
+        return Err("The account verification window expired".into());
     }
     if raw["code"] != 0 {
         return Err(match step {
             ManualCheck::Exact(_) => "The earlier order's exact delivery remains unverified",
-            _ => "The mock rejected the account check",
+            _ => "BingX rejected the account check",
         }
         .into());
     }
@@ -796,7 +816,17 @@ fn verify_manual(
                 || account.account_id != handoff.account_id
                 || super::account_id(&text(&data["uid"])?) != handoff.account_id
             {
-                return Err("Connect the account that held the previous DOGE assignment".into());
+                return Err("Connect the account that held the previous assignment".into());
+            }
+            if !MOCK
+                && handoff
+                    .unresolved
+                    .iter()
+                    .any(|order| order.kind != "LIMIT" && order.leg.exchange_id.is_none())
+            {
+                return Err(
+                    "The earlier protection request has no verified exchange order ID".into(),
+                );
             }
             Ok(Some(manual_request(symbol, handoff, started, 0, now)))
         }
@@ -819,13 +849,11 @@ fn verify_manual(
             )))
         }
         ManualCheck::Orders => {
-            let orders = data["orders"]
-                .as_array()
-                .ok_or("Incomplete open-order list")?;
-            if raw["complete"] != true
-                || raw["symbol"] != symbol
-                || data["includesConditional"] != true
-                || orders.iter().any(|row| row["symbol"] != symbol)
+            let orders = scoped_open_orders(data, symbol)?;
+            if MOCK
+                && (raw["complete"] != true
+                    || raw["symbol"] != symbol
+                    || data["includesConditional"] != true)
             {
                 return Err(
                     "The open-order list does not cover all regular and conditional orders".into(),
@@ -842,15 +870,10 @@ fn verify_manual(
             )))
         }
         ManualCheck::Positions => {
-            if raw["complete"] != true
-                || raw["symbol"] != symbol
-                || !data
-                    .as_array()
-                    .is_some_and(|rows| rows.iter().all(|row| row["symbol"] == symbol))
-            {
+            if MOCK && (raw["complete"] != true || raw["symbol"] != symbol) {
                 return Err("Incomplete position list for this contract".into());
             }
-            if !super::positions(data, &json!(symbol))?
+            if !scoped_positions(data, symbol)?
                 .as_array()
                 .unwrap()
                 .is_empty()
@@ -866,6 +889,28 @@ fn verify_manual(
             Ok(None)
         }
     }
+}
+
+fn scoped_open_orders<'a>(data: &'a Value, symbol: &str) -> R<&'a [Value]> {
+    let rows = data
+        .get("orders")
+        .unwrap_or(data)
+        .as_array()
+        .ok_or("Invalid open orders")?;
+    if rows.len() > 64 || rows.iter().any(|row| row["symbol"] != symbol) {
+        return Err("Invalid open-order scope for this contract".into());
+    }
+    Ok(rows)
+}
+
+fn scoped_positions(data: &Value, symbol: &str) -> R<Value> {
+    if !data
+        .as_array()
+        .is_some_and(|rows| rows.iter().all(|row| row["symbol"] == symbol))
+    {
+        return Err("Invalid position scope for this contract".into());
+    }
+    super::positions(data, &json!(symbol))
 }
 
 fn receive(
@@ -941,7 +986,7 @@ fn receive(
             runner.history(clock, symbol, now)
         }
         Step::CheckPosition(quote) => {
-            let positions = super::positions(&response(result)?, &json!(symbol))?;
+            let positions = scoped_positions(&response(result)?, symbol)?;
             if !positions.as_array().unwrap().is_empty() {
                 return Err(
                     "An existing position on this contract remains under manual management".into(),
@@ -951,8 +996,8 @@ fn receive(
         }
         Step::CheckOrders(quote) => {
             let raw = response(result)?;
-            let orders = super::open_orders(&raw, &json!(symbol))?;
-            if !orders.as_array().unwrap().is_empty() {
+            let orders = scoped_open_orders(&raw, symbol)?;
+            if !orders.is_empty() {
                 return Err(
                     "An existing order on this contract remains under manual management".into(),
                 );
@@ -962,7 +1007,10 @@ fn receive(
         Step::CheckMode(candidate) => {
             let mode = response(result)?;
             if mode["dualSidePosition"] != false && mode["dualSidePosition"] != "false" {
-                return Err("The mock candidate requires one-way mode for quantity-scoped reduce-only protection".into());
+                return Err(
+                    "First Sweep requires one-way mode for quantity-scoped reduce-only protection"
+                        .into(),
+                );
             }
             Ok(Some((
                 Step::AccountUid(candidate),
@@ -1076,14 +1124,46 @@ fn receive(
             Ok(Some(run.read_exact(Some(selector), symbol, now)))
         }
         Step::Position => next_for_position(runner, c, symbol, &response(result)?, now),
-        Step::Protect(selector) => {
+        Step::Protect(selector) if !MOCK => {
             let run = runner
                 .managed
                 .as_mut()
                 .ok_or("Missing managed protection")?;
             let Ok(raw) = response(result) else {
                 runner.note =
-                    "Blocked · protection delivery needs exact client-ID reconciliation.".into();
+                    "Blocked · protection delivery is unconfirmed. Verify SL/TP on BingX.".into();
+                return Ok(None);
+            };
+            // Conditional orders have no caller-assigned ID. Only the response
+            // to our admitted POST may bind its exchange ID. A later list or
+            // matching price/quantity cannot establish order ownership.
+            let row = raw.get("order").unwrap_or(&raw);
+            let id = receipt_identity(
+                run.leg(selector),
+                symbol,
+                Managed::order_kind(selector),
+                run.side(selector),
+                row,
+            )?;
+            run.leg_mut(selector).exchange_id = Some(id.clone());
+            Ok(Some((
+                Step::ConfirmProtection(selector),
+                io(
+                    ORDER,
+                    "GET",
+                    &[("symbol", symbol.into()), ("orderId", id)],
+                    true,
+                    now,
+                ),
+            )))
+        }
+        Step::Protect(selector) | Step::ConfirmProtection(selector) => {
+            let run = runner
+                .managed
+                .as_mut()
+                .ok_or("Missing managed protection")?;
+            let Ok(raw) = response(result) else {
+                runner.note = "Blocked · protection order is not yet confirmed on BingX.".into();
                 return Ok(None);
             };
             run.observe_exact(selector, symbol, &raw)?;
@@ -1124,7 +1204,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     let generation = runner_generation(execution);
     let active = execution["running"] == true
         && execution["scope"]["action"] == CYCLE
-        && execution["scope"]["access"] == permissions();
+        && execution["scope"]["access"] == access(true);
     let action = input.action.as_str();
     let now = input.observed_at_ms;
     if action == START {
@@ -1135,9 +1215,9 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             .engine
             .account
             .as_ref()
-            .ok_or("Connect the mock Futures account first")?;
+            .ok_or("Connect the Futures account first")?;
         if account.symbol != c.engine.settings.symbol {
-            return Err("Refresh the mock account limits for the selected contract".into());
+            return Err("Refresh the account limits for the selected contract".into());
         }
         if c.blocked_symbols.contains(&c.engine.settings.symbol)
             || c.first_sweep
@@ -1152,7 +1232,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 .map_err(|_| "Invalid First Sweep settings")?;
             next.validate()?;
             if next.symbol != account.symbol {
-                return Err("Connect the mock account to this instrument before Start".into());
+                return Err("Connect the account to this instrument before Start".into());
             }
             c.engine.settings = next;
         }
@@ -1268,8 +1348,10 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             {
                 return Err("The receipt belongs to a previous or unauthorized runner".into());
             }
-            if let Step::Exact(selector) | Step::Protect(selector) | Step::Cancel(selector) =
-                &context.step
+            if let Step::Exact(selector)
+            | Step::Protect(selector)
+            | Step::ConfirmProtection(selector)
+            | Step::Cancel(selector) = &context.step
             {
                 if !runner
                     .managed

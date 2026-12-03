@@ -74,7 +74,7 @@ impl Crossing {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Leg {
     pub(super) id: String,
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(feature = "live-first-sweep")]
     #[serde(default)]
     pub(super) exchange_id: Option<String>,
     pub(super) price: f64,
@@ -195,7 +195,7 @@ impl Ladder {
                 index
             ]))[..40]
                 .to_owned(),
-            #[cfg(feature = "live-first-sweep-mock")]
+            #[cfg(feature = "live-first-sweep")]
             exchange_id: None,
             price: prices[index],
             quantity: sizes[index],
@@ -352,7 +352,7 @@ impl Managed {
         let index = self.protection.len();
         let leg = |role: &str, price| Leg {
             id: hash(&json!([self.ladder.legs[0].id, role, index]))[..40].to_owned(),
-            #[cfg(feature = "live-first-sweep-mock")]
+            #[cfg(feature = "live-first-sweep")]
             exchange_id: None,
             price,
             quantity: quantity - stop,
