@@ -341,6 +341,30 @@ fn entry_id(p: &Value) -> String {
 pub(super) fn market_access() -> Value {
     json!({"version":2,"network":[{"origin":ORIGIN,"methods":["GET"],"credential":null}],"credentials":{}})
 }
+
+fn contract_row<'a>(data: &'a Value, symbol: &str) -> R<&'a Value> {
+    let rows = data.as_array().ok_or("Invalid contracts")?;
+    let mut matching = rows.iter().filter(|row| row["symbol"] == symbol);
+    let row = matching
+        .next()
+        .ok_or("Instrument unavailable or ambiguous")?;
+    if matching.next().is_some()
+        || row["status"] != 1
+        || ![json!(true), json!("true")].contains(&row["apiStateOpen"])
+    {
+        return Err("Instrument unavailable or ambiguous".into());
+    }
+    Ok(row)
+}
+
+fn contract_precision(value: &Value) -> R<u32> {
+    let precision = number(value)?;
+    if !(0.0..=12.0).contains(&precision) || precision.fract() != 0.0 {
+        return Err("Invalid contract precision".into());
+    }
+    Ok(precision as u32)
+}
+
 fn access(write: bool) -> Value {
     let mut access = market_access();
     access["network"].as_array_mut().unwrap().push(json!({
@@ -2239,29 +2263,13 @@ fn receive(c: &mut Checkpoint, w: &mut Work, result: &Value, now: i64) -> R<()> 
             }
         }
         "contract" => {
-            let matches = raw
-                .as_array()
-                .ok_or("Invalid contracts")?
-                .iter()
-                .filter(|r| r["symbol"] == symbol)
-                .collect::<Vec<_>>();
-            if matches.len() != 1
-                || matches[0]["status"] != 1
-                || ![json!(true), json!("true")].contains(&matches[0]["apiStateOpen"])
-            {
-                return Err("Instrument unavailable or ambiguous".into());
-            }
-            let r = matches[0];
+            let r = contract_row(&raw, symbol.as_str().ok_or("Missing instrument")?)?;
             let mut a = w.account.take();
             for (target, source) in [
                 ("price_precision", "pricePrecision"),
                 ("quantity_precision", "quantityPrecision"),
             ] {
-                let n = number(&r[source])?;
-                if n.fract() != 0.0 || n > 12.0 {
-                    return Err("Invalid contract precision".into());
-                }
-                a[target] = json!(n as u32);
+                a[target] = json!(contract_precision(&r[source])?);
             }
             a["min_quantity"] = json!(number(&r["tradeMinQuantity"])?);
             a["min_notional"] = json!(number(&r["tradeMinUSDT"])?);

@@ -326,6 +326,89 @@ assert.deepEqual(Array.from(switchFrom.orders.entries()),beforeSwitch);
 assert.equal(switchFrom.batches.length,1);
 assert.equal(switchFrom.calls.filter(c=>c.method==='DELETE').length,0);
 
+{
+  const productSwitch = new Venue();
+  const running = warmed(productSwitch);
+  let old = cross(productSwitch,running.output,running.execution,true,1).output;
+  productSwitch.fill(old.state.first_sweep.managed.ladder.legs[0].id,30);
+  old = waitUntil(productSwitch,old,running.execution,out=>out.state.first_sweep.managed.protection.length===1);
+  assert(old.view.fields.some(field=>field.id==='symbol' && field.value===symbol));
+  workspaceViews.runningInstrument = old.view;
+  const oldOrders = Array.from(productSwitch.orders, ([id,row])=>[id,{...row}]);
+  const oldRevision = old.state.assignment_revision;
+  const reviewAction = 'prepare_first_sweep_instrument';
+  const switchAction = output=>output.view.actions.find(action=>action.id.startsWith('switch_first_sweep_'))?.id;
+  const cancelAction = 'cancel_first_sweep_instrument';
+  const reviewSettings = {settings:{symbol:'ETH-USDT'}};
+  const pending = invoke(reviewAction,old,productSwitch.now,running.execution,reviewSettings);
+  assert.equal(pending.requests[0].method,'GET');
+  assert.equal(new URL(pending.requests[0].url).searchParams.get('symbol'),'ETH-USDT');
+  const reviewed = drain(productSwitch,pending,running.execution).output;
+  assert.equal(reviewed.state.engine.settings.symbol,symbol);
+  assert.equal(reviewed.state.assignment_revision,oldRevision);
+  assert.deepEqual(reviewed.state.first_sweep.managed,old.state.first_sweep.managed);
+  assert.deepEqual(Array.from(productSwitch.orders),oldOrders);
+  assert(reviewed.view.actions.some(action=>action.id===switchAction(reviewed) && action.host==='workspace.start'));
+  assert.match(reviewed.view.message,/Next assignment: ETH-USDT/);
+  assert.match(reviewed.view.message,/remain under manual management/);
+  workspaceViews.reviewInstrument = reviewed.view;
+  const canceled = invoke(cancelAction,reviewed,productSwitch.now,running.execution);
+  assert(!switchAction(canceled));
+  assert.equal(canceled.state.engine.settings.symbol,symbol);
+  assert.deepEqual(canceled.state.first_sweep.managed,old.state.first_sweep.managed);
+  invoke(switchAction(reviewed),reviewed,productSwitch.now,running.execution,{},false);
+  const prepared = drain(productSwitch,invoke(reviewAction,canceled,productSwitch.now,running.execution,reviewSettings),running.execution).output;
+  const nextExecution = {...running.execution,runner_generation:'f'.repeat(64)};
+  const newContract = invoke(switchAction(prepared),prepared,productSwitch.now,{...nextExecution,preparing_start:true});
+  assert.equal(newContract.state.engine.account.symbol,'ETH-USDT');
+  assert.equal(newContract.state.engine.settings.symbol,'ETH-USDT');
+  assert.equal(newContract.state.assignment_revision,oldRevision+1);
+  assert.equal(newContract.state.first_sweep.managed,null);
+  assert.deepEqual(newContract.state.blocked_symbols,[symbol]);
+  assert.match(newContract.view.message,/Earlier assignments remain under manual management: DOGE-USDT/);
+  assert.deepEqual(newContract.requests,[]);
+  assert.deepEqual(Array.from(productSwitch.orders),oldOrders);
+  assert.equal(productSwitch.openQuantity,30);
+  assert.equal(productSwitch.batches.length,1);
+  workspaceViews.switchedInstrument = newContract.view;
+
+  productSwitch.backgroundSlot = null; // Replace the executor's transport cache.
+  productSwitch.bid = 0.06051;
+  productSwitch.ask = 0.06053;
+  let liveEth = newContract;
+  for (let i=0; i<40 && !liveEth.state.first_sweep.note.includes('15m target ready'); i++) {
+    liveEth = cycle(productSwitch,liveEth,nextExecution).output;
+  }
+  assert.match(liveEth.state.first_sweep.note,/15m target ready/);
+  const openedEth = cross(productSwitch,liveEth,nextExecution,true,2).output;
+  assert.equal(openedEth.state.engine.settings.symbol,'ETH-USDT');
+  assert(productSwitch.batches[1].every(order=>order.symbol==='ETH-USDT'));
+  assert.equal(new Set([...productSwitch.batches[0],...productSwitch.batches[1]].map(order=>order.clientOrderId)).size,6);
+  assert.deepEqual(oldOrders.map(([id])=>[id,productSwitch.orders.get(id)]),oldOrders);
+  assert.equal(productSwitch.openQuantity,30);
+  assert.equal(productSwitch.calls.filter(call=>call.method==='DELETE').length,0);
+
+  const allOrders = Array.from(productSwitch.orders, ([id,row])=>[id,{...row}]);
+  const reviewedReturn = drain(productSwitch,invoke(reviewAction,openedEth,productSwitch.now,nextExecution,{
+    settings:{symbol},
+  }),nextExecution).output;
+  const returnExecution = {...running.execution,runner_generation:'e'.repeat(64)};
+  invoke(switchAction(prepared),reviewedReturn,productSwitch.now,{...returnExecution,preparing_start:true},{},false);
+  const returned = invoke(switchAction(reviewedReturn),reviewedReturn,productSwitch.now,{...returnExecution,preparing_start:true});
+  assert.equal(returned.state.engine.settings.symbol,symbol);
+  assert.equal(returned.state.new_entries,false);
+  assert(returned.view.actions.some(action=>action.id==='check_manual_close'));
+  assert.deepEqual(cycle(productSwitch,returned,returnExecution).calls,[]);
+  const manualAccess = {...returnExecution, enabled:true};
+  const checkedReturn = drain(productSwitch,invoke('check_manual_close',returned,productSwitch.now,manualAccess),manualAccess);
+  assert(checkedReturn.calls.length>0 && checkedReturn.calls.every(call=>call.method==='GET'));
+  assert.equal(checkedReturn.output.state.new_entries,false);
+  assert(checkedReturn.output.state.blocked_symbols.includes(symbol));
+  assert.deepEqual(Array.from(productSwitch.orders),allOrders);
+  assert.equal(productSwitch.batches.length,2);
+  console.log('PASS: owner-approved instrument change preserves prior orders and arms exactly one fresh ladder on the new contract');
+}
+
 const race = new Venue();
 const raceSetup = warmed(race);
 let raceRun = cross(race,raceSetup.output,raceSetup.execution,true,1).output;
@@ -368,7 +451,9 @@ if (liveWire) {
   assert.match(unknown.view.message,/Verify SL\/TP on BingX/);
 }
 
-assert.deepEqual(Object.keys(workspaceViews).sort(), ['blocked','protected','waiting']);
+assert.deepEqual(Object.keys(workspaceViews).sort(), [
+  'blocked','protected','reviewInstrument','runningInstrument','switchedInstrument','waiting',
+]);
 if (tracePath) fs.writeFileSync(tracePath + '.views.json', JSON.stringify(workspaceViews,null,2)+'\n');
 console.log(JSON.stringify({symbol, warmQuoteTicks:quotes,
   first:{line:first.zone.line,legs:first.legs.map(l=>[l.price,l.quantity]),stop:first.stop,tp:first.target.price,targetFrame:first.target.timeframe,fill:30,exit:'SL',elapsedMs:firstDelay},

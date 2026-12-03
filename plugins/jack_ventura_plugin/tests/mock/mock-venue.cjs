@@ -51,7 +51,7 @@ class Venue {
     assert(!fields.clientOrderId || !this.orders.has(fields.clientOrderId), 'An order ID was sent twice');
     assert.equal(fields.positionSide, 'BOTH');
     const order = {
-      symbol, clientOrderId:fields.clientOrderId ?? '', positionSide:fields.positionSide, side:fields.side,
+      symbol:fields.symbol ?? symbol, clientOrderId:fields.clientOrderId ?? '', positionSide:fields.positionSide, side:fields.side,
       orderID:liveWire ? String(90071992547409930n + BigInt(this.orders.size)) : String(1000 + this.orders.size), type:fields.type, price:fields.price ?? '0',
       stopPrice:fields.stopPrice ?? '0', reduceOnly:fields.reduceOnly === 'true',
       origQty:fields.quantity, executedQty:'0', status:'NEW',
@@ -120,7 +120,7 @@ class Venue {
         return success({serverTime:this.now});
       case '/openApi/swap/v2/quote/bookTicker':
         assert(!request.auth);
-        return success({book_ticker:{symbol,bid_price:this.bid,ask_price:this.ask,time:this.now}});
+        return success({book_ticker:{symbol:q.symbol ?? symbol,bid_price:this.bid,ask_price:this.ask,time:this.now}});
       case '/openApi/swap/v2/quote/contracts':
         assert(!request.auth);
         return success([{symbol:q.symbol ?? symbol, launchTime:1635350400000, pricePrecision:5, quantityPrecision:0,
@@ -149,11 +149,12 @@ class Venue {
         return success({dualSidePosition:false});
       case '/openApi/swap/v2/user/positions':
         assert(request.auth);
-        return success(this.openQuantity ? [{symbol,positionAmt:String(this.openQuantity),
+        return success(this.openQuantity && (!q.symbol || q.symbol === symbol) ? [{symbol,positionAmt:String(this.openQuantity),
           positionSide:this.openSide,positionId:'888',avgPrice:'0.06'}] : []);
       case '/openApi/swap/v2/trade/openOrders':
         assert(request.auth);
-        const orders = Array.from(this.orders.values()).filter(o => o.status === 'NEW' || o.status === 'PARTIALLYFILLED');
+        const orders = Array.from(this.orders.values()).filter(o =>
+          (!q.symbol || o.symbol === q.symbol) && ['NEW', 'PARTIALLYFILLED'].includes(o.status));
         if (liveWire) {
           if (this.evidence === 'incomplete') return success({orders:null});
           if (this.evidence === 'without-conditionals') return success([{symbol:'ETH-USDT'}]);
