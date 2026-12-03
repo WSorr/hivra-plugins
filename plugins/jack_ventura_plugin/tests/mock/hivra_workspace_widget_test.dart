@@ -143,8 +143,8 @@ void main() {
       }
 
       final symbol = find.byKey(const ValueKey('plugin-field-symbol'));
-      final review = find.text('Review instrument change');
-      final start = find.text('Start ETH-USDT on VPS $host');
+      final review = find.text('Restart…');
+      final start = find.text('Confirm Restart: ETH-USDT on VPS $host');
       await tap(symbol);
       await tap(find.text('ETH-USDT'));
       expect(actions, ['open']);
@@ -155,7 +155,7 @@ void main() {
         find.textContaining('remain under manual management'),
         findsOneWidget,
       );
-      await tap(find.text('Cancel instrument change'));
+      await tap(find.text('Cancel Restart'));
       expect(start, findsNothing);
       expect(actions, [
         'open',

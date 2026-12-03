@@ -14,7 +14,7 @@ pub(super) struct Quote {
 }
 
 impl Quote {
-    fn validate(self, now: i64) -> R<()> {
+    pub(super) fn validate(self, now: i64) -> R<()> {
         if self.bid <= 0.0
             || self.ask < self.bid
             || !self.bid.is_finite()
@@ -31,6 +31,15 @@ impl Quote {
             self.ask
         } else {
             self.bid
+        }
+    }
+
+    #[cfg(feature = "live-first-sweep")]
+    pub(super) fn outside(self, zone: &EntryZone) -> bool {
+        if zone.buy {
+            self.ask > zone.line
+        } else {
+            self.bid < zone.line
         }
     }
 }
@@ -139,7 +148,7 @@ pub(super) struct Ladder {
     pub(super) zone: EntryZone,
     pub(super) stop: f64,
     pub(super) target: PaperTarget,
-    pub(super) legs: [Leg; 3],
+    pub(super) legs: Vec<Leg>,
     pub(super) activated_at: i64,
 }
 
@@ -171,37 +180,65 @@ impl Ladder {
         } else {
             (target.price * scale).ceil() / scale
         };
-        let (prices, stop) = zone.limit_prices(zone.far, target.price, 1.0 / scale)?;
+        #[cfg(feature = "live-first-sweep")]
+        let single_limit = state.settings.entry_mode == crate::EntryMode::OneLimit;
+        #[cfg(not(feature = "live-first-sweep"))]
+        let single_limit = false;
         let market = quote.price(zone.buy);
-        let (side, inside) = if zone.buy {
-            ("long", prices[0] < market && market < zone.line)
+        let side = if zone.buy { "long" } else { "short" };
+        let (orders, stop) = if single_limit {
+            let outside = if zone.buy {
+                market > zone.line
+            } else {
+                market < zone.line
+            };
+            if !outside {
+                return Err(
+                    "The quote reached the zone before the resting limit could be sent".into(),
+                );
+            }
+            let (prices, stop) = zone.resting_prices(zone.far, target.price, 1.0 / scale, [0.5])?;
+            let (quantities, _, _) = structural_quantities(state, side, prices, stop, now)?;
+            (prices.into_iter().zip(quantities).collect::<Vec<_>>(), stop)
         } else {
-            ("short", zone.line < market && market < prices[0])
+            let (prices, stop) = zone.limit_prices(zone.far, target.price, 1.0 / scale)?;
+            let inside = if zone.buy {
+                prices[0] < market && market < zone.line
+            } else {
+                zone.line < market && market < prices[0]
+            };
+            if !inside {
+                return Err(
+                    "First Sweep would cross the current quote or chase missed limits".into(),
+                );
+            }
+            let (quantities, _, _) = structural_quantities(state, side, prices, stop, now)?;
+            (prices.into_iter().zip(quantities).collect(), stop)
         };
-        if !inside {
-            return Err("First Sweep would cross the current quote or chase missed limits".into());
-        }
-        let (sizes, _, _) = structural_quantities(state, side, prices, stop, now)?;
-        let legs = std::array::from_fn(|index| Leg {
-            id: hash(&json!([
-                "first_sweep",
-                generation,
-                revision,
-                state.settings.symbol,
-                zone.origin_ms,
-                zone.known_ms,
-                zone.buy,
-                quote.at,
-                index
-            ]))[..40]
-                .to_owned(),
-            #[cfg(feature = "live-first-sweep")]
-            exchange_id: None,
-            price: prices[index],
-            quantity: sizes[index],
-            filled: 0.0,
-            status: Status::Planned,
-        });
+        let legs = orders
+            .into_iter()
+            .enumerate()
+            .map(|(index, (price, quantity))| Leg {
+                id: hash(&json!([
+                    "first_sweep",
+                    generation,
+                    revision,
+                    state.settings.symbol,
+                    zone.origin_ms,
+                    zone.known_ms,
+                    zone.buy,
+                    quote.at,
+                    index
+                ]))[..40]
+                    .to_owned(),
+                #[cfg(feature = "live-first-sweep")]
+                exchange_id: None,
+                price,
+                quantity,
+                filled: 0.0,
+                status: Status::Planned,
+            })
+            .collect();
         Ok(Self {
             zone,
             stop,
@@ -471,7 +508,9 @@ mod tests {
         assert_eq!(
             ladder
                 .legs
-                .map(|leg| (leg.price * 100_000.0).round() as i64),
+                .iter()
+                .map(|leg| (leg.price * 100_000.0).round() as i64)
+                .collect::<Vec<_>>(),
             [5994, 5985, 5976]
         );
         let ladder = entered(NOW);
@@ -499,7 +538,7 @@ mod tests {
     #[test]
     fn two_managed_ladders_reconcile_protection_and_the_unfilled_remainder() {
         let mut first = Managed::new(entered(NOW));
-        let first_ids = first.ladder.legs.clone().map(|leg| leg.id);
+        let first_ids: Vec<_> = first.ladder.legs.iter().map(|leg| leg.id.clone()).collect();
         dispatch_and_open(&mut first.ladder);
         first.ladder.legs[0].observe(Status::Partial, 10.0).unwrap();
         assert_eq!(first.decide(10.0, NOW + 1000).unwrap(), Decision::Protect);
@@ -549,7 +588,15 @@ mod tests {
         assert_eq!(first.decide(0.0, NOW + 6000).unwrap(), Decision::Closed);
 
         let mut second = Managed::new(entered(NOW + 7000));
-        assert_ne!(first_ids, second.ladder.legs.clone().map(|leg| leg.id));
+        assert_ne!(
+            first_ids,
+            second
+                .ladder
+                .legs
+                .iter()
+                .map(|leg| leg.id.clone())
+                .collect::<Vec<_>>()
+        );
         dispatch_and_open(&mut second.ladder);
         let size = second.ladder.legs[0].quantity;
         second.ladder.legs[0].observe(Status::Filled, size).unwrap();

@@ -8,15 +8,16 @@ use super::{
 use crate::paper::{
     CandlePage, Configuration, EntryZone, Review, LADDER_TARGET_FRAMES, VENUE_CLOCK_URL,
 };
+use crate::{EntryMode, Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::to_raw_value, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MOCK: bool = cfg!(feature = "live-first-sweep-mock");
 pub(super) const START_LABEL: &str = if MOCK {
-    "Start First Sweep mock"
+    "Start Jack mock"
 } else {
-    "Start LIVE First Sweep"
+    "Start Jack LIVE"
 };
 pub(super) const START: &str = "start_first_sweep";
 const CHECK_MANUAL: &str = "check_manual_close";
@@ -48,7 +49,7 @@ pub(super) struct Runner {
     #[serde(default)]
     history_read: Option<HistoryRead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    next_account: Option<crate::AccountSnapshot>,
+    next_assignment: Option<AssignmentDraft>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     switch_request_id: Option<String>,
 }
@@ -64,6 +65,12 @@ struct UnresolvedOrder {
     leg: Leg,
     kind: String,
     side: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AssignmentDraft {
+    settings: Settings,
+    account: crate::AccountSnapshot,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -129,13 +136,14 @@ enum Step {
     Leverage(Candidate, f64),
     Recheck(Candidate, crate::AccountSnapshot),
     Batch,
+    SingleEntry,
     Exact(Selector),
     Position,
     Protect(Selector),
     ConfirmProtection(Selector),
     Cancel(Selector),
     VerifyManual(i64, ManualCheck),
-    PrepareInstrument(String),
+    PrepareInstrument(Settings),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,9 +159,9 @@ struct Pending {
 pub(super) fn schedule() -> Value {
     json!({"version":2,"action":CYCLE,"interval_seconds":5,"cadence":"fixed","access":access(true),
     "description":if MOCK {
-        "First Sweep uses confirmed 4H zones and submits orders to the offline exchange mock."
+        "Jack uses the selected confirmed zone timeframe and submits orders to the offline exchange mock."
     } else {
-        "First Sweep uses confirmed 4H zones and manages orders on the connected BingX Futures account."
+        "Jack uses the selected confirmed zone timeframe and manages orders on the connected BingX Futures account."
     }})
 }
 
@@ -188,6 +196,30 @@ fn key(zone: &EntryZone) -> (i64, bool) {
     (zone.origin_ms, zone.buy)
 }
 
+fn timeframe_label(frame: &str) -> String {
+    if frame.ends_with('m') {
+        frame.into()
+    } else {
+        frame.to_ascii_uppercase()
+    }
+}
+
+fn mode_label(mode: EntryMode) -> &'static str {
+    match mode {
+        EntryMode::OneLimit => "One limit",
+        EntryMode::FirstSweep => "First Sweep (3 limits)",
+    }
+}
+
+pub(super) fn entry_fields(settings: &Settings, draft: bool) -> [Value; 2] {
+    [
+        json!({"id":"entry_mode", "label":if draft {"Draft entry mode"} else {"Entry mode"},
+            "type":"choice", "value":mode_label(settings.entry_mode), "source":{"action":"entry_modes"}}),
+        json!({"id":"zone_timeframe", "label":if draft {"Draft zone timeframe"} else {"Zone timeframe"},
+            "type":"choice", "value":settings.zone_timeframe, "source":{"action":"zone_timeframes"}}),
+    ]
+}
+
 impl Runner {
     fn new(c: &Checkpoint, generation: Option<&str>) -> R<Self> {
         let config = Configuration {
@@ -198,19 +230,29 @@ impl Runner {
         };
         let mut review = Review::new(config)?;
         review.enable_ladder_target_frames();
+        review.enable_ladder_frame(&c.engine.settings.zone_timeframe);
+        let frame = timeframe_label(&c.engine.settings.zone_timeframe);
+        let note = match c.engine.settings.entry_mode {
+            EntryMode::OneLimit => {
+                format!("Waiting for confirmed {frame} history and a zone for a resting limit.")
+            }
+            EntryMode::FirstSweep => {
+                format!("Waiting for confirmed {frame} history and a fresh outside quote.")
+            }
+        };
         Ok(Self {
             review,
             generation: generation.map(str::to_owned),
             watched: None,
             consumed: BTreeSet::new(),
             managed: None,
-            note: "Waiting for confirmed 4H history and a fresh outside quote.".into(),
+            note,
             last_closed: None,
             context_errors: BTreeMap::new(),
             context_retry_at: BTreeMap::new(),
             pending_id: None,
             history_read: None,
-            next_account: None,
+            next_assignment: None,
             switch_request_id: None,
         })
     }
@@ -224,16 +266,17 @@ impl Runner {
         })
     }
 
-    fn history(&mut self, clock: i64, symbol: &str, now: i64) -> R<Option<(Step, Value)>> {
+    fn history(&mut self, clock: i64, settings: &Settings, now: i64) -> R<Option<(Step, Value)>> {
         if self.history_read.is_none() {
             if self.review.needs_listing() {
                 self.history_read = Some(HistoryRead::Listing(clock));
             } else {
-                let entry_current = self.review.frame_is_current("4h", clock);
+                let entry_frame = [settings.zone_timeframe.as_str()];
+                let entry_current = self.review.frame_is_current(entry_frame[0], clock);
                 let frames = if entry_current {
                     LADDER_TARGET_FRAMES.as_slice()
                 } else {
-                    &["4h"]
+                    &entry_frame
                 };
                 for &frame in frames {
                     if self.review.frame_is_current(frame, clock)
@@ -256,10 +299,10 @@ impl Runner {
         Ok(self
             .history_read
             .as_ref()
-            .map(|read| (Step::History(clock), read.request(symbol, now))))
+            .map(|read| (Step::History(clock), read.request(&settings.symbol, now))))
     }
 
-    fn receive_history(&mut self, result: &Value, clock: i64) -> R<()> {
+    fn receive_history(&mut self, result: &Value, clock: i64, entry_frame: &str) -> R<()> {
         match self
             .history_read
             .take()
@@ -284,7 +327,7 @@ impl Runner {
                     self.review.merge_lane(lane, request_clock)?;
                     Ok(())
                 })();
-                if page.timeframe == "4h" {
+                if page.timeframe == entry_frame {
                     staged?;
                 } else if let Err(reason) = staged {
                     self.context_retry_at
@@ -299,17 +342,23 @@ impl Runner {
         Ok(())
     }
 
-    fn selected(&mut self, quote: Quote, clock: i64) -> R<Option<EntryZone>> {
-        if !self.review.frame_is_current("4h", clock) {
+    fn selected(&mut self, quote: Quote, clock: i64, settings: &Settings) -> R<Option<EntryZone>> {
+        quote.validate(clock)?;
+        let frame = timeframe_label(&settings.zone_timeframe);
+        let single = settings.entry_mode == EntryMode::OneLimit;
+        if !self
+            .review
+            .frame_is_current(&settings.zone_timeframe, clock)
+        {
             self.watched = None;
-            self.note = "Blocked · confirmed 4H history is not ready.".into();
+            self.note = format!("Blocked · confirmed {frame} history is not ready.");
             return Ok(None);
         }
-        let zones = self.review.entry_zones(clock);
+        let zones = self.review.entry_zones_for(&settings.zone_timeframe, clock);
         if self
             .watched
             .as_ref()
-            .is_some_and(|(zone, _)| !zones.contains(zone))
+            .is_some_and(|(zone, _)| !zones.contains(zone) || (single && !quote.outside(zone)))
         {
             self.watched = None;
         }
@@ -317,14 +366,7 @@ impl Runner {
             let reference = (quote.bid + quote.ask) / 2.0;
             self.watched = zones
                 .into_iter()
-                .filter(|zone| {
-                    !self.consumed.contains(&key(zone))
-                        && if zone.buy {
-                            zone.line < reference
-                        } else {
-                            reference < zone.line
-                        }
-                })
+                .filter(|zone| !self.consumed.contains(&key(zone)) && quote.outside(zone))
                 .min_by(|a, b| {
                     (a.line - reference)
                         .abs()
@@ -333,20 +375,31 @@ impl Runner {
                 .map(|zone| (zone, Crossing::default()));
         }
         let Some((zone, crossing)) = self.watched.as_mut() else {
-            self.note = "Waiting for an unused 4H zone outside the current quote.".into();
+            self.note = format!("Waiting for an unused {frame} zone beyond the current quote.");
             return Ok(None);
         };
-        if !crossing.observe(zone, quote, clock)? {
+        if single {
+            if self
+                .review
+                .ladder_target(zone.buy, (quote.bid + quote.ask) / 2.0, clock)
+                .is_none()
+            {
+                self.note =
+                    "Blocked · no eligible target in the ready 15m, 30m, 1H, 4H or 1D snapshots."
+                        .into();
+                return Ok(None);
+            }
+        } else if !crossing.observe(zone, quote, clock)? {
             self.note = if let Some(target) =
                 self.review
                     .ladder_target(zone.buy, (quote.bid + quote.ask) / 2.0, clock)
             {
                 format!(
-                    "Waiting for the first fresh crossing from outside the 4H line. {} target ready at {:.8}.",
+                    "Waiting for the first fresh crossing from outside the {frame} line. {} target ready at {:.8}.",
                     target.timeframe, target.price
                 )
             } else {
-                "Waiting for the first fresh crossing from outside the 4H line. Warming target history.".into()
+                format!("Waiting for the first fresh crossing from outside the {frame} line. Warming target history.")
             };
             return Ok(None);
         }
@@ -357,7 +410,7 @@ impl Runner {
 
     fn status(
         &self,
-        symbol: &str,
+        settings: &Settings,
         running: bool,
         limits: Option<&crate::AccountSnapshot>,
         manual_management: bool,
@@ -370,7 +423,8 @@ impl Runner {
         };
         let price_dp = limits.map_or(8, |account| account.price_precision as usize);
         let qty_dp = limits.map_or(8, |account| account.quantity_precision as usize);
-        let mut view = json!({"title":"Jack Ventura First Sweep","summary":format!("{symbol} · 4H First Sweep · {}", if MOCK { "Offline exchange mock" } else { "BingX LIVE" }),
+        let frame = timeframe_label(&settings.zone_timeframe);
+        let mut view = json!({"title":"Jack Ventura","summary":format!("{} · {frame} {} · {}", settings.symbol, mode_label(settings.entry_mode), if MOCK { "Offline exchange mock" } else { "BingX LIVE" }),
             "message":message,"details":"","details_title":"Orders and protection","fields":[],"actions":[],
             "rows":[],"columns":["Client order ID","Price","Quantity","Filled","Status"],"schedule":schedule()});
         if manual_management {
@@ -392,7 +446,7 @@ impl Runner {
         if let Some(run) = &self.managed {
             let (stop, target) = run.confirmed_coverage();
             view["details"] = json!(format!(
-                "4H line {:.8}, stop {:.8}, {} TP {:.8}. Confirmed stop coverage {} and TP coverage {}.",
+                "{frame} line {:.8}, stop {:.8}, {} TP {:.8}. Confirmed stop coverage {} and TP coverage {}.",
                 run.ladder.zone.line,run.ladder.stop,run.ladder.target.timeframe,
                 run.ladder.target.price,stop,target));
             view["rows"] = json!(run
@@ -423,38 +477,42 @@ impl Runner {
     }
 
     fn switch_action(&self) -> Option<String> {
-        let account = self.next_account.as_ref()?;
+        let next = self.next_assignment.as_ref()?;
         let confirmation = hash(&json!([
             self.generation,
-            account.symbol,
-            account.account_id
+            next.settings,
+            next.account.account_id
         ]));
         Some(format!("{START_SWITCH_PREFIX}{}", &confirmation[..24]))
     }
 
-    fn instrument_controls(&self, view: &mut Value, symbol: &str) {
-        let next = self.next_account.as_ref();
-        view["fields"] = json!([{
-            "id":"symbol", "label":"Next instrument", "type":"choice",
-            "value":next.map_or(symbol, |account| account.symbol.as_str()),
+    fn assignment_controls(&self, view: &mut Value, active: &Settings) {
+        let next = self.next_assignment.as_ref();
+        let displayed = next.map_or(active, |next| &next.settings);
+        let mut fields = vec![json!({
+            "id":"symbol", "label":"Draft instrument", "type":"choice",
+            "value":displayed.symbol,
             "source":{"action":"instruments", "access":super::market_access()}
-        }]);
+        })];
+        fields.extend(entry_fields(displayed, true));
+        view["fields"] = json!(fields);
         view["access"] = access(false);
         let actions = view["actions"].as_array_mut().unwrap();
-        actions.push(json!({"id":PREPARE_SWITCH,"label":"Review instrument change","host":"workspace.authorize"}));
-        if let (Some(account), Some(switch_action)) = (next, self.switch_action()) {
+        actions.push(json!({"id":PREPARE_SWITCH,"label":"Restart…","host":"workspace.authorize"}));
+        if let (Some(next), Some(switch_action)) = (next, self.switch_action()) {
             actions.retain(|action| action["id"] != START);
             actions.insert(
                 0,
                 json!({
-                    "id":switch_action, "label":format!("Start {}", account.symbol),
+                    "id":switch_action, "label":format!("Confirm Restart: {}", next.settings.symbol),
                     "host":"workspace.start", "settings":false
                 }),
             );
-            actions.push(json!({"id":CANCEL_SWITCH,"label":"Cancel instrument change","host":"workspace.authorize","settings":false}));
+            actions.push(json!({"id":CANCEL_SWITCH,"label":"Cancel Restart","host":"workspace.authorize","settings":false}));
             view["message"] = json!(format!(
-                "{}\nNext assignment: {}. Confirming Start ends Jack's authority for {}. Earlier limits, positions and exchange SL/TP remain under manual management.",
-                view["message"].as_str().unwrap(), account.symbol, symbol,
+                "{}\nNext assignment: {} · {} · {}. Confirming Restart ends Jack's current assignment for {}. Earlier limits, positions and exchange SL/TP remain under manual management.",
+                view["message"].as_str().unwrap(), next.settings.symbol, timeframe_label(&next.settings.zone_timeframe),
+                mode_label(next.settings.entry_mode), active.symbol,
             ));
         }
     }
@@ -501,7 +559,7 @@ impl Managed {
     }
 
     fn orders(&self) -> impl Iterator<Item = Selector> {
-        (0..3)
+        (0..self.ladder.legs.len())
             .map(Selector::Entry)
             .chain((0..self.protection.len()).flat_map(|i| [Selector::Stop(i), Selector::Take(i)]))
     }
@@ -585,9 +643,14 @@ impl Managed {
         Ok(fields)
     }
 
-    fn prepare_batch(&mut self, c: &Checkpoint, symbol: &str, now: i64) -> R<(Step, Value)> {
+    fn prepare_entries(&mut self, c: &Checkpoint, symbol: &str, now: i64) -> R<(Step, Value)> {
+        if self.ladder.legs.len() == 1 {
+            let fields = self.order_fields(Selector::Entry(0), symbol, c)?;
+            self.ladder.legs[0].begin_dispatch()?;
+            return Ok((Step::SingleEntry, io(ORDER, "POST", &fields, true, now)));
+        }
         let mut orders = Vec::new();
-        for i in 0..3 {
+        for i in 0..self.ladder.legs.len() {
             let fields = self.order_fields(Selector::Entry(i), symbol, c)?;
             orders.push(json!(fields.into_iter().collect::<BTreeMap<_, _>>()));
         }
@@ -611,7 +674,7 @@ impl Managed {
         let Ok(raw) = response(result) else {
             return Ok(());
         };
-        for i in 0..3 {
+        for i in 0..self.ladder.legs.len() {
             let selector = Selector::Entry(i);
             let id = self.leg(selector).id.clone();
             let reported_named = |row: &&Value| row["clientOrderId"] == id;
@@ -972,15 +1035,15 @@ fn receive(
     let read = |step, path| Some((step, io(path, "GET", &symbol_field, true, now)));
     match step {
         Step::VerifyManual(started, step) => verify_manual(runner, c, started, step, result, now),
-        Step::PrepareInstrument(next_symbol) => {
+        Step::PrepareInstrument(settings) => {
             let raw = response(result)?;
-            let row = super::contract_row(&raw, &next_symbol)?;
+            let row = super::contract_row(&raw, &settings.symbol)?;
             let mut account = c
                 .engine
                 .account
                 .clone()
                 .ok_or("The account is no longer connected")?;
-            account.symbol = next_symbol;
+            account.symbol.clone_from(&settings.symbol);
             account.price_precision = super::contract_precision(&row["pricePrecision"])?;
             account.quantity_precision = super::contract_precision(&row["quantityPrecision"])?;
             account.min_quantity = number(&row["tradeMinQuantity"])?;
@@ -988,7 +1051,7 @@ fn receive(
             // Balance, leverage and account identity are re-read for this
             // contract before a new crossing can submit orders.
             account.validate()?;
-            runner.next_account = Some(account);
+            runner.next_assignment = Some(AssignmentDraft { settings, account });
             Ok(None)
         }
         Step::Clock => {
@@ -1012,7 +1075,7 @@ fn receive(
                 runner.watched = None;
                 return Ok(None);
             }
-            if let Some(zone) = runner.selected(quote, now.max(clock))? {
+            if let Some(zone) = runner.selected(quote, now.max(clock), &c.engine.settings)? {
                 let Some(target) = runner.review.ladder_target(
                     zone.buy,
                     (quote.bid + quote.ask) / 2.0,
@@ -1032,7 +1095,7 @@ fn receive(
             }
             // The host schedules or polls this request without awaiting the
             // transport. Only this serial cycle may apply a completed page.
-            runner.history(clock, symbol, now)
+            runner.history(clock, &c.engine.settings, now)
         }
         Step::ManagedBook => {
             // Protection reconciliation still runs if the public quote fails.
@@ -1046,10 +1109,10 @@ fn receive(
             if result["outcome"] == "pending" {
                 return Ok(None);
             }
-            runner.receive_history(result, clock)?;
+            runner.receive_history(result, clock, &c.engine.settings.zone_timeframe)?;
             // One completed page frees the slot. Start the next read now and
             // yield again so the next quote never waits for candle transport.
-            runner.history(clock, symbol, now)
+            runner.history(clock, &c.engine.settings, now)
         }
         Step::CheckPosition(quote) => {
             let positions = scoped_positions(&response(result)?, symbol)?;
@@ -1169,8 +1232,28 @@ fn receive(
             )?;
             runner.managed = Some(Managed::new(ladder));
             let run = runner.managed.as_mut().unwrap();
-            runner.note = "Three GTC limits dispatched · waiting for each exchange receipt.".into();
-            run.prepare_batch(c, symbol, now).map(Some)
+            runner.note = if run.ladder.legs.len() == 1 {
+                "One resting GTC limit dispatched · waiting for the exchange receipt."
+            } else {
+                "Three GTC limits dispatched · waiting for each exchange receipt."
+            }
+            .into();
+            run.prepare_entries(c, symbol, now).map(Some)
+        }
+        Step::SingleEntry => {
+            let run = runner.managed.as_mut().ok_or("Missing dispatched limit")?;
+            let selector = Selector::Entry(0);
+            if !run.has_leg(selector) || run.ladder.legs.len() != 1 {
+                return Err("The receipt does not match a single entry".into());
+            }
+            if result["outcome"] == "not_dispatched" {
+                run.leg_mut(selector).observe(Status::Rejected, 0.0)?;
+            } else if let Ok(raw) = response(result) {
+                let row = raw.get("order").unwrap_or(&raw);
+                // A failed receipt is reconciled by the exact client ID.
+                let _ = run.observe_exact(selector, symbol, row);
+            }
+            Ok(Some(run.read_exact(None, symbol, now)))
         }
         Step::Batch => {
             let run = runner.managed.as_mut().ok_or("Missing dispatched ladder")?;
@@ -1305,14 +1388,14 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 .first_sweep
                 .as_ref()
                 .filter(|runner| runner.switch_action().as_deref() == Some(action))
-                .and_then(|runner| runner.next_account.as_ref())
+                .and_then(|runner| runner.next_assignment.as_ref())
                 .filter(|target| {
-                    target.symbol != previous_settings.symbol
-                        && target.account_id == account.account_id
+                    target.settings.symbol == target.account.symbol
+                        && target.account.account_id == account.account_id
                 })
-                .ok_or("Review the next instrument before changing the assignment")?;
-            next.symbol = target.symbol.clone();
-            Some(target.clone())
+                .ok_or("Review the next assignment before restarting Jack")?;
+            next = target.settings.clone();
+            Some(target.account.clone())
         } else if let Some(configured) = &input.settings {
             next = serde_json::from_value(configured.clone())
                 .map_err(|_| "Invalid First Sweep settings")?;
@@ -1345,6 +1428,9 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         let mut runner = Runner::new(&c, generation)?;
         if let Some(review) = review {
             runner.review = review;
+            runner
+                .review
+                .enable_ladder_frame(&c.engine.settings.zone_timeframe);
         }
         c.first_sweep = Some(runner);
         c.new_entries = !c.blocked_symbols.contains(&c.engine.settings.symbol);
@@ -1353,6 +1439,18 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         .first_sweep
         .take()
         .ok_or("First Sweep has not been started")?;
+    let expected_legs = if c.engine.settings.entry_mode == EntryMode::OneLimit {
+        1
+    } else {
+        3
+    };
+    if runner
+        .managed
+        .as_ref()
+        .is_some_and(|run| run.ladder.legs.len() != expected_legs)
+    {
+        return Err("The saved order count differs from the active entry mode".into());
+    }
     let mut managed_book_at = None;
     let mut settling_switch = false;
     let can_prepare = (active || execution["enabled"] == true)
@@ -1363,29 +1461,30 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         _ if switching => None,
         PREPARE_SWITCH => {
             if !can_prepare {
-                return Err(
-                    "Wait for the current runner to reconnect before changing instrument".into(),
-                );
+                return Err("Wait for the current runner to reconnect before Restart".into());
             }
-            let symbol = input
+            let updates = input
                 .settings
                 .as_ref()
-                .and_then(|s| s["symbol"].as_str())
-                .ok_or("Choose the next instrument first")?;
-            if symbol == c.engine.settings.symbol {
-                return Err("Choose an instrument different from the current assignment".into());
+                .ok_or("Choose the next assignment first")?;
+            let mut configured = json!(c.engine.settings);
+            for key in ["symbol", "entry_mode", "zone_timeframe"] {
+                if let Some(value) = updates.get(key) {
+                    configured[key] = value.clone();
+                }
             }
-            let mut next = c.engine.settings.clone();
-            next.symbol = symbol.into();
+            let next: Settings = serde_json::from_value(configured)
+                .map_err(|_| "Invalid instrument, mode or zone timeframe")?;
             next.validate()?;
-            runner.next_account = None;
+            let contract = [("symbol", next.symbol.clone())];
+            runner.next_assignment = None;
             Some((
-                Step::PrepareInstrument(symbol.into()),
-                io(CONTRACT, "GET", &[("symbol", symbol.into())], false, now),
+                Step::PrepareInstrument(next),
+                io(CONTRACT, "GET", &contract, false, now),
             ))
         }
         CANCEL_SWITCH => {
-            runner.next_account = None;
+            runner.next_assignment = None;
             runner.switch_request_id = None;
             None
         }
@@ -1510,7 +1609,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 Ok(None) if managed_book_at.is_some() => {
                     let clock = managed_book_at.take().unwrap();
                     // Apply or start background reads only after order checks.
-                    runner.history(clock, &c.engine.settings.symbol, now)?
+                    runner.history(clock, &c.engine.settings, now)?
                 }
                 Ok(request) => request,
                 Err(reason) if settling_switch => return Err(reason),
@@ -1557,14 +1656,14 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     let manual_management = c.blocked_symbols.contains(symbol)
         || (action == "open" && previous_runner && runner.has_open_authority());
     let mut view = runner.status(
-        symbol,
+        &c.engine.settings,
         active,
         c.engine.account.as_ref(),
         manual_management,
         c.new_entries,
     );
     if can_prepare {
-        runner.instrument_controls(&mut view, symbol);
+        runner.assignment_controls(&mut view, &c.engine.settings);
     }
     if !c.first_sweep_manual.is_empty()
         && c.first_sweep_manual
@@ -1635,7 +1734,7 @@ fn bind_generation(c: &mut Checkpoint, runner: &mut Runner, generation: &str) ->
     runner.managed = None;
     runner.watched = None;
     runner.history_read = None;
-    runner.next_account = None;
+    runner.next_assignment = None;
     runner.switch_request_id = None;
     c.assignment_revision = c
         .assignment_revision

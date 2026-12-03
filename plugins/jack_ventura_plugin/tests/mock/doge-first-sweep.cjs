@@ -65,17 +65,17 @@ function cycle(venue, output, execution) {
   return drain(venue, invoke('first_sweep_cycle',output,venue.now,execution),execution);
 }
 
-function init(venue) {
+function init(venue, proposed = settings) {
   let output = invoke('open',null,venue.now);
-  output = drain(venue,invoke('connect',output,venue.now,{}, {settings}),{}).output;
-  assert.equal(output.state.engine.account.symbol,symbol,JSON.stringify(output.view));
+  output = drain(venue,invoke('connect',output,venue.now,{}, {settings:proposed}),{}).output;
+  assert.equal(output.state.engine.account.symbol,proposed.symbol,JSON.stringify(output.view));
   const schedule = output.view.schedule;
   assert.equal(schedule.interval_seconds,5);
   assert(schedule.access.network.every(rule=>rule.origin===origin));
   if (liveWire) assert(!output.view.fields.some(field=>field.id==='timeframes'));
   assert(output.view.actions.some(action => action.id === 'start_first_sweep'));
   const execution = {running:true,runner_generation:gen,scope:schedule};
-  output = invoke('start_first_sweep',output,venue.now,{...execution,preparing_start:true},{settings});
+  output = invoke('start_first_sweep',output,venue.now,{...execution,preparing_start:true},{settings:proposed});
   return {output,execution};
 }
 
@@ -407,6 +407,108 @@ assert.equal(switchFrom.calls.filter(c=>c.method==='DELETE').length,0);
   assert.deepEqual(Array.from(productSwitch.orders),allOrders);
   assert.equal(productSwitch.batches.length,2);
   console.log('PASS: owner-approved instrument change preserves prior orders and arms exactly one fresh ladder on the new contract');
+}
+
+{
+  const dual = new Venue();
+  dual.dailyEntry = true;
+  const singleSettings = {...settings, symbol:'ETH-USDT', entry_mode:'One limit', zone_timeframe:'4h'};
+  const firstAssignment = init(dual, singleSettings);
+  const initialQuote = dual.ask;
+  const resting = waitUntil(dual,firstAssignment.output,firstAssignment.execution,
+    out=>out.state.first_sweep.managed?.ladder.legs[0].status==='Open');
+  const prior = resting.state.first_sweep.managed.ladder;
+  assert.equal(prior.legs.length,1);
+  assert.equal(dual.singleLimits.length,1);
+  assert.equal(dual.batches.length,0);
+  assert(initialQuote > prior.zone.line && prior.legs[0].price < prior.zone.line);
+  const earlier = structuredClone(dual.orders.get(dual.singleLimits[0]));
+  const prepareDescription = resting.view.actions.find(action=>action.label==='Restart…');
+  const draft = {symbol, entry_mode:'First Sweep (3 limits)', zone_timeframe:'1d'};
+  const prepared = drain(dual,invoke(prepareDescription.id,resting,dual.now,firstAssignment.execution,
+    {settings:draft}),firstAssignment.execution).output;
+  assert.equal(prepared.state.engine.settings.symbol,'ETH-USDT');
+  assert.equal(prepared.state.engine.settings.zone_timeframe,'4h');
+  assert.deepEqual(dual.orders.get(earlier.clientOrderId),earlier);
+  const next = {...firstAssignment.execution,runner_generation:'a1'.repeat(32)};
+  const restart = prepared.view.actions.find(action=>action.label==='Confirm Restart: DOGE-USDT');
+  let runningDaily = invoke(restart.id,prepared,dual.now,{...next,preparing_start:true});
+  assert.deepEqual(runningDaily.requests,[]);
+  assert.match(runningDaily.view.summary,/DOGE-USDT · 1D First Sweep/);
+  assert.deepEqual(runningDaily.state.blocked_symbols,['ETH-USDT']);
+  const firstDailyCall = dual.calls.length;
+  dual.backgroundSlot = null;
+  for (let i=0; i<40 && !runningDaily.state.first_sweep.note.includes('15m target ready'); i++) {
+    runningDaily = cycle(dual,runningDaily,next).output;
+  }
+  const dailyLine = runningDaily.state.first_sweep.watched[0].line;
+  assert.equal(dailyLine,0.0588);
+  const historyCalls = dual.calls.slice(firstDailyCall).filter(call=>call.interval);
+  assert.equal(historyCalls[0].interval,'1d');
+  const day = 24 * 3600000;
+  assert.equal(runningDaily.state.first_sweep.review.frames['1d'].calculation.last_open,
+    Math.floor(dual.now/day)*day-day);
+  dual.bid=0.05996;
+  dual.ask=0.05998;
+  runningDaily = cycle(dual,runningDaily,next).output;
+  assert.equal(dual.batches.length,0,'The 4H crossing must not activate a daily assignment');
+  assert.equal(runningDaily.state.first_sweep.watched[0].line,dailyLine);
+  let dailyBuy = cross(dual,runningDaily,next,true,1).output;
+  const entry = dailyBuy.state.first_sweep.managed.ladder.legs[0];
+  dual.fill(entry.id,30);
+  dailyBuy = waitUntil(dual,dailyBuy,next,out=>out.state.first_sweep.managed.protection.length===1);
+  const stop = dailyBuy.state.first_sweep.managed.protection[0].stop;
+  assert.equal(stop.quantity,30);
+  dual.fill(stop.exchange_id,30);
+  let nextCross = waitUntil(dual,dailyBuy,next,out=>out.state.first_sweep.managed===null);
+  assert.match(nextCross.state.first_sweep.last_closed,/closed · SL/);
+  dual.bid=0.06400;
+  dual.ask=0.06402;
+  nextCross = waitUntil(dual,nextCross,next,out=>out.state.first_sweep.watched?.[0]?.buy===false);
+  let dailySell = cross(dual,nextCross,next,false,2).output;
+  const sellLeg = dailySell.state.first_sweep.managed.ladder.legs[0];
+  dual.fill(sellLeg.id,sellLeg.quantity);
+  dailySell = waitUntil(dual,dailySell,next,out=>out.state.first_sweep.managed.protection.length===1);
+  const take = dailySell.state.first_sweep.managed.protection[0].take;
+  dual.fill(take.exchange_id,sellLeg.quantity);
+  const finished = waitUntil(dual,dailySell,next,out=>out.state.first_sweep.managed===null);
+  assert.match(finished.state.first_sweep.last_closed,/closed · TP/);
+  assert.equal(finished.state.first_sweep.generation,next.runner_generation);
+  assert.equal(dual.openQuantity,0);
+  assert(![...dual.orders.values()].some(row=>row.symbol===symbol && ['NEW','PARTIALLYFILLED'].includes(row.status)));
+  assert.deepEqual(dual.orders.get(earlier.clientOrderId),earlier);
+  console.log('PASS: One limit 4H rested before crossing; 1D First Sweep ignored the 4H line and completed both DOGE ladders after one Restart');
+}
+
+{
+  const sameSymbol = new Venue();
+  const initial = init(sameSymbol, {...settings, entry_mode:'One limit', zone_timeframe:'4h'});
+  const resting = waitUntil(sameSymbol,initial.output,initial.execution,
+    out=>out.state.first_sweep.managed?.ladder.legs[0].status==='Open');
+  const id = sameSymbol.singleLimits[0];
+  const retained = structuredClone(sameSymbol.orders.get(id));
+  const prepared = drain(sameSymbol,invoke('prepare_first_sweep_instrument',resting,sameSymbol.now,initial.execution,
+    {settings:{symbol, entry_mode:'First Sweep (3 limits)', zone_timeframe:'1d'}}),initial.execution).output;
+  const execution = {...initial.execution, runner_generation:'a2'.repeat(32), enabled:true};
+  const restart = prepared.view.actions.find(action=>action.label==='Confirm Restart: DOGE-USDT');
+  const blocked = invoke(restart.id,prepared,sameSymbol.now,{...execution,preparing_start:true});
+  assert.equal(blocked.state.engine.settings.zone_timeframe,'1d');
+  assert.equal(blocked.state.new_entries,false);
+  assert.deepEqual(blocked.state.blocked_symbols,[symbol]);
+  const check = state=>drain(sameSymbol,invoke('check_manual_close',state,sameSymbol.now,execution),execution);
+  const stillOpen = check(blocked);
+  assert(stillOpen.calls.every(call=>call.method==='GET'));
+  assert.deepEqual(sameSymbol.orders.get(id),retained);
+  assert.deepEqual(stillOpen.output.state.blocked_symbols,[symbol]);
+  sameSymbol.orders.get(id).status='CANCELLED'; // The mock owner cancels it.
+  const cleared = check(stillOpen.output);
+  assert(cleared.calls.every(call=>call.method==='GET'));
+  assert.deepEqual(cleared.output.state.blocked_symbols,[]);
+  assert.equal(cleared.output.state.new_entries,false);
+  assert(cleared.output.view.actions.some(action=>action.id==='start_first_sweep'));
+  assert.equal(sameSymbol.singleLimits.length,1);
+  assert.equal(sameSymbol.batches.length,0);
+  console.log('PASS: changing mode and timeframe on the same contract requires a fresh read-only manual clearance before Start');
 }
 
 const race = new Venue();
