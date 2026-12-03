@@ -52,7 +52,7 @@ fn all_timeframes() -> String {
 }
 
 fn is_all_timeframes(value: &String) -> bool {
-    value == "all"
+    !SWEEP_EXECUTION && value == "all"
 }
 
 fn default_entry_margin() -> f64 {
@@ -2892,11 +2892,17 @@ mod tests {
 
     #[test]
     fn timeframe_scope_defaults_to_existing_settings_and_rejects_unknown_modes() {
-        let old = serde_json::to_value(settings()).unwrap();
-        assert!(old.get("timeframes").is_none());
-        let restored: Settings = serde_json::from_value(old.clone()).unwrap();
-        assert_eq!(restored.timeframes, "all");
-        assert_eq!(serde_json::to_value(restored).unwrap(), old);
+        let explicit_all = serde_json::to_value(settings()).unwrap();
+        let explicit_restored: Settings = serde_json::from_value(explicit_all.clone()).unwrap();
+        assert_eq!(explicit_restored.timeframes, "all");
+
+        let mut old = explicit_all;
+        old.as_object_mut().unwrap().remove("timeframes");
+        let restored: Settings = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            restored.timeframes,
+            if SWEEP_EXECUTION { "15m" } else { "all" }
+        );
         let mut invalid = settings();
         invalid.timeframes = "2m".into();
         assert!(invalid.validate().is_err());
@@ -3465,6 +3471,7 @@ mod tests {
     fn settings() -> Settings {
         Settings {
             detection_length: 3,
+            timeframes: "all".into(),
             ..Settings::default()
         }
     }
@@ -3472,7 +3479,7 @@ mod tests {
     fn account() -> AccountSnapshot {
         AccountSnapshot {
             symbol: "BTC-USDT".into(),
-            endpoint: "LIVE".into(),
+            endpoint: ENVIRONMENT.into(),
             account_id: "a".repeat(64),
             account_label: "BingX LIVE / account ending 1234".into(),
             available_margin: 30.0,
@@ -5739,7 +5746,7 @@ mod tests {
     fn inspect_requests_only_selected_symbol_and_six_timeframes() {
         let raw = json!({"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
             "action":"inspect","state":null,"observed_at_ms":100_000_000,
-            "settings":{"symbol":"XRP-USDT","detection_length":7,"margin":6.9}});
+            "settings":{"symbol":"XRP-USDT","detection_length":7,"margin":6.9,"timeframes":"all"}});
         let first = evaluate_engine_json(&serde_json::to_vec(&raw).unwrap());
         assert_eq!(
             first,
@@ -5828,7 +5835,10 @@ mod tests {
     fn changed_symbol_discards_old_lines_and_partial_data_is_not_a_candidate() {
         let initial = invoke(
             "market",
-            Value::Null,
+            json!(State::new(Settings {
+                timeframes: "all".into(),
+                ..Settings::default()
+            })),
             json!({"symbol":"BTC-USDT","timeframe":"5m","candles":repeated_swings(),"current_price":100.}),
         );
         let initial = invoke("present", initial["result"]["state"].clone(), Value::Null);
@@ -5842,7 +5852,7 @@ mod tests {
             .contains("Entry candidate"));
         let raw = json!({"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
             "action":"inspect","state":initial["result"]["state"],"observed_at_ms":100_000_000,
-            "settings":{"symbol":"XRP-USDT","detection_length":7,"margin":6.9}});
+            "settings":{"symbol":"XRP-USDT","detection_length":7,"margin":6.9,"timeframes":"all"}});
         let out: Value =
             serde_json::from_slice(&evaluate_engine_json(&serde_json::to_vec(&raw).unwrap()))
                 .unwrap();
@@ -5924,7 +5934,11 @@ mod tests {
             ))
             .unwrap()
         };
-        let initial = inspect(Value::Null, &bars, true);
+        let empty = json!(State::new(Settings {
+            timeframes: "all".into(),
+            ..Settings::default()
+        }));
+        let initial = inspect(empty.clone(), &bars, true);
         assert_eq!(initial["status"], "executed", "{initial}");
         let mut saved: State = serde_json::from_value(initial["result"]["state"].clone()).unwrap();
         let frame = &mut saved.frames[0];
@@ -5969,8 +5983,7 @@ mod tests {
         assert!(actual.frames[0].rebuild_levels.is_none());
         assert_eq!(actual.frames[0].checked_at_ms, Some(now));
         let fresh: State =
-            serde_json::from_value(inspect(Value::Null, &bars, true)["result"]["state"].clone())
-                .unwrap();
+            serde_json::from_value(inspect(empty, &bars, true)["result"]["state"].clone()).unwrap();
         assert_eq!(actual.frames[0].atr, fresh.frames[0].atr);
         assert_eq!(actual.frames[0].bars, fresh.frames[0].bars);
         assert_eq!(

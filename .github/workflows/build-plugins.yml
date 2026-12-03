@@ -91,9 +91,29 @@ jobs:
           python3 scripts/validate_plugins.py
           cargo fmt --all -- --check
           cargo test --workspace --locked
-          cargo test --locked -p hivra_jack_ventura_plugin --features live-sweep timeframe_chooser
-          cargo test --locked -p hivra_jack_ventura_plugin --features live-sweep live_sweep_bracket
+          cargo test --locked -p hivra_jack_ventura_plugin --features live-sweep
+          cargo test --locked -p hivra_jack_ventura_plugin --features live-first-sweep
+          cargo test --locked -p hivra_jack_ventura_plugin --features live-first-sweep-mock
           python3 scripts/validate_catalog.py --self-test --dist-dir dist/candidate-a --allow-unbound-artifacts
+
+      - name: Exercise the First Sweep release WASM against the isolated exchange fixture
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/jack-candidate"
+          scripts/build_plugin_zip.sh jack_ventura_plugin --first-sweep
+          JACK_LIVE_WIRE=1 node plugins/jack_ventura_plugin/tests/mock/doge-first-sweep.cjs \
+            "$CARGO_TARGET_DIR/first-sweep/wasm32-unknown-unknown/release/hivra_jack_ventura_plugin.wasm" \
+            "$RUNNER_TEMP/jack-first-sweep-evidence.jsonl"
+
+      - name: Retain the verified First Sweep package
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: jack-first-sweep-candidate
+          path: |
+            dist/plugins/jack_ventura_plugin-*-first-sweep.*.zip
+            ${{ runner.temp }}/jack-first-sweep-evidence.jsonl
+          if-no-files-found: error
 
       - name: Require catalog binding for release tag
         if: startsWith(github.ref, 'refs/tags/')

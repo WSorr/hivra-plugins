@@ -3112,6 +3112,21 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "live-first-sweep-mock")]
+    #[test]
+    fn offline_package_rejects_the_live_observation_action() {
+        let out = invoke(
+            "observe",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            100_000_000,
+        );
+        assert_eq!(out["status"], "rejected");
+        assert!(out["result"].is_null());
+        assert_eq!(ORIGIN, "https://bingx-mock.invalid");
+    }
+
     #[test]
     fn doge_reclaim_size_is_capped_by_the_structural_stop() {
         let now = 1_796_190_321_000;
@@ -3369,6 +3384,7 @@ mod tests {
         assert_eq!(late["status"], "rejected");
     }
 
+    #[cfg(not(feature = "live-first-sweep-mock"))]
     #[test]
     fn observation_preserves_previous_order_evidence_without_adoption_or_dispatch() {
         let mut checkpoint = managed("partial", 0.5);
@@ -3814,6 +3830,7 @@ mod tests {
             let start = 1_800_000_000_000_i64;
             let mut now = start + 360_000;
             let mut c = Checkpoint::default();
+            c.engine.settings.timeframes = "all".into();
             let mut w = Work::default();
             let settings = json!(c.engine.settings);
             engine(&mut c, &mut w, "inspect", None, Some(settings), start).unwrap();
@@ -4179,12 +4196,14 @@ mod tests {
         switched.engine.select_instrument(settings).unwrap();
         cases.push(("account symbol recovery".into(), switched));
         for (case, c) in cases {
-            let expected = [
+            let mut expected = vec![
                 ("symbol", json!(c.engine.settings.symbol)),
-                ("timeframes", json!(c.engine.settings.timeframes)),
                 ("entry_margin", json!(c.engine.settings.entry_margin)),
                 ("stop_percent", json!(c.engine.settings.stop_percent)),
             ];
+            if !cfg!(feature = "live-first-sweep") {
+                expected.push(("timeframes", json!(c.engine.settings.timeframes)));
+            }
             let saved = serde_json::to_value(c).unwrap();
             let out = invoke(
                 "open",
@@ -4217,6 +4236,9 @@ mod tests {
         }
     }
 
+    // The historical Start accepted a 1m configuration and could switch
+    // instruments without fresh account evidence.
+    #[cfg(not(feature = "live-sweep"))]
     #[test]
     fn explicit_start_replaces_open_partial_filled_and_unknown_assignments_without_effects() {
         for (status, filled) in [
@@ -4373,14 +4395,27 @@ mod tests {
             serde_json::from_slice(&evaluate_json(&serde_json::to_vec(request).unwrap())).unwrap()
         };
         let mut start = request.clone();
-        start["action"] = json!("start");
+        start["action"] = json!(if cfg!(feature = "live-first-sweep") {
+            "start_first_sweep"
+        } else {
+            "start"
+        });
+        if SWEEP_EXECUTION {
+            let mut settings = checkpoint.engine.settings.clone();
+            settings.timeframes = "5m".into();
+            start["settings"] = json!(settings);
+        }
         start["execution"] = json!({
             "running":true,"runner_generation":generation,"preparing_start":true
         });
         let started = evaluate(&start);
         assert_eq!(started["status"], "executed", "{started}");
         let new_assignment = &started["result"]["state"];
-        assert_eq!(new_assignment["runner_generation"], generation);
+        if cfg!(feature = "live-first-sweep") {
+            assert_eq!(new_assignment["first_sweep"]["generation"], generation);
+        } else {
+            assert_eq!(new_assignment["runner_generation"], generation);
+        }
         assert_eq!(new_assignment["assignment_revision"], 2);
         assert!(new_assignment["engine"]["entry"].is_null());
         assert_eq!(new_assignment["manual_orders"][0]["order_id"], "123");
@@ -4405,6 +4440,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "live-sweep"))]
     #[test]
     fn explicit_start_does_not_reactivate_a_previous_instrument_assignment() {
         let mut c = managed("open", 0.0);
@@ -4428,9 +4464,45 @@ mod tests {
         assert!(out["result"]["requests"].as_array().unwrap().is_empty());
     }
 
+    #[cfg(feature = "live-first-sweep")]
+    #[test]
+    fn first_sweep_upgrade_preserves_unknown_legacy_delivery() {
+        let c = managed("unknown", 0.0);
+        let generation = "a".repeat(64);
+        let mut start = json!({
+            "api_version":2, "schema_version":1, "plugin_id":PLUGIN_ID,
+            "host_method":"workspace", "action":first_sweep_runner::START,
+            "state":c, "observed_at_ms":100_000_001,
+            "execution":{"preparing_start":true, "runner_generation":generation},
+        });
+        let call = |input: &Value| -> Value {
+            serde_json::from_slice(&evaluate_json(&serde_json::to_vec(input).unwrap())).unwrap()
+        };
+        let accepted = call(&start);
+        assert_eq!(accepted["status"], "executed", "{accepted}");
+        let next = &accepted["result"]["state"];
+        assert!(next["engine"]["entry"].is_null());
+        assert_eq!(next["blocked_symbols"], json!(["BTC-USDT"]));
+        assert_eq!(next["manual_orders"][0]["client_id"], "b".repeat(40));
+        assert_eq!(next["manual_orders"][0]["delivery_unknown"], true);
+        assert_eq!(accepted["result"]["requests"], json!([]));
+
+        let mut wrong_account = c.engine.settings.clone();
+        wrong_account.symbol = "MNT-USDT".into();
+        start["settings"] = json!(wrong_account);
+        let rejected = call(&start);
+        assert_eq!(rejected["status"], "rejected", "{rejected}");
+        assert!(rejected["result"].is_null());
+    }
+
     #[test]
     fn public_trading_uses_one_start_stop_workflow_and_keeps_manual_commands_private() {
         let now = 100_000_001;
+        let start = if cfg!(feature = "live-first-sweep") {
+            "start_first_sweep"
+        } else {
+            "start"
+        };
         let mut c = managed("open", 0.0);
         let saved = serde_json::to_value(&c).unwrap();
         let view = presentation(
@@ -4448,7 +4520,7 @@ mod tests {
             .iter()
             .map(|a| a["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["start", "stop", "refresh_order", "list_orders"]);
+        assert_eq!(ids, [start, "stop", "refresh_order", "list_orders"]);
         assert_eq!(view["actions"][0]["host"], "workspace.start");
         assert_eq!(view["actions"][1]["settings"], false);
         assert_eq!(serde_json::to_value(&c).unwrap(), saved);
@@ -4469,7 +4541,7 @@ mod tests {
             Value::Null,
             now + 1,
         );
-        assert_eq!(reopened["result"]["view"]["actions"][0]["id"], "start");
+        assert_eq!(reopened["result"]["view"]["actions"][0]["id"], start);
         assert_eq!(
             reopened["result"]["view"]["actions"][0]["host"],
             "workspace.start"
@@ -4520,7 +4592,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .find(|action| action["id"] == "inspect");
-            if running {
+            if running || SWEEP_EXECUTION {
                 assert!(preview.is_none());
             } else {
                 let preview = preview.unwrap();
@@ -4534,7 +4606,7 @@ mod tests {
             });
             let result: Value =
                 serde_json::from_slice(&evaluate_json(&serde_json::to_vec(&raw).unwrap())).unwrap();
-            if running {
+            if running || SWEEP_EXECUTION {
                 assert_eq!(result["status"], "rejected", "{result}");
                 assert!(result["result"].is_null());
             } else {
@@ -4691,7 +4763,7 @@ mod tests {
             );
             assert_eq!(reopened["status"], "executed");
             let receipt = &reopened["result"]["state"]["engine"]["entry"]["evidence"];
-            if dispatched {
+            if dispatched || SWEEP_EXECUTION {
                 assert!(receipt.is_null());
             } else {
                 assert_eq!(receipt["status"], "not_sent");
@@ -4713,6 +4785,11 @@ mod tests {
             job: Some(json!({"kind":"entry.dispatch","plan":plan,"hedge":false,"checked_at":now})),
             ..Work::default()
         };
+        if SWEEP_EXECUTION {
+            assert!(request_for(&mut c, &mut w, now).is_err());
+            assert!(c.intents.is_empty());
+            return;
+        }
         let send = request_for(&mut c, &mut w, now).unwrap().unwrap();
         assert_eq!(send["method"], "POST");
         assert!(send["url"].as_str().unwrap().contains("stopLoss="));
@@ -4759,6 +4836,11 @@ mod tests {
             ),
             ..Work::default()
         };
+        if SWEEP_EXECUTION {
+            assert!(request_for(&mut c, &mut w, now).is_err());
+            assert!(c.intents.is_empty());
+            return;
+        }
         request_for(&mut c, &mut w, now).unwrap();
         receive(&mut c, &mut w, &json!({"outcome":"not_dispatched"}), now).unwrap();
         assert!(c.intents.is_empty());
