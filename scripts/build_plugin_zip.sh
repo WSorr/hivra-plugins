@@ -5,13 +5,13 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLUGIN_NAME="${1:-}"
 
 if [[ -z "$PLUGIN_NAME" ]]; then
-  echo "usage: $0 <plugin_dir_name> [--paper]"
+  echo "usage: $0 <plugin_dir_name> [--paper|--first-sweep]"
   exit 1
 fi
 
 PLUGIN_DIR="$ROOT_DIR/plugins/$PLUGIN_NAME"
 MANIFEST_PATH="$PLUGIN_DIR/manifest.json"
-TARGET_DIR="$ROOT_DIR/target"
+TARGET_DIR="${CARGO_TARGET_DIR:-"$ROOT_DIR/target"}"
 FEATURE_ARGS=()
 ARCHIVE_NAME="$PLUGIN_NAME"
 if [[ "${2:-}" == "--paper" && "$PLUGIN_NAME" == "jack_ventura_plugin" && $# -eq 2 ]]; then
@@ -19,8 +19,12 @@ if [[ "${2:-}" == "--paper" && "$PLUGIN_NAME" == "jack_ventura_plugin" && $# -eq
   TARGET_DIR="$TARGET_DIR/paper-workspace"
   FEATURE_ARGS=(--features paper-workspace)
   ARCHIVE_NAME="jack_ventura_paper"
+elif [[ "${2:-}" == "--first-sweep" && "$PLUGIN_NAME" == "jack_ventura_plugin" && $# -eq 2 ]]; then
+  MANIFEST_PATH="$PLUGIN_DIR/manifest.first-sweep-live.json"
+  TARGET_DIR="$TARGET_DIR/first-sweep"
+  FEATURE_ARGS=(--features live-first-sweep)
 elif [[ $# -ne 1 ]]; then
-  echo "usage: $0 <plugin_dir_name> [--paper]"
+  echo "usage: $0 <plugin_dir_name> [--paper|--first-sweep]"
   exit 1
 elif [[ "$PLUGIN_NAME" == "jack_ventura_plugin" ]]; then
   FEATURE_ARGS=(--features live-sweep)

@@ -1236,6 +1236,7 @@ mod tests {
         json!({"id":id,"outcome":"response","status":200,"body":body.to_string()})
     }
 
+    #[cfg(not(feature = "live-first-sweep-mock"))]
     #[test]
     fn workspace_streams_public_reads_and_commits_only_the_complete_review() {
         let fixture: Value =

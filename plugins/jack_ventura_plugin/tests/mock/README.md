@@ -104,13 +104,9 @@ open-order reads, conditional receipts without client IDs and exchange IDs
 larger than a JavaScript safe integer.
 
 ```sh
-cargo build --locked -p hivra_jack_ventura_plugin --release \
-  --target wasm32-unknown-unknown --features live-first-sweep
-module=target/wasm32-unknown-unknown/release/hivra_jack_ventura_plugin.wasm
+scripts/build_plugin_zip.sh jack_ventura_plugin --first-sweep
+module="${CARGO_TARGET_DIR:-target}/first-sweep/wasm32-unknown-unknown/release/hivra_jack_ventura_plugin.wasm"
 JACK_LIVE_WIRE=1 node plugins/jack_ventura_plugin/tests/mock/doge-first-sweep.cjs "$module" /tmp/jack-live-wire-invocations.jsonl
-python3 scripts/package_plugin.py \
-  plugins/jack_ventura_plugin/manifest.first-sweep-live.json "$module" \
-  /tmp/Jack-Ventura-0.2.13-first-sweep.rc.1.zip
 ```
 
 The same ZIP can be exercised through the Hivra Linux runner in a disposable
