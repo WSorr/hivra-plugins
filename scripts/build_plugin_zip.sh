@@ -63,7 +63,7 @@ if [[ ! -f "$WASM_PATH" ]]; then
   exit 1
 fi
 
-OUT_DIR="$ROOT_DIR/dist/plugins"
+OUT_DIR="${PLUGIN_ZIP_OUTPUT_DIR:-"$ROOT_DIR/dist/plugins"}"
 ZIP_NAME="${ARCHIVE_NAME}-${PLUGIN_VERSION}.zip"
 
 mkdir -p "$OUT_DIR"
