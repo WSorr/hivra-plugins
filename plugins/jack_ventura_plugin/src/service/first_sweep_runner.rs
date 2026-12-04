@@ -574,8 +574,10 @@ impl Managed {
             }
         }
         let next = orders.find(|&s| {
-            self.leg(s).status != Status::Planned
-                && (matches!(s, Selector::Entry(_)) || self.leg(s).exchange_id.is_some())
+            let leg = self.leg(s);
+            leg.status != Status::Planned
+                && !(leg.status.terminal() && leg.terminal_confirmed)
+                && (matches!(s, Selector::Entry(_)) || leg.exchange_id.is_some())
         });
         match next {
             Some(selector) => {
@@ -1267,6 +1269,10 @@ fn receive(
                 .ok_or("Missing managed order ledger")?;
             if let Ok(raw) = response(result) {
                 run.observe_exact(selector, symbol, &raw)?;
+                let leg = run.leg_mut(selector);
+                // Only an exact read seals terminal evidence. A batch or
+                // cancellation receipt can still race a late execution.
+                leg.terminal_confirmed = leg.status.terminal();
             } else if !run.leg(selector).status.terminal() {
                 runner.note = "Blocked · exact order evidence is unavailable.".into();
             }
@@ -1316,6 +1322,10 @@ fn receive(
                 return Ok(None);
             };
             run.observe_exact(selector, symbol, &raw)?;
+            if matches!(step, Step::ConfirmProtection(_)) {
+                let leg = run.leg_mut(selector);
+                leg.terminal_confirmed = leg.status.terminal();
+            }
             if matches!(run.leg(selector).status, Status::Open | Status::Partial) {
                 if let Some(next) = run.pending_protection() {
                     return run.dispatch_protection(next, c, symbol, now).map(Some);

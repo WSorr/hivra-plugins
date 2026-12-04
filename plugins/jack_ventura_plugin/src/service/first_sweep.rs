@@ -86,6 +86,9 @@ pub(super) struct Leg {
     #[cfg(feature = "live-first-sweep")]
     #[serde(default)]
     pub(super) exchange_id: Option<String>,
+    #[cfg(feature = "live-first-sweep")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) terminal_confirmed: bool,
     pub(super) price: f64,
     pub(super) quantity: f64,
     pub(super) status: Status,
@@ -233,6 +236,8 @@ impl Ladder {
                     .to_owned(),
                 #[cfg(feature = "live-first-sweep")]
                 exchange_id: None,
+                #[cfg(feature = "live-first-sweep")]
+                terminal_confirmed: false,
                 price,
                 quantity,
                 filled: 0.0,
@@ -391,6 +396,8 @@ impl Managed {
             id: hash(&json!([self.ladder.legs[0].id, role, index]))[..40].to_owned(),
             #[cfg(feature = "live-first-sweep")]
             exchange_id: None,
+            #[cfg(feature = "live-first-sweep")]
+            terminal_confirmed: false,
             price,
             quantity: quantity - stop,
             status: Status::Planned,

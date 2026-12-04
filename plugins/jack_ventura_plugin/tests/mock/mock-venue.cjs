@@ -104,7 +104,8 @@ class Venue {
     assert.equal(url.origin, origin);
     assert(!request.body && typeof request.method === 'string');
     this.calls.push({method:request.method, path:url.pathname, now:this.now,
-      signed:!!request.auth, interval:url.searchParams.get('interval')});
+      signed:!!request.auth, interval:url.searchParams.get('interval'),
+      orderId:url.searchParams.get('orderId')});
     this.now += this.evidence === 'stale' && liveWire && request.auth ? 6001 : this.delay;
     const q = Object.fromEntries(url.searchParams);
     const success = data => {

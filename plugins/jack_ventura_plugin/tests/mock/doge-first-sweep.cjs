@@ -528,11 +528,20 @@ assert.equal(residual.stop.status,'Open');
 assert.equal(residual.take.status,'Open');
 assert.equal(residual.stop.quantity,2);
 assert.equal(residual.take.quantity,2);
+const originalStop = raceRun.state.first_sweep.managed.protection[0].stop;
+const exactReads = () => race.calls.filter(call => call.method === 'GET' &&
+  call.path === '/openApi/swap/v2/trade/order' &&
+  call.orderId === originalStop.exchange_id).length;
+assert.equal(originalStop.status,'Filled');
+assert.equal(originalStop.terminal_confirmed,true);
+const originalStopReads = exactReads();
+assert(originalStopReads > 0);
 race.fill(residual.stop.exchange_id,2);
 raceRun = waitUntil(race,raceRun,raceSetup.execution,out=>out.state.first_sweep.managed === null);
 assert.match(raceRun.view.details,/SL · Filled 32/);
 assert.equal(race.openQuantity,0);
 assert.equal(race.batches.length,1);
+assert.equal(exactReads(),originalStopReads,'Do not re-read a confirmed terminal stop');
 
 if (liveWire) {
   const unknownProtection = new Venue();
