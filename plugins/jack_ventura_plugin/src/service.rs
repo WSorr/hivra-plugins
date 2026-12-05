@@ -4512,12 +4512,65 @@ mod tests {
         assert_eq!(next["manual_orders"][0]["delivery_unknown"], true);
         assert_eq!(accepted["result"]["requests"], json!([]));
 
+        start["settings"] = json!({
+            "symbol": "BTC-USDT",
+            "entry_mode": "One limit",
+            "zone_timeframe": "1d"
+        });
+        let submitted = call(&start);
+        assert_eq!(submitted["status"], "executed", "{submitted}");
+        let settings = &submitted["result"]["state"]["engine"]["settings"];
+        assert_eq!(settings["entry_mode"], "One limit");
+        assert_eq!(settings["zone_timeframe"], "1d");
+        assert_eq!(settings["margin"], json!(c.engine.settings.margin));
+        assert!(submitted["result"]["requests"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
         let mut wrong_account = c.engine.settings.clone();
         wrong_account.symbol = "MNT-USDT".into();
         start["settings"] = json!(wrong_account);
-        let rejected = call(&start);
-        assert_eq!(rejected["status"], "rejected", "{rejected}");
-        assert!(rejected["result"].is_null());
+        let prepared = call(&start);
+        assert_eq!(prepared["status"], "executed", "{prepared}");
+        let request = &prepared["result"]["requests"][0];
+        assert_eq!(request["method"], "GET");
+        assert!(request["url"].as_str().unwrap().contains("symbol=MNT-USDT"));
+        let receipt = json!({
+            "id": request["id"],
+            "outcome": "response",
+            "status": 200,
+            "body": json!({"code":0,"data":[{
+                "symbol":"MNT-USDT","pricePrecision":3,"quantityPrecision":0,
+                "tradeMinQuantity":1,"tradeMinUSDT":2,"status":1,"apiStateOpen":"true"
+            }]})
+            .to_string()
+        });
+        start["action"] = json!("first_sweep_result");
+        start["state"] = prepared["result"]["state"].clone();
+        start["context"] = prepared["result"]["context"].clone();
+        start["result"] = receipt;
+        start["execution"] = json!({"enabled":true,"runner_generation":generation});
+        let activated = call(&start);
+        assert_eq!(activated["status"], "executed", "{activated}");
+        let active_state = &activated["result"]["state"];
+        assert_eq!(active_state["engine"]["settings"]["symbol"], "MNT-USDT");
+        assert_eq!(
+            active_state["engine"]["settings"]["entry_mode"],
+            "First Sweep (3 limits)"
+        );
+        assert_eq!(active_state["engine"]["settings"]["zone_timeframe"], "4h");
+        assert_eq!(
+            active_state["engine"]["account"]["symbol"], "MNT-USDT",
+            "{activated}"
+        );
+        assert_eq!(active_state["engine"]["account"]["price_precision"], 3);
+        assert_eq!(active_state["blocked_symbols"], json!(["BTC-USDT"]));
+        assert_eq!(active_state["new_entries"], true);
+        assert!(activated["result"]["requests"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

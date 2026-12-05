@@ -1108,6 +1108,39 @@ impl Review {
         })
     }
 
+    #[cfg(any(
+        test,
+        feature = "live-first-sweep",
+        all(feature = "paper-workspace", target_arch = "wasm32")
+    ))]
+    pub(crate) fn ladder_frame_progress(&self, timeframe: &str, clock_ms: i64) -> String {
+        if self.needs_listing() {
+            return "Listing boundary not confirmed".into();
+        }
+        let Some(frame) = self.frames.get(timeframe) else {
+            return "Snapshot not configured".into();
+        };
+        let span = frame_span(timeframe).expect("validated timeframe");
+        let expected = expected_open(self.last_venue_time_ms.unwrap_or(clock_ms), span);
+        match frame.calculation.last_open {
+            None => "No confirmed closed candle yet".into(),
+            Some(last) if last < expected => {
+                format!("{} closed candle(s) behind", (expected - last) / span)
+            }
+            Some(last) if last == expected => "Current through the expected close".into(),
+            Some(_) => "Snapshot clock is ahead of the venue".into(),
+        }
+    }
+
+    #[cfg(any(
+        test,
+        feature = "live-first-sweep",
+        all(feature = "paper-workspace", target_arch = "wasm32")
+    ))]
+    pub(crate) fn ladder_snapshot_age_ms(&self, now_ms: i64) -> Option<i64> {
+        self.last_venue_time_ms.map(|last| (now_ms - last).max(0))
+    }
+
     pub fn touch_page(&self, venue_time_ms: i64) -> Option<CandlePage> {
         let span = frame_span(&self.config.signal_timeframe).expect("validated timeframe");
         let start_ms = venue_time_ms - venue_time_ms % span;

@@ -65,6 +65,88 @@ function cycle(venue, output, execution) {
   return drain(venue, invoke('first_sweep_cycle',output,venue.now,execution),execution);
 }
 
+if (liveWire) {
+  const venue = new Venue();
+  const selected = {symbol:'ETH-USDT', entry_mode:'One limit', zone_timeframe:'1d'};
+  const oldSettings = {...settings, entry_mode:'First Sweep (3 limits)', zone_timeframe:'4h'};
+  const initial = init(venue, {...oldSettings, symbol:'ETH-USDT'});
+  const saved = invoke('stop', initial.output, venue.now, initial.execution);
+  const open = invoke('open', saved, venue.now, {revoked:true, running:false});
+  workspaceViews.savedStart = open.view;
+  const start = open.view.actions.find(action => action.id === 'start_first_sweep');
+  assert(start);
+  const nextExecution = {...initial.execution, runner_generation:'d2'.repeat(32)};
+  const authorize = {...nextExecution, preparing_start:true};
+  if (start.settings === false) {
+    invoke(start.id, open, venue.now, authorize, {settings:oldSettings}, false);
+    assert.fail('Saved Start falls back to the old DOGE/4H grant for an ETH account');
+  }
+  for (const id of Object.keys(selected)) {
+    assert(open.view.fields.some(field => field.id === id), `Missing Start field: ${id}`);
+  }
+  const accepted = invoke(start.id, open, venue.now, authorize, {settings:selected});
+  const first = cycle(venue, accepted, nextExecution);
+  workspaceViews.savedStartCycle = first.output.view;
+  for (const [key, value] of Object.entries(selected)) {
+    assert.equal(first.output.state.engine.settings[key], value);
+  }
+  assert(first.calls.some(call => call.path.includes('bookTicker') && call.method === 'GET'));
+  assert(accepted.requests.length === 0);
+  console.log('PASS: saved Start submits the chosen instrument, mode and timeframe into the first cycle');
+
+  {
+  const staleSettingsVenue = new Venue();
+  staleSettingsVenue.contracts = ['DOGE-USDT', 'ETH-USDT'];
+  const previousSettings = {
+    ...settings,
+    symbol: 'DOGE-USDT',
+    entry_mode: 'First Sweep (3 limits)',
+    zone_timeframe: '4h',
+  };
+  const previous = init(staleSettingsVenue, previousSettings);
+  const stopped = invoke('stop', previous.output, staleSettingsVenue.now, previous.execution);
+  const assigned = invoke('open', stopped, staleSettingsVenue.now, {
+    ...previous.execution,
+    running: false,
+  });
+  const selected = {
+    symbol: 'ETH-USDT',
+    entry_mode: 'One limit',
+    zone_timeframe: '1d',
+  };
+  const nextExecution = {
+    ...previous.execution,
+    enabled: true,
+    running: true,
+    runner_generation: 'ac'.repeat(32),
+  };
+  const start = assigned.view.actions.find(action => action.id === 'start_first_sweep');
+  assert(start);
+  const pendingStart = invoke(start.id, assigned, staleSettingsVenue.now,
+    {...nextExecution, preparing_start:true}, {settings:selected});
+  assert.equal(pendingStart.requests.length, 1);
+  assert.equal(pendingStart.requests[0].method, 'GET');
+  assert.equal(new URL(pendingStart.requests[0].url).pathname,
+    '/openApi/swap/v2/quote/contracts');
+  assert.equal(new URL(pendingStart.requests[0].url).searchParams.get('symbol'), 'ETH-USDT');
+  assert.equal(staleSettingsVenue.batches.length, 0);
+  const refreshedStart = drain(staleSettingsVenue, pendingStart, nextExecution).output;
+  assert.equal(refreshedStart.state.engine.settings.symbol, 'ETH-USDT');
+  assert.equal(refreshedStart.state.engine.settings.entry_mode, 'One limit');
+  assert.equal(refreshedStart.state.engine.settings.zone_timeframe, '1d');
+  assert.equal(refreshedStart.state.engine.account.symbol, 'ETH-USDT');
+  assert.equal(refreshedStart.state.new_entries, true);
+  assert.equal(staleSettingsVenue.batches.length, 0);
+  const firstEthCycle = cycle(staleSettingsVenue, refreshedStart, nextExecution);
+  assert(firstEthCycle.calls.some(call => call.path.includes('bookTicker') && call.method === 'GET'));
+  assert(firstEthCycle.calls.filter(call => call.path.endsWith('klines'))
+    .every(call => call.interval === '1d'));
+  assert.equal(firstEthCycle.output.state.engine.settings.symbol, 'ETH-USDT');
+  assert.equal(staleSettingsVenue.batches.length, 0);
+  console.log('PASS: Start refreshes a changed contract before arming and preserves the selected ETH/1D config');
+  }
+}
+
 function init(venue, proposed = settings) {
   let output = invoke('open',null,venue.now);
   output = drain(venue,invoke('connect',output,venue.now,{}, {settings:proposed}),{}).output;
@@ -563,7 +645,7 @@ if (liveWire) {
 }
 
 assert.deepEqual(Object.keys(workspaceViews).sort(), [
-  'blocked','protected','reviewInstrument','runningInstrument','switchedInstrument','waiting',
+  'blocked','protected','reviewInstrument','runningInstrument',...(liveWire ? ['savedStart','savedStartCycle'] : []),'switchedInstrument','waiting',
 ]);
 if (tracePath) fs.writeFileSync(tracePath + '.views.json', JSON.stringify(workspaceViews,null,2)+'\n');
 console.log(JSON.stringify({symbol, warmQuoteTicks:quotes,

@@ -56,6 +56,101 @@ void main() {
     }
   });
 
+  testWidgets('Saved Start confirms and submits the selected values', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final file = File(Platform.environment['JACK_FIRST_SWEEP_VIEW_FIXTURE']!);
+    final views = jsonDecode(file.readAsStringSync()) as Map;
+    final saved = views['savedStart'] as Map?;
+    if (saved == null) return; // The non-live fixture has no VPS Start.
+    const selection = {
+      'symbol': 'ETH-USDT',
+      'entry_mode': 'One limit',
+      'zone_timeframe': '1d',
+    };
+    const credentials = {
+      'default': {'api_key': 'fixture-api', 'secret_key': 'fixture-secret'},
+    };
+    var confirmed = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PluginWorkspaceScreen(
+          capabilities: const ['workspace.schedule'],
+          runWorkspaceAction: (_, _) async => {
+            ...Map<String, dynamic>.from(saved),
+            'host_connection': {'target': 'local', 'saved': true},
+            'execution': {
+              'revoked': true,
+              'enabled': false,
+              'running': false,
+              'credentials': credentials,
+            },
+          },
+          listSecrets: () async => [
+            {
+              'id': 'fixture-api',
+              'label': 'Fixture key',
+              'secret_name': 'default:api_key',
+            },
+            {
+              'id': 'fixture-secret',
+              'label': 'Fixture secret',
+              'secret_name': 'default:secret_key',
+            },
+          ],
+          loadLocalChoices: (action, access, approved) async => {
+            'options': switch (action) {
+              'entry_modes' => ['One limit', 'First Sweep (3 limits)'],
+              'zone_timeframes' => ['4h', '1d'],
+              _ => ['ETH-USDT', 'DOGE-USDT'],
+            },
+          },
+          configureExecution:
+              ({
+                required enabled,
+                required expiresAtMs,
+                expectedRevision,
+                revoke = false,
+                approvedScope,
+                credentialBindings,
+                settings = const {},
+              }) async {
+                expect(approvedScope?['start_action'], 'start_first_sweep');
+                expect(settings, selection);
+                confirmed++;
+                return Map<String, dynamic>.from(
+                  views['savedStartCycle'] as Map,
+                );
+              },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    Future<void> tap(Finder finder) async {
+      await tester.ensureVisible(finder);
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    await tap(find.byKey(const ValueKey('plugin-field-entry_mode')));
+    await tap(find.text('One limit').last);
+    await tap(find.byKey(const ValueKey('plugin-field-zone_timeframe')));
+    await tap(find.text('1d').last);
+    await tap(find.text('Start Jack LIVE on this device'));
+    expect(confirmed, 0);
+    expect(find.text('Draft instrument ETH-USDT'), findsOneWidget);
+    expect(find.text('Draft entry mode One limit'), findsOneWidget);
+    expect(find.text('Draft zone timeframe 1d'), findsOneWidget);
+    await tap(find.text('Allow'));
+    expect(confirmed, 1);
+    expect(find.textContaining('ETH-USDT · 1D One limit'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'An instrument choice leaves the VPS assignment intact until Start',
     (tester) async {
