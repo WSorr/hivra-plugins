@@ -44,6 +44,46 @@ impl Quote {
     }
 }
 
+/// Stage 1 entry prices for the isolated three-order mock. The market leg
+/// uses the observed executable side; the other prices are percentages of
+/// the line itself, independent of zone depth.
+#[cfg(any(test, feature = "live-first-sweep-mock"))]
+pub(super) fn stage_one_entry_prices(
+    line: f64,
+    buy: bool,
+    quote: Quote,
+    price_precision: u32,
+) -> R<[f64; 3]> {
+    if !line.is_finite() || line <= 0.0 || price_precision > 12 {
+        return Err("Invalid entry line or price precision".into());
+    }
+    let scale = 10_f64.powi(price_precision as i32);
+    let round_limit = |fraction: f64| {
+        let raw = line * fraction * scale;
+        let nearest = raw.round();
+        let stable = if (raw - nearest).abs() <= 1e-10 * raw.abs().max(1.0) {
+            nearest
+        } else {
+            raw
+        };
+        if buy {
+            stable.floor() / scale
+        } else {
+            stable.ceil() / scale
+        }
+    };
+    let first = round_limit(if buy { 0.99 } else { 1.01 });
+    let second = round_limit(if buy { 0.98 } else { 1.02 });
+    if first <= 0.0
+        || second <= 0.0
+        || (buy && !(second < first && first < line))
+        || (!buy && !(line < first && first < second))
+    {
+        return Err("Two distinct limits cannot be placed beyond this line".into());
+    }
+    Ok([quote.price(buy), first, second])
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Crossing {
     previous: Option<Quote>,
@@ -494,6 +534,27 @@ mod tests {
             leg.begin_dispatch().unwrap();
             leg.observe(Status::Open, 0.0).unwrap();
         }
+    }
+
+    #[test]
+    fn stage_one_market_and_limits_use_line_percentages_after_fresh_crossing() {
+        let zone = zone();
+        let mut crossing = Crossing::default();
+        assert!(!crossing.observe(&zone, quote(NOW, 0.05999), NOW).unwrap());
+        let outside = quote(NOW + 1000, 0.06001);
+        assert!(!crossing.observe(&zone, outside, outside.at).unwrap());
+        let inside = quote(NOW + 2000, 0.05999);
+        assert!(crossing.observe(&zone, inside, inside.at).unwrap());
+        assert!(!crossing.observe(&zone, inside, inside.at).unwrap());
+        assert_eq!(
+            stage_one_entry_prices(zone.line, true, inside, 5).unwrap(),
+            [0.05999, 0.05940, 0.05880]
+        );
+        assert_eq!(
+            stage_one_entry_prices(0.06000, false, inside, 5).unwrap(),
+            [inside.bid, 0.06060, 0.06120]
+        );
+        assert!(stage_one_entry_prices(0.00001, true, inside, 3).is_err());
     }
 
     #[test]
