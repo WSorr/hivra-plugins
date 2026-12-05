@@ -1,0 +1,170 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const {Venue, symbol, origin} = require('./mock-venue.cjs');
+const modulePath = process.argv[2];
+assert(modulePath, 'Pass the mock WASM module');
+const wasm = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(modulePath))).exports;
+const pluginId = 'hivra.contract.jack-ventura-first-sweep-mock.v1';
+const generation = 'a'.repeat(64);
+const venue = new Venue();
+venue.rejectFrame = '15m';
+
+function invoke(action, current, now, execution = {}, more = {}) {
+  const input = Buffer.from(JSON.stringify({
+    api_version: 2, schema_version: 1, host_method: 'workspace',
+    plugin_id: pluginId, action, state: current?.state ?? null,
+    context: current?.context ?? null, observed_at_ms: now, execution, ...more,
+  }));
+  const ptr = wasm.hivra_alloc_v1(input.length);
+  assert(ptr);
+  new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input);
+  let packed;
+  try { packed = wasm.hivra_evaluate_v1(ptr, input.length); }
+  finally { wasm.hivra_dealloc_v1(ptr, input.length); }
+  assert(packed > 0n);
+  const out = Number(packed >> 32n);
+  const size = Number(packed & 0xffffffffn);
+  const result = JSON.parse(Buffer.from(wasm.memory.buffer, out, size).toString());
+  wasm.hivra_dealloc_v1(out, size);
+  assert.equal(result.status, 'executed', JSON.stringify(result));
+  return result.result;
+}
+
+function drain(output, execution) {
+  for (let steps = 0; output.requests.length; steps++) {
+    assert(steps < 150, 'Continuation budget exceeded');
+    const request = output.requests[0];
+    assert.equal(output.requests.length, 1);
+    const result = request.background ? venue.background(request) : venue.answer(request);
+    output = invoke(request.continuation, output, venue.now, execution, {result});
+  }
+  return output;
+}
+
+const settings = {
+  symbol, timeframes:'5m', detection_length:7, margin:6.9,
+  entry_margin:1, stop_percent:20,
+  entry_mode:'First Sweep (3 limits)', zone_timeframe:'4h',
+};
+let output = invoke('open', null, venue.now);
+output = drain(invoke('connect', output, venue.now, {}, {settings}), {});
+assert(output.view.schedule.access.network.every(rule => rule.origin === origin));
+const execution = {running:true, runner_generation:generation, scope:output.view.schedule};
+output = invoke('start_first_sweep', output, venue.now,
+  {...execution, preparing_start:true}, {settings});
+
+for (let i=0; i<35 && !output.state.first_sweep.watched; i++) {
+  venue.now += 5000;
+  output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
+}
+const watched = output.state.first_sweep.watched;
+assert(watched && watched[0].buy, JSON.stringify(output.view));
+assert.equal(venue.sent.length, 0, 'No order before the first crossing');
+assert.equal(output.state.first_sweep.review.frames['15m'].calculation.last_open, null);
+const line = watched[0].line;
+venue.ask = +(line - 0.00002).toFixed(5);
+venue.bid = +(venue.ask - 0.00002).toFixed(5);
+if (process.env.JACK_STAGE_ONE_LOST === '1') venue.mode = 'lost';
+venue.now += 5000;
+output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
+const plan = output.state.first_sweep.stage_one;
+assert(plan, JSON.stringify(output.view));
+assert.deepEqual(plan.orders.map(o=>o.kind), ['MARKET','LIMIT','LIMIT']);
+assert.equal(venue.sent.length, 5);
+assert.deepEqual([...venue.orders.values()].map(o=>o.type), ['MARKET','LIMIT','LIMIT','STOP_MARKET','TAKE_PROFIT_MARKET']);
+assert(plan.orders[0].leg.filled > 0);
+assert.equal(plan.stops.length, 1);
+assert.equal(plan.stops[0].quantity, plan.orders[0].leg.filled);
+assert.equal(plan.stops[0].status, 'Open');
+assert(plan.target, 'TP is selected after the market fill');
+assert.equal(plan.takes.length, 1);
+assert.equal(plan.takes[0].quantity, plan.orders[0].leg.filled);
+const fixedTarget = plan.target.price;
+assert.equal(Number(plan.orders[1].leg.price.toFixed(5)), Number((line*0.99).toFixed(5)));
+assert.equal(Number(plan.orders[2].leg.price.toFixed(5)), Number((line*0.98).toFixed(5)));
+const ids = plan.orders.map(o=>o.leg.id);
+venue.now += 5000;
+output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
+assert.deepEqual(output.state.first_sweep.stage_one.orders.map(o=>o.leg.id), ids);
+assert.equal(venue.sent.length, 5, 'A repeated cycle must not duplicate orders');
+assert.equal(output.state.first_sweep.stage_one.target.price, fixedTarget);
+venue.fill(ids[1], 10);
+venue.now += 5000;
+output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
+const protectedPlan = output.state.first_sweep.stage_one;
+assert.equal(protectedPlan.stops.length, 2);
+assert.equal(protectedPlan.takes.length, 2);
+assert.equal(protectedPlan.target.price, fixedTarget);
+assert.equal(protectedPlan.stops.reduce((sum, leg)=>sum+leg.quantity, 0), venue.openQuantity);
+assert.equal(protectedPlan.takes.reduce((sum, leg)=>sum+leg.quantity, 0), venue.openQuantity);
+assert.equal(venue.sent.length, 7, 'Only incremental protection may be added after a partial fill');
+if (process.env.JACK_STAGE_ONE_PARTIAL_EXIT === '1') {
+  venue.fill(protectedPlan.stops[0].id, 1);
+  venue.now += 5000;
+  output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
+  const active = output.state.first_sweep.stage_one;
+  const takeOpen = active.takes.filter(leg=>['Open','Partial'].includes(leg.status))
+    .reduce((sum,leg)=>sum+leg.quantity-leg.filled,0);
+  const stopOpen = active.stops.filter(leg=>['Open','Partial'].includes(leg.status))
+    .reduce((sum,leg)=>sum+leg.quantity-leg.filled,0);
+  assert.equal(stopOpen, venue.openQuantity, 'SL must cover only the remaining position');
+  assert.equal(takeOpen, venue.openQuantity, 'TP must cover only the remaining position');
+  console.log('PASS: partial SL exit updates TP coverage');
+  process.exit(0);
+}
+if (process.env.JACK_STAGE_ONE_EXIT === '1') {
+  for (const stop of protectedPlan.stops) venue.fill(stop.id, stop.quantity);
+  if (process.env.JACK_STAGE_ONE_LATE === '1') venue.lateFill = 10;
+  for (let i=0; i<20 && output.state.first_sweep.stage_one; i++) {
+    venue.now += 5000;
+    output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
+    if (venue.openQuantity > 0 && output.state.first_sweep.stage_one?.stops.length > 2) {
+      const newStop = output.state.first_sweep.stage_one.stops.at(-1);
+      if (venue.orders.get(newStop.id).status === 'NEW') venue.fill(newStop.id, venue.openQuantity);
+    }
+  }
+  assert.equal(venue.openQuantity, 0);
+  assert.equal(output.state.first_sweep.stage_one, undefined, JSON.stringify(output.view));
+  assert.equal([...venue.orders.values()].filter(o=>['NEW','PARTIALLYFILLED'].includes(o.status)).length, 0);
+  assert.match(output.state.first_sweep.last_closed, /SL/);
+  if (process.env.JACK_STAGE_ONE_LATE === '1') {
+    assert(protectedPlan.stops.length >= 2);
+    console.log('PASS: late fill during cancel reopened position, new stop covered it, final flat state confirmed');
+    process.exit(0);
+  }
+  for (let i=0; i<10 && !output.state.first_sweep.watched; i++) {
+    venue.now += 5000;
+    output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
+  }
+  const second = output.state.first_sweep.watched;
+  assert(second, 'A separate unconsumed zone must arm after SL');
+  const secondLine = second[0].line;
+  venue.ask = second[0].buy ? secondLine - 0.00002 : secondLine + 0.00004;
+  venue.bid = second[0].buy ? venue.ask - 0.00002 : secondLine + 0.00002;
+  venue.now += 5000;
+  output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
+  assert.equal(venue.sent.length, 12, 'Second crossing must create three entries, SL, and TP');
+  const secondPlan = output.state.first_sweep.stage_one;
+  assert(secondPlan, 'Second trade must be active in the same assignment');
+  venue.fill(secondPlan.takes[0].id, secondPlan.takes[0].quantity);
+  for (let i=0; i<12 && output.state.first_sweep.stage_one; i++) {
+    venue.now += 5000;
+    output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
+  }
+  assert.equal(venue.openQuantity, 0);
+  assert.equal(output.state.first_sweep.stage_one, undefined, JSON.stringify(output.view));
+  assert.match(output.state.first_sweep.last_closed, /TP/);
+  assert.equal([...venue.orders.values()].filter(o=>['NEW','PARTIALLYFILLED'].includes(o.status)).length, 0);
+  console.log('PASS: two staged trades in one Start: partial entry → SL, then new crossing → TP; residual orders cancelled');
+  process.exit(0);
+}
+const restarted = {...execution, runner_generation:'b'.repeat(64)};
+venue.now += 5000;
+output = drain(invoke('first_sweep_cycle', output, venue.now, restarted), restarted);
+assert.equal(venue.sent.length, 7, 'Restart must not mutate old orders');
+assert(output.state.blocked_symbols.includes(symbol));
+assert.equal(output.state.first_sweep.stage_one, undefined);
+assert.match(output.view.message, /manual management/i);
+console.log(`PASS: MARKET and two limits, exact reconciliation, no duplicate, manual ownership after restart; lost replies=${venue.mode === 'lost'}`);

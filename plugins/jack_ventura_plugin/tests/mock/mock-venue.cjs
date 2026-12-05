@@ -190,6 +190,14 @@ class Venue {
       case '/openApi/swap/v2/trade/order': {
         assert(request.auth);
         if (request.method === 'POST') {
+          if (q.type === 'MARKET' && !liveWire) {
+            assert.equal(q.price, undefined);
+            assert.equal(q.timeInForce, undefined);
+            assert.match(q.clientOrderId, /^[0-9a-f]{40}$/);
+            const order = this.order(q);
+            this.fill(order.clientOrderId, Number(q.quantity));
+            return this.mode === 'lost' ? {id:request.id,outcome:'unknown'} : success({order});
+          }
           if (q.type === 'LIMIT') {
             assert.equal(q.timeInForce, 'GTC');
             const order = this.order(q);
