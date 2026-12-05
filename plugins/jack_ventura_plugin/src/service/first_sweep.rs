@@ -84,6 +84,27 @@ pub(super) fn stage_one_entry_prices(
     Ok([quote.price(buy), first, second])
 }
 
+#[cfg(any(test, feature = "live-first-sweep-mock"))]
+pub(super) fn stage_one_entry_budget(
+    state: &State,
+    zone: &EntryZone,
+    quote: Quote,
+    now: i64,
+) -> R<([f64; 3], [f64; 3], f64)> {
+    quote.validate(now)?;
+    let account = state.account.as_ref().ok_or("Account limits unavailable")?;
+    let prices = stage_one_entry_prices(zone.line, zone.buy, quote, account.price_precision)?;
+    let tick = 10_f64.powi(-(account.price_precision as i32));
+    let stop = if zone.buy {
+        zone.far.min(prices[2]) - tick
+    } else {
+        zone.far.max(prices[2]) + tick
+    };
+    let side = if zone.buy { "long" } else { "short" };
+    let (quantities, _, _) = structural_quantities(state, side, prices, stop, now)?;
+    Ok((prices, quantities, stop))
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Crossing {
     previous: Option<Quote>,
@@ -555,6 +576,18 @@ mod tests {
             [inside.bid, 0.06060, 0.06120]
         );
         assert!(stage_one_entry_prices(0.00001, true, inside, 3).is_err());
+        let (prices, quantities, stop) =
+            stage_one_entry_budget(&doge(), &zone, inside, inside.at).unwrap();
+        assert_eq!(prices, [0.05999, 0.05940, 0.05880]);
+        assert!(stop < prices[2]);
+        let notional: f64 = prices.iter().zip(quantities).map(|(p, q)| p * q).sum();
+        let risk: f64 = prices
+            .iter()
+            .zip(quantities)
+            .map(|(p, q)| (p - stop) * q)
+            .sum();
+        assert!(notional <= 300.0);
+        assert!(risk <= 0.20);
     }
 
     #[test]
