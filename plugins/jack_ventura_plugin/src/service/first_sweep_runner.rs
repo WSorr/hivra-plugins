@@ -144,6 +144,7 @@ enum Step {
     Cancel(Selector),
     VerifyManual(i64, ManualCheck),
     PrepareInstrument(Settings),
+    StartInstrument(Settings),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -399,7 +400,7 @@ impl Runner {
                     target.timeframe, target.price
                 )
             } else {
-                format!("Waiting for the first fresh crossing from outside the {frame} line. Warming target history.")
+                format!("Waiting for the first fresh crossing from outside the {frame} line. No eligible opposite target in the ready snapshots; see market history status.")
             };
             return Ok(None);
         }
@@ -415,6 +416,7 @@ impl Runner {
         limits: Option<&crate::AccountSnapshot>,
         manual_management: bool,
         accepting_entries: bool,
+        now: i64,
     ) -> Value {
         let message = if manual_management {
             MANUAL_MANAGEMENT
@@ -438,10 +440,61 @@ impl Runner {
         view["actions"] = if running && (accepting_entries || self.managed.is_some()) {
             json!([{"id":"stop","label":"Stop new entries","settings":false}])
         } else {
-            json!([{"id":START,"label":START_LABEL,"host":"workspace.start","settings":false}])
+            view["fields"] = json!(assignment_fields(settings));
+            json!([{"id":START,"label":START_LABEL,"host":"workspace.start"}])
         };
         if let Some(last) = &self.last_closed {
             view["details"] = json!(last);
+        }
+        if self.managed.is_none() {
+            let age = self.review.ladder_snapshot_age_ms(now);
+            let snapshot = match (running, age) {
+                (false, Some(age)) => format!(
+                    "Retained snapshot; no active cycle. Last venue check {} minute(s) ago.",
+                    age / 60_000
+                ),
+                (false, None) => "No active cycle or confirmed venue snapshot.".into(),
+                (true, Some(age)) if age > 60_000 => format!(
+                    "Venue snapshot is {} minute(s) old; freshness is not confirmed.",
+                    age / 60_000
+                ),
+                (true, Some(_)) => "Snapshot checked against the recent venue clock.".into(),
+                (true, None) => "Venue clock has not been confirmed yet.".into(),
+            };
+            let mut frames = vec![settings.zone_timeframe.as_str()];
+            frames.extend(
+                LADDER_TARGET_FRAMES
+                    .iter()
+                    .copied()
+                    .filter(|timeframe| *timeframe != settings.zone_timeframe),
+            );
+            let progress = frames
+                .into_iter()
+                .map(|timeframe| {
+                    let state = self.review.ladder_frame_progress(timeframe, now);
+                    let activity = match &self.history_read {
+                        Some(HistoryRead::Page(_, page)) if page.timeframe == timeframe => {
+                            " · fetching a page"
+                        }
+                        _ => "",
+                    };
+                    let error = self
+                        .context_errors
+                        .get(timeframe)
+                        .map_or(String::new(), |reason| format!(" · unavailable: {reason}"));
+                    format!("{}: {state}{activity}{error}", timeframe_label(timeframe))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            view["details_title"] = json!("Market history and decision");
+            let last_closed = self
+                .last_closed
+                .as_deref()
+                .map_or(String::new(), |last| format!("\n\n{last}"));
+            view["details"] = json!(format!(
+                "{snapshot}\n{progress}\n\n{}{last_closed}",
+                self.note
+            ));
         }
         if let Some(run) = &self.managed {
             let (stop, target) = run.confirmed_coverage();
@@ -489,13 +542,7 @@ impl Runner {
     fn assignment_controls(&self, view: &mut Value, active: &Settings) {
         let next = self.next_assignment.as_ref();
         let displayed = next.map_or(active, |next| &next.settings);
-        let mut fields = vec![json!({
-            "id":"symbol", "label":"Draft instrument", "type":"choice",
-            "value":displayed.symbol,
-            "source":{"action":"instruments", "access":super::market_access()}
-        })];
-        fields.extend(entry_fields(displayed, true));
-        view["fields"] = json!(fields);
+        view["fields"] = json!(assignment_fields(displayed));
         view["access"] = access(false);
         let actions = view["actions"].as_array_mut().unwrap();
         actions.push(json!({"id":PREPARE_SWITCH,"label":"Restart…","host":"workspace.authorize"}));
@@ -516,6 +563,16 @@ impl Runner {
             ));
         }
     }
+}
+
+fn assignment_fields(settings: &Settings) -> Vec<Value> {
+    let mut fields = vec![json!({
+        "id":"symbol", "label":"Draft instrument", "type":"choice",
+        "value":settings.symbol,
+        "source":{"action":"instruments", "access":super::market_access()}
+    })];
+    fields.extend(entry_fields(settings, true));
+    fields
 }
 
 impl Managed {
@@ -1056,6 +1113,30 @@ fn receive(
             runner.next_assignment = Some(AssignmentDraft { settings, account });
             Ok(None)
         }
+        Step::StartInstrument(settings) => {
+            let raw = response(result)?;
+            let row = super::contract_row(&raw, &settings.symbol)?;
+            let mut account = c
+                .engine
+                .account
+                .clone()
+                .ok_or("The account is no longer connected")?;
+            account.symbol.clone_from(&settings.symbol);
+            account.price_precision = super::contract_precision(&row["pricePrecision"])?;
+            account.quantity_precision = super::contract_precision(&row["quantityPrecision"])?;
+            account.min_quantity = number(&row["tradeMinQuantity"])?;
+            account.min_notional = number(&row["tradeMinUSDT"])?;
+            account.observed_at_ms = now;
+            account.validate()?;
+            c.engine.settings = settings;
+            c.engine.account = Some(account);
+            c.new_entries = !c.blocked_symbols.contains(&c.engine.settings.symbol);
+            runner.note = format!(
+                "Contract details confirmed for {}. Waiting for fresh market data.",
+                c.engine.settings.symbol
+            );
+            Ok(None)
+        }
         Step::Clock => {
             let raw = service_response(result)?;
             let clock = crate::paper::venue_time(&raw)?;
@@ -1371,6 +1452,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     let action = input.action.as_str();
     let switching = action.starts_with(START_SWITCH_PREFIX);
     let now = input.observed_at_ms;
+    let mut start_instrument = None;
     if action == START || switching {
         if execution["preparing_start"] != true {
             return Err("Owner-authorized Start for First Sweep is required".into());
@@ -1384,10 +1466,9 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             return Err("Refresh the account limits for the selected contract".into());
         }
         if action == START
-            && (c.blocked_symbols.contains(&c.engine.settings.symbol)
-                || c.first_sweep
-                    .as_ref()
-                    .is_some_and(Runner::has_open_authority))
+            && c.first_sweep
+                .as_ref()
+                .is_some_and(Runner::has_open_authority)
         {
             return Err("Check manual close before starting a new assignment".into());
         }
@@ -1407,16 +1488,26 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             next = target.settings.clone();
             Some(target.account.clone())
         } else if let Some(configured) = &input.settings {
-            next = serde_json::from_value(configured.clone())
-                .map_err(|_| "Invalid First Sweep settings")?;
+            let changes = configured
+                .as_object()
+                .ok_or("Invalid First Sweep settings")?;
+            let mut merged = json!(next);
+            merged.as_object_mut().unwrap().extend(changes.clone());
+            next = serde_json::from_value(merged).map_err(|_| "Invalid First Sweep settings")?;
+            if c.blocked_symbols.contains(&next.symbol) {
+                return Err("Check manual close before starting this contract".into());
+            }
             if next.symbol != account.symbol {
-                return Err("Connect the account to this instrument before Start".into());
+                start_instrument = Some(next.clone());
             }
             None
         } else {
             None
         };
         next.validate()?;
+        if action == START && c.blocked_symbols.contains(&next.symbol) {
+            return Err("Check manual close before starting this contract".into());
+        }
         let review = (previous_settings.symbol == next.symbol
             && previous_settings.margin == next.margin
             && previous_settings.detection_length == next.detection_length)
@@ -1443,7 +1534,8 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 .enable_ladder_frame(&c.engine.settings.zone_timeframe);
         }
         c.first_sweep = Some(runner);
-        c.new_entries = !c.blocked_symbols.contains(&c.engine.settings.symbol);
+        c.new_entries =
+            start_instrument.is_none() && !c.blocked_symbols.contains(&c.engine.settings.symbol);
     }
     let mut runner = c
         .first_sweep
@@ -1467,6 +1559,19 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         && generation.is_some()
         && runner.generation.as_deref() == generation;
     let request = match action {
+        START if start_instrument.is_some() => {
+            let settings = start_instrument.as_ref().unwrap();
+            Some((
+                Step::StartInstrument(settings.clone()),
+                io(
+                    CONTRACT,
+                    "GET",
+                    &[("symbol", settings.symbol.clone())],
+                    false,
+                    now,
+                ),
+            ))
+        }
         START | "open" => None,
         _ if switching => None,
         PREPARE_SWITCH => {
@@ -1570,8 +1675,11 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 .ok_or("Missing First Sweep exchange receipt")?;
             let checking_manual = matches!(context.step, Step::VerifyManual(..));
             settling_switch = matches!(context.step, Step::PrepareInstrument(_));
+            let starting_instrument = matches!(context.step, Step::StartInstrument(_));
             if if settling_switch {
                 !can_prepare
+            } else if starting_instrument {
+                execution["enabled"] != true && !active
             } else if checking_manual {
                 execution["enabled"] != true
             } else {
@@ -1671,6 +1779,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         c.engine.account.as_ref(),
         manual_management,
         c.new_entries,
+        now,
     );
     if can_prepare {
         runner.assignment_controls(&mut view, &c.engine.settings);
@@ -1756,5 +1865,45 @@ fn bind_generation(c: &mut Checkpoint, runner: &mut Runner, generation: &str) ->
 pub(super) fn detach(c: &mut Checkpoint) {
     if let Some(runner) = c.first_sweep.take() {
         remember_manual_handoff(c, &runner);
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn status_separates_frame_progress_from_entry_decision() {
+        let checkpoint = Checkpoint::default();
+        let mut runner = Runner::new(&checkpoint, Some(&"a".repeat(64))).unwrap();
+        runner.note = "Waiting for a new outside-to-inside crossing. No eligible opposite target in the ready snapshots.".into();
+        let view = runner.status(
+            &checkpoint.engine.settings,
+            true,
+            None,
+            false,
+            true,
+            1_000_000,
+        );
+        let details = view["details"].as_str().unwrap();
+        for frame in ["15m", "30m", "1H", "4H", "1D"] {
+            assert!(details.contains(frame), "missing {frame} progress");
+        }
+        assert!(details.contains("Listing boundary not confirmed"));
+        assert!(details.contains("No eligible opposite target"));
+        assert!(view["message"].as_str().unwrap().contains("crossing"));
+        assert!(!details.contains("Warming target history"));
+        let stopped = runner.status(
+            &checkpoint.engine.settings,
+            false,
+            None,
+            false,
+            false,
+            1_000_000,
+        );
+        assert!(stopped["details"]
+            .as_str()
+            .unwrap()
+            .contains("No active cycle"));
     }
 }
