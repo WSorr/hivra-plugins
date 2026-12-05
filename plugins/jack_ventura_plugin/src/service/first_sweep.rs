@@ -105,6 +105,65 @@ pub(super) fn stage_one_entry_budget(
     Ok((prices, quantities, stop))
 }
 
+#[cfg(any(test, feature = "live-first-sweep-mock"))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct StageOneOrder {
+    pub(super) id: String,
+    pub(super) kind: String,
+    pub(super) price: f64,
+    pub(super) quantity: f64,
+}
+
+#[cfg(any(test, feature = "live-first-sweep-mock"))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct StageOnePlan {
+    pub(super) zone: EntryZone,
+    pub(super) stop_reference: f64,
+    pub(super) orders: [StageOneOrder; 3],
+    pub(super) activated_at: i64,
+}
+
+#[cfg(any(test, feature = "live-first-sweep-mock"))]
+impl StageOnePlan {
+    pub(super) fn new(
+        state: &State,
+        zone: EntryZone,
+        quote: Quote,
+        generation: &str,
+        revision: u64,
+        now: i64,
+    ) -> R<Self> {
+        if generation.is_empty() || quote.at < zone.known_ms {
+            return Err("The runner and closed zone must precede activation".into());
+        }
+        let (prices, quantities, stop_reference) =
+            stage_one_entry_budget(state, &zone, quote, now)?;
+        let orders = std::array::from_fn(|index| StageOneOrder {
+            id: hash(&json!([
+                "entry_v2",
+                generation,
+                revision,
+                state.settings.symbol,
+                zone.origin_ms,
+                zone.known_ms,
+                zone.buy,
+                quote.at,
+                index
+            ]))[..40]
+                .to_owned(),
+            kind: if index == 0 { "MARKET" } else { "LIMIT" }.into(),
+            price: prices[index],
+            quantity: quantities[index],
+        });
+        Ok(Self {
+            zone,
+            stop_reference,
+            orders,
+            activated_at: quote.at,
+        })
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Crossing {
     previous: Option<Quote>,
@@ -588,6 +647,16 @@ mod tests {
             .sum();
         assert!(notional <= 300.0);
         assert!(risk <= 0.20);
+        let plan =
+            StageOnePlan::new(&doge(), zone.clone(), inside, "generation", 1, inside.at).unwrap();
+        assert_eq!(
+            plan.orders.each_ref().map(|order| order.kind.as_str()),
+            ["MARKET", "LIMIT", "LIMIT"]
+        );
+        assert_ne!(plan.orders[0].id, plan.orders[1].id);
+        assert_ne!(plan.orders[1].id, plan.orders[2].id);
+        let replay = StageOnePlan::new(&doge(), zone, inside, "generation", 1, inside.at).unwrap();
+        assert_eq!(plan.orders[0].id, replay.orders[0].id);
     }
 
     #[test]
