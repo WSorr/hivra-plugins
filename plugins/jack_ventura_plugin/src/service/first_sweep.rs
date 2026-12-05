@@ -108,10 +108,8 @@ pub(super) fn stage_one_entry_budget(
 #[cfg(any(test, feature = "live-first-sweep-mock"))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct StageOneOrder {
-    pub(super) id: String,
     pub(super) kind: String,
-    pub(super) price: f64,
-    pub(super) quantity: f64,
+    pub(super) leg: Leg,
 }
 
 #[cfg(any(test, feature = "live-first-sweep-mock"))]
@@ -120,7 +118,19 @@ pub(super) struct StageOnePlan {
     pub(super) zone: EntryZone,
     pub(super) stop_reference: f64,
     pub(super) orders: [StageOneOrder; 3],
+    #[serde(default)]
+    pub(super) stops: Vec<Leg>,
+    #[serde(default)]
+    pub(super) takes: Vec<Leg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) target: Option<PaperTarget>,
     pub(super) activated_at: i64,
+    #[serde(default)]
+    pub(super) reconcile_cursor: usize,
+    #[serde(default)]
+    pub(super) exiting: bool,
+    #[serde(default)]
+    pub(super) exit_cursor: usize,
 }
 
 #[cfg(any(test, feature = "live-first-sweep-mock"))]
@@ -139,27 +149,41 @@ impl StageOnePlan {
         let (prices, quantities, stop_reference) =
             stage_one_entry_budget(state, &zone, quote, now)?;
         let orders = std::array::from_fn(|index| StageOneOrder {
-            id: hash(&json!([
-                "entry_v2",
-                generation,
-                revision,
-                state.settings.symbol,
-                zone.origin_ms,
-                zone.known_ms,
-                zone.buy,
-                quote.at,
-                index
-            ]))[..40]
-                .to_owned(),
             kind: if index == 0 { "MARKET" } else { "LIMIT" }.into(),
-            price: prices[index],
-            quantity: quantities[index],
+            leg: Leg {
+                id: hash(&json!([
+                    "entry_v2",
+                    generation,
+                    revision,
+                    state.settings.symbol,
+                    zone.origin_ms,
+                    zone.known_ms,
+                    zone.buy,
+                    quote.at,
+                    index
+                ]))[..40]
+                    .to_owned(),
+                #[cfg(feature = "live-first-sweep")]
+                exchange_id: None,
+                #[cfg(feature = "live-first-sweep")]
+                terminal_confirmed: false,
+                price: prices[index],
+                quantity: quantities[index],
+                filled: 0.0,
+                status: Status::Planned,
+            },
         });
         Ok(Self {
             zone,
             stop_reference,
             orders,
+            stops: Vec::new(),
+            takes: Vec::new(),
+            target: None,
             activated_at: quote.at,
+            reconcile_cursor: 0,
+            exiting: false,
+            exit_cursor: 0,
         })
     }
 }
@@ -653,10 +677,10 @@ mod tests {
             plan.orders.each_ref().map(|order| order.kind.as_str()),
             ["MARKET", "LIMIT", "LIMIT"]
         );
-        assert_ne!(plan.orders[0].id, plan.orders[1].id);
-        assert_ne!(plan.orders[1].id, plan.orders[2].id);
+        assert_ne!(plan.orders[0].leg.id, plan.orders[1].leg.id);
+        assert_ne!(plan.orders[1].leg.id, plan.orders[2].leg.id);
         let replay = StageOnePlan::new(&doge(), zone, inside, "generation", 1, inside.at).unwrap();
-        assert_eq!(plan.orders[0].id, replay.orders[0].id);
+        assert_eq!(plan.orders[0].leg.id, replay.orders[0].leg.id);
     }
 
     #[test]
