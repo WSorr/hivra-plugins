@@ -13,9 +13,15 @@ use paper_workspace::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[cfg(not(feature = "live-first-sweep-mock"))]
+#[cfg(not(any(
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2-sandbox"
+)))]
 pub(super) const ORIGIN: &str = "https://open-api.bingx.com";
-#[cfg(feature = "live-first-sweep-mock")]
+#[cfg(any(
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2-sandbox"
+))]
 pub(super) const ORIGIN: &str = "https://bingx-mock.invalid";
 const TRADE_ORIGIN: &str = ORIGIN;
 const CREDENTIAL: &str = "default";
@@ -1145,7 +1151,7 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
     if connected && accepting_entries {
         actions.push(json!({"id":"stop","label":"Stop new entries","settings":false}));
     } else {
-        actions.push(json!({"id":"connect","label":if connected {"Refresh account"} else if cfg!(feature = "live-first-sweep-mock") {"Connect mock account"} else if SWEEP_EXECUTION {"Connect BingX LIVE"} else {"Connect account"},"host":"workspace.authorize","settings":!connected}));
+        actions.push(json!({"id":"connect","label":if connected {"Refresh account"} else if cfg!(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2-sandbox")) {"Connect mock account"} else if SWEEP_EXECUTION {"Connect BingX LIVE"} else {"Connect account"},"host":"workspace.authorize","settings":!connected}));
     }
     actions.extend(match managed {
         Some(entry) => Some(json!({"id":"refresh_order","label":if entry.position.is_some() {"Refresh position"} else {"Refresh order"},"settings":false})),
@@ -1156,7 +1162,12 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
     if connected {
         actions.push(json!({"id":"list_orders","label":"Open orders","settings":false}));
     }
-    if !w.running && !cfg!(feature = "live-first-sweep-mock") {
+    if !w.running
+        && !cfg!(any(
+            feature = "live-first-sweep-mock",
+            feature = "live-first-sweep-v2-sandbox"
+        ))
+    {
         actions.push(json!({"id":"observe","label":"Observation mode","settings":false}));
     }
     view["actions"] = json!(actions);
@@ -2593,7 +2604,7 @@ struct PackageEnvelope {
 fn choices(input: &Invocation) -> R<PackageOutput> {
     let mut requests = Vec::new();
     let mut view = if input.action == "entry_modes" && cfg!(feature = "live-first-sweep") {
-        json!({"title":"Choose entry mode","options":["One limit","First Sweep (3 limits)"],
+        json!({"title":"Choose entry mode","options":["One limit",if cfg!(feature = "live-first-sweep-v2") {"First Sweep (Market + 2 limits)"} else {"First Sweep (3 limits)"}],
             "message":"One limit rests in a known zone. First Sweep waits for the first observed crossing into that zone."})
     } else if input.action == "zone_timeframes" && cfg!(feature = "live-first-sweep") {
         #[cfg(feature = "live-first-sweep")]
@@ -2793,7 +2804,10 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
         if action == "start" || action == "cycle" {
             return Err("This package requires the First Sweep Start action".into());
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(any(
+            feature = "live-first-sweep-mock",
+            feature = "live-first-sweep-v2-sandbox"
+        ))]
         if action == "observe" {
             return Err("Open the offline First Sweep workspace".into());
         }
@@ -3409,7 +3423,10 @@ mod tests {
         assert_eq!(late["status"], "rejected");
     }
 
-    #[cfg(not(feature = "live-first-sweep-mock"))]
+    #[cfg(not(any(
+        feature = "live-first-sweep-mock",
+        feature = "live-first-sweep-v2-sandbox"
+    )))]
     #[test]
     fn observation_preserves_previous_order_evidence_without_adoption_or_dispatch() {
         let mut checkpoint = managed("partial", 0.5);
@@ -4557,7 +4574,11 @@ mod tests {
         assert_eq!(active_state["engine"]["settings"]["symbol"], "MNT-USDT");
         assert_eq!(
             active_state["engine"]["settings"]["entry_mode"],
-            "First Sweep (3 limits)"
+            if cfg!(feature = "live-first-sweep-v2") {
+                "First Sweep (Market + 2 limits)"
+            } else {
+                "First Sweep (3 limits)"
+            }
         );
         assert_eq!(active_state["engine"]["settings"]["zone_timeframe"], "4h");
         assert_eq!(

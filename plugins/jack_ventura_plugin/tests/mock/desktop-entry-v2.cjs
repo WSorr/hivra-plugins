@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const {join} = require('node:path');
 const {Venue, HOUR, origin} = require('./mock-venue.cjs');
+const pluginId = process.env.JACK_PLUGIN_ID ?? 'hivra.contract.jack-ventura-first-sweep-mock.v1';
 
 const [profile, journal, portText] = process.argv.slice(2);
 assert(profile && journal && Number(portText));
@@ -28,7 +29,7 @@ function checkpoint() {
   if (!fs.existsSync(bindingFile)) return null;
   const binding = JSON.parse(fs.readFileSync(bindingFile));
   for (const owner of [binding.owner].filter(name=>/^[a-f0-9]{64}$/.test(name))) {
-    const file = join(root,owner,'plugin_state','hivra.contract.jack-ventura-first-sweep-mock.v1','workspace.v1.json');
+    const file = join(root,owner,'plugin_state',pluginId,'workspace.v1.json');
     if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file));
   }
   return null;
@@ -43,7 +44,8 @@ function advance() {
   if (!generation) {
     generation = runner.generation;
     assert.equal(state.engine.settings.symbol,'DOGE-USDT');
-    assert.equal(state.engine.settings.entry_mode,'First Sweep (3 limits)');
+    assert.equal(state.engine.settings.entry_mode,pluginId.includes('entry-v2-sandbox')
+      ? 'First Sweep (Market + 2 limits)' : 'First Sweep (3 limits)');
     assert.equal(state.engine.settings.zone_timeframe,'4h');
     audit({event:'start',generation,settings:state.engine.settings});
   }
@@ -75,7 +77,7 @@ function advance() {
       assert.equal(plan.stops.reduce((sum,row)=>sum+row.quantity,0),venue.openQuantity);
       assert.equal(plan.takes.reduce((sum,row)=>sum+row.quantity,0),venue.openQuantity);
       audit({event:'partial-protected',quantity:venue.openQuantity,entries:plan.orders,stops:plan.stops,takes:plan.takes});
-      for (const stop of plan.stops) venue.fill(stop.id,stop.quantity);
+      for (const stop of plan.stops) venue.fill(stop.exchange_id ?? stop.id,stop.quantity);
       stage = 'closing-buy';
       return;
     case 'closing-buy':
@@ -102,7 +104,7 @@ function advance() {
       assert.equal(plan.stops[0].quantity,plan.orders[0].leg.filled);
       assert.equal(plan.takes[0].quantity,plan.orders[0].leg.filled);
       audit({event:'second-protected',entries:plan.orders,stops:plan.stops,takes:plan.takes,target:plan.target});
-      venue.fill(plan.takes[0].id,plan.takes[0].quantity);
+      venue.fill(plan.takes[0].exchange_id ?? plan.takes[0].id,plan.takes[0].quantity);
       stage = 'closing-sell';
       return;
     case 'closing-sell':

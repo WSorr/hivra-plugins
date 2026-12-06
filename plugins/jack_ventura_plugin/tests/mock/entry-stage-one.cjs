@@ -6,7 +6,7 @@ const {Venue, symbol, origin} = require('./mock-venue.cjs');
 const modulePath = process.argv[2];
 assert(modulePath, 'Pass the mock WASM module');
 const wasm = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(modulePath))).exports;
-const pluginId = 'hivra.contract.jack-ventura-first-sweep-mock.v1';
+const pluginId = process.env.JACK_PLUGIN_ID ?? 'hivra.contract.jack-ventura-first-sweep-mock.v1';
 const generation = 'a'.repeat(64);
 const venue = new Venue();
 venue.rejectFrame = '15m';
@@ -46,7 +46,8 @@ function drain(output, execution) {
 const settings = {
   symbol, timeframes:'5m', detection_length:7, margin:6.9,
   entry_margin:1, stop_percent:20,
-  entry_mode:'First Sweep (3 limits)', zone_timeframe:'4h',
+  entry_mode: pluginId.includes('entry-v2-sandbox')
+    ? 'First Sweep (Market + 2 limits)' : 'First Sweep (3 limits)', zone_timeframe:'4h',
 };
 let output = invoke('open', null, venue.now);
 output = drain(invoke('connect', output, venue.now, {}, {settings}), {});
@@ -67,12 +68,25 @@ const line = watched[0].line;
 venue.ask = +(line - 0.00002).toFixed(5);
 venue.bid = +(venue.ask - 0.00002).toFixed(5);
 if (process.env.JACK_STAGE_ONE_LOST === '1') venue.mode = 'lost';
+if (process.env.JACK_STAGE_ONE_LOST_PROTECTION === '1') venue.loseProtectionReply = true;
 venue.now += 5000;
 output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
 const plan = output.state.first_sweep.stage_one;
 assert(plan, JSON.stringify(output.view));
 assert.deepEqual(plan.orders.map(o=>o.kind), ['MARKET','LIMIT','LIMIT']);
-assert.equal(venue.sent.length, 5);
+if (process.env.JACK_STAGE_ONE_LOST_PROTECTION === '1') {
+  assert.equal(venue.sent.length, 4, 'No TP may follow an unverified stop');
+  assert.equal(plan.stops[0].status, 'DeliveryUnknown');
+  for (let i=0; i<3; i++) {
+    venue.now += 5000;
+    output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
+  }
+  assert.equal(venue.sent.length, 4, 'A lost conditional reply must not be sent twice');
+  assert.match(output.view.message, /manage the position manually|unverified/i);
+  console.log('PASS: unverified conditional protection blocks duplicates and later mutations');
+  process.exit(0);
+}
+assert.equal(venue.sent.length, 5, JSON.stringify(output.view));
 assert.deepEqual([...venue.orders.values()].map(o=>o.type), ['MARKET','LIMIT','LIMIT','STOP_MARKET','TAKE_PROFIT_MARKET']);
 assert(plan.orders[0].leg.filled > 0);
 assert.equal(plan.stops.length, 1);
