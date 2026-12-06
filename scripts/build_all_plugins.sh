@@ -17,5 +17,7 @@ for plugin_dir in "$ROOT_DIR"/plugins/*; do
   fi
 done
 
+"$ROOT_DIR/scripts/build_plugin_zip.sh" jack_ventura_plugin --entry-v2
+
 echo "All plugin packages built in $ROOT_DIR/dist/plugins"
 
