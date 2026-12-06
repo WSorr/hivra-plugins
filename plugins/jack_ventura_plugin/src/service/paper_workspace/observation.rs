@@ -415,7 +415,13 @@ pub(in crate::service) fn run(input: &Invocation, mut checkpoint: Checkpoint) ->
     output(&checkpoint, view, read, request)
 }
 
-#[cfg(all(test, not(feature = "live-first-sweep-mock")))]
+#[cfg(all(
+    test,
+    not(any(
+        feature = "live-first-sweep-mock",
+        feature = "live-first-sweep-v2-sandbox"
+    ))
+))]
 mod tests {
     use super::*;
     use crate::{service::evaluate_json, PLUGIN_ID};

@@ -47,7 +47,11 @@ impl Quote {
 /// Stage 1 entry prices for the isolated three-order mock. The market leg
 /// uses the observed executable side; the other prices are percentages of
 /// the line itself, independent of zone depth.
-#[cfg(any(test, feature = "live-first-sweep-mock"))]
+#[cfg(any(
+    test,
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2"
+))]
 pub(super) fn stage_one_entry_prices(
     line: f64,
     buy: bool,
@@ -84,7 +88,11 @@ pub(super) fn stage_one_entry_prices(
     Ok([quote.price(buy), first, second])
 }
 
-#[cfg(any(test, feature = "live-first-sweep-mock"))]
+#[cfg(any(
+    test,
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2"
+))]
 pub(super) fn stage_one_entry_budget(
     state: &State,
     zone: &EntryZone,
@@ -105,14 +113,22 @@ pub(super) fn stage_one_entry_budget(
     Ok((prices, quantities, stop))
 }
 
-#[cfg(any(test, feature = "live-first-sweep-mock"))]
+#[cfg(any(
+    test,
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2"
+))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct StageOneOrder {
     pub(super) kind: String,
     pub(super) leg: Leg,
 }
 
-#[cfg(any(test, feature = "live-first-sweep-mock"))]
+#[cfg(any(
+    test,
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2"
+))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct StageOnePlan {
     pub(super) zone: EntryZone,
@@ -133,7 +149,11 @@ pub(super) struct StageOnePlan {
     pub(super) exit_cursor: usize,
 }
 
-#[cfg(any(test, feature = "live-first-sweep-mock"))]
+#[cfg(any(
+    test,
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2"
+))]
 impl StageOnePlan {
     pub(super) fn new(
         state: &State,

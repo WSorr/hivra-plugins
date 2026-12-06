@@ -4,14 +4,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 
 const SWEEP_EXECUTION: bool = cfg!(feature = "live-sweep");
-#[cfg(not(feature = "live-first-sweep-mock"))]
+#[cfg(not(any(
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2-sandbox"
+)))]
 const ENVIRONMENT: &str = "LIVE";
-#[cfg(feature = "live-first-sweep-mock")]
+#[cfg(any(
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2-sandbox"
+))]
 const ENVIRONMENT: &str = "MOCK";
-#[cfg(not(feature = "live-first-sweep-mock"))]
+#[cfg(not(any(
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2-sandbox"
+)))]
 pub const PLUGIN_ID: &str = "hivra.contract.jack-ventura.v1";
 #[cfg(feature = "live-first-sweep-mock")]
 pub const PLUGIN_ID: &str = "hivra.contract.jack-ventura-first-sweep-mock.v1";
+#[cfg(all(
+    feature = "live-first-sweep-v2-sandbox",
+    not(feature = "live-first-sweep-mock")
+))]
+pub const PLUGIN_ID: &str = "hivra.contract.jack-ventura-entry-v2-sandbox.v1";
 const TIMEFRAMES: [(&str, i64); 6] = [
     ("1d", 86_400_000),
     ("4h", 14_400_000),
@@ -62,7 +76,17 @@ enum EntryMode {
     #[serde(rename = "One limit")]
     OneLimit,
     #[default]
-    #[serde(rename = "First Sweep (3 limits)")]
+    #[cfg_attr(
+        feature = "live-first-sweep-v2",
+        serde(
+            rename = "First Sweep (Market + 2 limits)",
+            alias = "First Sweep (3 limits)"
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "live-first-sweep-v2"),
+        serde(rename = "First Sweep (3 limits)")
+    )]
     FirstSweep,
 }
 

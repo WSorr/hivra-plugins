@@ -1,6 +1,6 @@
 //! First Sweep trading runner. The same workspace ABI and persistence
 //! boundary apply to every generated exchange request.
-#[cfg(feature = "live-first-sweep-mock")]
+#[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
 use super::first_sweep::StageOnePlan;
 use super::first_sweep::{Crossing, Ladder, Leg, Managed, Quote, Status};
 use super::{
@@ -16,8 +16,15 @@ use serde_json::{json, value::to_raw_value, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MOCK: bool = cfg!(feature = "live-first-sweep-mock");
+const SANDBOX: bool = cfg!(feature = "live-first-sweep-v2-sandbox");
+const STAGED_ENTRY: bool = cfg!(any(
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2"
+));
 pub(super) const START_LABEL: &str = if MOCK {
     "Start Jack mock"
+} else if SANDBOX {
+    "Start Jack sandbox"
 } else {
     "Start Jack LIVE"
 };
@@ -41,7 +48,7 @@ pub(super) struct Runner {
     watched: Option<(EntryZone, Crossing)>,
     consumed: BTreeSet<(i64, bool)>,
     managed: Option<Managed>,
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stage_one: Option<StageOnePlan>,
     note: String,
@@ -142,25 +149,25 @@ enum Step {
     Recheck(Candidate, crate::AccountSnapshot),
     Batch,
     SingleEntry,
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     StageOnePosted(usize),
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     StageOneExact(usize),
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     StageOnePosition,
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     StageOneStopPosted(usize),
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     StageOneStopExact(usize),
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     StageOneTakePosted(usize),
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     StageOneTakeExact(usize),
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     StageOneExitExact(usize),
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     StageOneCancel(usize),
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     StageOneOpen,
     Exact(Selector),
     Position,
@@ -184,7 +191,7 @@ struct Pending {
 
 pub(super) fn schedule() -> Value {
     json!({"version":2,"action":CYCLE,"interval_seconds":5,"cadence":"fixed","access":access(true),
-    "description":if MOCK {
+    "description":if MOCK || SANDBOX {
         "Jack uses the selected confirmed zone timeframe and submits orders to the offline exchange mock."
     } else {
         "Jack uses the selected confirmed zone timeframe and manages orders on the connected BingX Futures account."
@@ -233,7 +240,13 @@ fn timeframe_label(frame: &str) -> String {
 fn mode_label(mode: EntryMode) -> &'static str {
     match mode {
         EntryMode::OneLimit => "One limit",
-        EntryMode::FirstSweep => "First Sweep (3 limits)",
+        EntryMode::FirstSweep => {
+            if cfg!(feature = "live-first-sweep-v2") {
+                "First Sweep (Market + 2 limits)"
+            } else {
+                "First Sweep (3 limits)"
+            }
+        }
     }
 }
 
@@ -272,7 +285,7 @@ impl Runner {
             watched: None,
             consumed: BTreeSet::new(),
             managed: None,
-            #[cfg(feature = "live-first-sweep-mock")]
+            #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
             stage_one: None,
             note,
             last_closed: None,
@@ -286,7 +299,7 @@ impl Runner {
     }
 
     pub(super) fn has_open_authority(&self) -> bool {
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         if self
             .stage_one
             .as_ref()
@@ -426,7 +439,7 @@ impl Runner {
                 return Ok(None);
             }
         } else if !crossing.observe(zone, quote, clock)? {
-            if MOCK {
+            if STAGED_ENTRY {
                 self.note = format!("Waiting for the first fresh crossing from outside the {frame} line. Entry does not require an opposite target.");
                 return Ok(None);
             }
@@ -465,7 +478,7 @@ impl Runner {
         let price_dp = limits.map_or(8, |account| account.price_precision as usize);
         let qty_dp = limits.map_or(8, |account| account.quantity_precision as usize);
         let frame = timeframe_label(&settings.zone_timeframe);
-        let mut view = json!({"title":"Jack Ventura","summary":format!("{} · {frame} {} · {}", settings.symbol, mode_label(settings.entry_mode), if MOCK { "Offline exchange mock" } else { "BingX LIVE" }),
+        let mut view = json!({"title":"Jack Ventura","summary":format!("{} · {frame} {} · {}", settings.symbol, mode_label(settings.entry_mode), if MOCK || SANDBOX { "Offline exchange mock" } else { "BingX LIVE" }),
             "message":message,"details":"","details_title":"Orders and protection","fields":[],"actions":[],
             "rows":[],"columns":["Client order ID","Price","Quantity","Filled","Status"],"schedule":schedule()});
         if manual_management {
@@ -478,11 +491,14 @@ impl Runner {
         }
         view["actions"] = if running
             && (accepting_entries || self.managed.is_some() || {
-                #[cfg(feature = "live-first-sweep-mock")]
+                #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
                 {
                     self.stage_one.is_some()
                 }
-                #[cfg(not(feature = "live-first-sweep-mock"))]
+                #[cfg(not(any(
+                    feature = "live-first-sweep-mock",
+                    feature = "live-first-sweep-v2"
+                )))]
                 {
                     false
                 }
@@ -564,7 +580,7 @@ impl Runner {
                 ]))
                 .collect::<Vec<_>>());
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         if let Some(plan) = &self.stage_one {
             view["details_title"] = json!("Entry and protection");
             let target = plan.target.as_ref().map_or_else(
@@ -865,7 +881,7 @@ impl Managed {
     }
 }
 
-#[cfg(feature = "live-first-sweep-mock")]
+#[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
 fn stage_one_send(
     runner: &mut Runner,
     c: &Checkpoint,
@@ -916,7 +932,7 @@ fn stage_one_send(
     ))
 }
 
-#[cfg(feature = "live-first-sweep-mock")]
+#[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
 fn stage_one_read(runner: &Runner, symbol: &str, index: usize, now: i64) -> R<(Step, Value)> {
     let order = runner
         .stage_one
@@ -939,7 +955,7 @@ fn stage_one_read(runner: &Runner, symbol: &str, index: usize, now: i64) -> R<(S
     ))
 }
 
-#[cfg(feature = "live-first-sweep-mock")]
+#[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
 fn stage_one_stop_send(
     runner: &mut Runner,
     c: &Checkpoint,
@@ -972,7 +988,7 @@ fn stage_one_stop_send(
         status: Status::Planned,
     };
     leg.begin_dispatch()?;
-    let fields = [
+    let mut fields = vec![
         ("symbol", symbol.into()),
         ("side", if plan.zone.buy { "SELL" } else { "BUY" }.into()),
         ("positionSide", "BOTH".into()),
@@ -987,8 +1003,11 @@ fn stage_one_stop_send(
         ),
         ("reduceOnly", "true".into()),
         ("workingType", "CONTRACT_PRICE".into()),
-        ("clientOrderId", leg.id.clone()),
     ];
+    // BingX documents caller IDs only for MARKET and LIMIT orders.
+    if MOCK {
+        fields.push(("clientOrderId", leg.id.clone()));
+    }
     plan.stops.push(leg);
     Ok((
         Step::StageOneStopPosted(index),
@@ -996,17 +1015,22 @@ fn stage_one_stop_send(
     ))
 }
 
-#[cfg(feature = "live-first-sweep-mock")]
+#[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
 fn stage_one_stop_read(runner: &Runner, symbol: &str, index: usize, now: i64) -> R<(Step, Value)> {
     let leg = runner
         .stage_one
         .as_ref()
         .and_then(|p| p.stops.get(index))
         .ok_or("Unknown staged stop")?;
-    let identity = leg.exchange_id.as_ref().map_or_else(
-        || ("clientOrderId", leg.id.clone()),
-        |id| ("orderId", id.clone()),
-    );
+    let identity = match &leg.exchange_id {
+        Some(id) => ("orderId", id.clone()),
+        None if MOCK => ("clientOrderId", leg.id.clone()),
+        None => {
+            return Err(
+                "Stop delivery has no verified exchange ID; manage the position manually".into(),
+            )
+        }
+    };
     Ok((
         Step::StageOneStopExact(index),
         io(
@@ -1019,7 +1043,7 @@ fn stage_one_stop_read(runner: &Runner, symbol: &str, index: usize, now: i64) ->
     ))
 }
 
-#[cfg(feature = "live-first-sweep-mock")]
+#[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
 fn stage_one_take_send(
     runner: &mut Runner,
     c: &Checkpoint,
@@ -1056,7 +1080,7 @@ fn stage_one_take_send(
         status: Status::Planned,
     };
     leg.begin_dispatch()?;
-    let fields = [
+    let mut fields = vec![
         ("symbol", symbol.into()),
         ("side", if plan.zone.buy { "SELL" } else { "BUY" }.into()),
         ("positionSide", "BOTH".into()),
@@ -1071,8 +1095,10 @@ fn stage_one_take_send(
         ),
         ("reduceOnly", "true".into()),
         ("workingType", "CONTRACT_PRICE".into()),
-        ("clientOrderId", leg.id.clone()),
     ];
+    if MOCK {
+        fields.push(("clientOrderId", leg.id.clone()));
+    }
     plan.takes.push(leg);
     Ok((
         Step::StageOneTakePosted(index),
@@ -1080,17 +1106,22 @@ fn stage_one_take_send(
     ))
 }
 
-#[cfg(feature = "live-first-sweep-mock")]
+#[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
 fn stage_one_take_read(runner: &Runner, symbol: &str, index: usize, now: i64) -> R<(Step, Value)> {
     let leg = runner
         .stage_one
         .as_ref()
         .and_then(|p| p.takes.get(index))
         .ok_or("Unknown staged take-profit")?;
-    let identity = leg.exchange_id.as_ref().map_or_else(
-        || ("clientOrderId", leg.id.clone()),
-        |id| ("orderId", id.clone()),
-    );
+    let identity =
+        match &leg.exchange_id {
+            Some(id) => ("orderId", id.clone()),
+            None if MOCK => ("clientOrderId", leg.id.clone()),
+            None => return Err(
+                "Take-profit delivery has no verified exchange ID; manage the position manually"
+                    .into(),
+            ),
+        };
     Ok((
         Step::StageOneTakeExact(index),
         io(
@@ -1103,7 +1134,7 @@ fn stage_one_take_read(runner: &Runner, symbol: &str, index: usize, now: i64) ->
     ))
 }
 
-#[cfg(feature = "live-first-sweep-mock")]
+#[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
 fn stage_one_owned(plan: &StageOnePlan, index: usize) -> Option<(&Leg, &str, &str)> {
     let entry = if plan.zone.buy { "BUY" } else { "SELL" };
     let exit = if plan.zone.buy { "SELL" } else { "BUY" };
@@ -1119,7 +1150,7 @@ fn stage_one_owned(plan: &StageOnePlan, index: usize) -> Option<(&Leg, &str, &st
     }
 }
 
-#[cfg(feature = "live-first-sweep-mock")]
+#[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
 fn stage_one_owned_mut(
     plan: &mut StageOnePlan,
     index: usize,
@@ -1143,10 +1174,16 @@ fn stage_one_owned_mut(
     }
 }
 
-#[cfg(feature = "live-first-sweep-mock")]
+#[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
 fn stage_one_exit_read(runner: &Runner, symbol: &str, index: usize, now: i64) -> R<(Step, Value)> {
     let plan = runner.stage_one.as_ref().ok_or("Missing staged entry")?;
-    let (leg, _, _) = stage_one_owned(plan, index).ok_or("Unknown staged order")?;
+    let (leg, kind, _) = stage_one_owned(plan, index).ok_or("Unknown staged order")?;
+    if !MOCK && kind != "MARKET" && kind != "LIMIT" && leg.exchange_id.is_none() {
+        return Err(
+            "Conditional order delivery has no verified exchange ID; manage the position manually"
+                .into(),
+        );
+    }
     let identity = leg.exchange_id.as_ref().map_or_else(
         || ("clientOrderId", leg.id.clone()),
         |id| ("orderId", id.clone()),
@@ -1550,7 +1587,7 @@ fn receive(
                     now.max(clock),
                 );
                 if target.is_none()
-                    && !(MOCK && c.engine.settings.entry_mode == EntryMode::FirstSweep)
+                    && !(STAGED_ENTRY && c.engine.settings.entry_mode == EntryMode::FirstSweep)
                 {
                     runner.note = "Blocked · no eligible target in the ready 15m, 30m, 1H, 4H or 1D snapshots.".into();
                     return Ok(None);
@@ -1692,7 +1729,7 @@ fn receive(
                 .ok_or("Runner identity is unavailable")?;
             let mut sizing = crate::State::new(c.engine.settings.clone());
             sizing.account = Some(account);
-            #[cfg(feature = "live-first-sweep-mock")]
+            #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
             if c.engine.settings.entry_mode == EntryMode::FirstSweep {
                 let plan = StageOnePlan::new(
                     &sizing,
@@ -1743,7 +1780,7 @@ fn receive(
             }
             Ok(Some(run.read_exact(None, symbol, now)))
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         Step::StageOnePosted(index) => {
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
             let order = plan
@@ -1762,7 +1799,7 @@ fn receive(
             }
             stage_one_read(runner, symbol, index, now).map(Some)
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         Step::StageOneExact(index) => {
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
             let order = plan
@@ -1787,7 +1824,7 @@ fn receive(
             }
             Ok(read(Step::StageOnePosition, POSITIONS))
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         Step::StageOnePosition => {
             let positions = scoped_positions(&response(result)?, symbol)?;
             let rows = positions.as_array().unwrap();
@@ -2030,7 +2067,7 @@ fn receive(
             runner.note = format!("Position {quantity}; confirmed stop coverage {covered}; waiting for a post-entry opposite target.");
             Ok(None)
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         Step::StageOneStopPosted(index) => {
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
             let leg = plan.stops.get_mut(index).ok_or("Unknown staged stop")?;
@@ -2041,11 +2078,14 @@ fn receive(
             if let Ok(raw) = response(result) {
                 let row = raw.get("order").unwrap_or(&raw);
                 let side = if plan.zone.buy { "SELL" } else { "BUY" };
+                if let Ok(id) = receipt_identity(leg, symbol, "STOP_MARKET", side, row) {
+                    leg.exchange_id = Some(id);
+                }
                 let _ = observe_order(leg, symbol, "STOP_MARKET", side, row);
             }
             stage_one_stop_read(runner, symbol, index, now).map(Some)
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         Step::StageOneStopExact(index) => {
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
             let leg = plan.stops.get_mut(index).ok_or("Unknown staged stop")?;
@@ -2061,7 +2101,7 @@ fn receive(
             );
             Ok(read(Step::StageOnePosition, POSITIONS))
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         Step::StageOneTakePosted(index) => {
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
             let leg = plan
@@ -2075,11 +2115,14 @@ fn receive(
             if let Ok(raw) = response(result) {
                 let row = raw.get("order").unwrap_or(&raw);
                 let side = if plan.zone.buy { "SELL" } else { "BUY" };
+                if let Ok(id) = receipt_identity(leg, symbol, "TAKE_PROFIT_MARKET", side, row) {
+                    leg.exchange_id = Some(id);
+                }
                 let _ = observe_order(leg, symbol, "TAKE_PROFIT_MARKET", side, row);
             }
             stage_one_take_read(runner, symbol, index, now).map(Some)
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         Step::StageOneTakeExact(index) => {
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
             let leg = plan
@@ -2098,7 +2141,7 @@ fn receive(
             );
             Ok(None)
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         Step::StageOneExitExact(index) => {
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
             let (leg, kind, side) =
@@ -2112,7 +2155,7 @@ fn receive(
             }
             Ok(read(Step::StageOnePosition, POSITIONS))
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         Step::StageOneCancel(index) => {
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
             let (leg, kind, side) =
@@ -2123,7 +2166,7 @@ fn receive(
             plan.exit_cursor = 0;
             Ok(read(Step::StageOnePosition, POSITIONS))
         }
-        #[cfg(feature = "live-first-sweep-mock")]
+        #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         Step::StageOneOpen => {
             let raw = response(result)?;
             let rows = scoped_open_orders(&raw, symbol)?;
@@ -2448,11 +2491,14 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         CYCLE => {
             if bind_generation(&mut c, &mut runner, generation.unwrap())?
                 || (!c.new_entries && runner.managed.is_none() && {
-                    #[cfg(feature = "live-first-sweep-mock")]
+                    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
                     {
                         runner.stage_one.is_none()
                     }
-                    #[cfg(not(feature = "live-first-sweep-mock"))]
+                    #[cfg(not(any(
+                        feature = "live-first-sweep-mock",
+                        feature = "live-first-sweep-v2"
+                    )))]
                     {
                         true
                     }
@@ -2470,38 +2516,56 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                         now,
                     ),
                 ))
-            } else if cfg!(feature = "live-first-sweep-mock") && {
-                #[cfg(feature = "live-first-sweep-mock")]
+            } else if cfg!(any(
+                feature = "live-first-sweep-mock",
+                feature = "live-first-sweep-v2"
+            )) && {
+                #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
                 {
                     runner.stage_one.is_some()
                 }
-                #[cfg(not(feature = "live-first-sweep-mock"))]
+                #[cfg(not(any(
+                    feature = "live-first-sweep-mock",
+                    feature = "live-first-sweep-v2"
+                )))]
                 {
                     false
                 }
             } {
-                #[cfg(feature = "live-first-sweep-mock")]
+                #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
                 {
                     let plan = runner.stage_one.as_ref().unwrap();
-                    let total = 3 + plan.stops.len() + plan.takes.len();
-                    let index = (0..total)
-                        .map(|offset| (plan.reconcile_cursor + offset) % total)
-                        .find(|&i| {
-                            stage_one_owned(plan, i).is_some_and(|(leg, _, _)| {
-                                leg.status != Status::Planned && !leg.status.terminal()
-                            })
+                    let unknown_conditional = !MOCK
+                        && plan.stops.iter().chain(&plan.takes).any(|leg| {
+                            leg.status == Status::DeliveryUnknown && leg.exchange_id.is_none()
                         });
-                    index
-                        .map(|i| {
-                            if i < 3 {
-                                stage_one_read(&runner, &c.engine.settings.symbol, i, now)
-                            } else {
-                                stage_one_exit_read(&runner, &c.engine.settings.symbol, i, now)
-                            }
-                        })
-                        .transpose()?
+                    if unknown_conditional {
+                        runner.note = "Blocked · conditional order delivery is unverified. Check the exchange and manage the position manually.".into();
+                        None
+                    } else {
+                        let total = 3 + plan.stops.len() + plan.takes.len();
+                        let index = (0..total)
+                            .map(|offset| (plan.reconcile_cursor + offset) % total)
+                            .find(|&i| {
+                                stage_one_owned(plan, i).is_some_and(|(leg, _, _)| {
+                                    leg.status != Status::Planned && !leg.status.terminal()
+                                })
+                            });
+                        index
+                            .map(|i| {
+                                if i < 3 {
+                                    stage_one_read(&runner, &c.engine.settings.symbol, i, now)
+                                } else {
+                                    stage_one_exit_read(&runner, &c.engine.settings.symbol, i, now)
+                                }
+                            })
+                            .transpose()?
+                    }
                 }
-                #[cfg(not(feature = "live-first-sweep-mock"))]
+                #[cfg(not(any(
+                    feature = "live-first-sweep-mock",
+                    feature = "live-first-sweep-v2"
+                )))]
                 {
                     None
                 }
@@ -2672,7 +2736,7 @@ fn remember_manual_handoff(c: &mut Checkpoint, runner: &Runner) {
     }
     let symbol = &c.engine.settings.symbol;
     c.blocked_symbols.insert(symbol.clone());
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     if let (Some(account), Some(plan)) = (&c.engine.account, &runner.stage_one) {
         let mut unresolved: Vec<UnresolvedOrder> = plan
             .orders
@@ -2735,7 +2799,7 @@ fn bind_generation(c: &mut Checkpoint, runner: &mut Runner, generation: &str) ->
         runner.note = MANUAL_MANAGEMENT.into();
     }
     runner.managed = None;
-    #[cfg(feature = "live-first-sweep-mock")]
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     {
         runner.stage_one = None;
     }
@@ -2759,6 +2823,59 @@ pub(super) fn detach(c: &mut Checkpoint) {
 #[cfg(test)]
 mod status_tests {
     use super::*;
+
+    #[test]
+    fn conditional_protection_uses_exchange_identity_in_live_v2() {
+        use crate::AccountSnapshot;
+
+        const NOW: i64 = 1_796_000_000_000;
+        let mut checkpoint = Checkpoint::default();
+        checkpoint.engine.settings.symbol = "DOGE-USDT".into();
+        checkpoint.engine.settings.entry_margin = 1.0;
+        checkpoint.engine.settings.stop_percent = 20.0;
+        checkpoint.engine.account = Some(AccountSnapshot {
+            symbol: "DOGE-USDT".into(),
+            endpoint: crate::ENVIRONMENT.into(),
+            account_id: "a".repeat(64),
+            account_label: "Isolated account".into(),
+            available_margin: 1.0,
+            long_leverage: 300,
+            short_leverage: 300,
+            price_precision: 5,
+            quantity_precision: 0,
+            min_quantity: 1.0,
+            min_notional: 2.0,
+            observed_at_ms: NOW,
+        });
+        let zone = EntryZone {
+            buy: true,
+            origin_ms: NOW - 28_800_000,
+            known_ms: NOW - 14_400_000,
+            line: 0.06000,
+            far: 0.05970,
+        };
+        let quote = Quote {
+            at: NOW,
+            bid: 0.05997,
+            ask: 0.05999,
+        };
+        let mut runner = Runner::new(&checkpoint, Some(&"b".repeat(64))).unwrap();
+        runner.stage_one = Some(
+            StageOnePlan::new(&checkpoint.engine, zone, quote, &"b".repeat(64), 1, NOW).unwrap(),
+        );
+        let (_, request) =
+            stage_one_stop_send(&mut runner, &checkpoint, "DOGE-USDT", 110.0, NOW).unwrap();
+        let url = request["url"].as_str().unwrap();
+        assert!(url.contains("type=STOP_MARKET"));
+        assert_eq!(url.contains("clientOrderId="), MOCK);
+        if !MOCK {
+            assert!(stage_one_stop_read(&runner, "DOGE-USDT", 0, NOW).is_err());
+            assert!(stage_one_exit_read(&runner, "DOGE-USDT", 3, NOW).is_err());
+        }
+        runner.stage_one.as_mut().unwrap().stops[0].exchange_id = Some("123456".into());
+        let (_, exact) = stage_one_stop_read(&runner, "DOGE-USDT", 0, NOW).unwrap();
+        assert!(exact["url"].as_str().unwrap().contains("orderId=123456"));
+    }
 
     #[test]
     fn status_separates_frame_progress_from_entry_decision() {

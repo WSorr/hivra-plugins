@@ -5,7 +5,8 @@ const HOUR = 3600000;
 const defaultAnchor = Math.floor(1796190300000 / (4 * HOUR)) * 4 * HOUR;
 const symbol = 'DOGE-USDT';
 const liveWire = process.env.JACK_LIVE_WIRE === '1';
-const origin = liveWire ? 'https://open-api.bingx.com' : 'https://bingx-mock.invalid';
+const origin = process.env.JACK_VENUE_ORIGIN ?? (liveWire ? 'https://open-api.bingx.com' : 'https://bingx-mock.invalid');
+assert(['https://open-api.bingx.com','https://bingx-mock.invalid'].includes(origin));
 const span = {'4h':4*HOUR,'15m':HOUR/4,'30m':HOUR/2,'1h':HOUR,'1d':24*HOUR};
 const venueCode = (request, data, code = 0) => ({
   id: request.id, outcome: 'response', status: 200, body: JSON.stringify({code, data}),
@@ -190,7 +191,7 @@ class Venue {
       case '/openApi/swap/v2/trade/order': {
         assert(request.auth);
         if (request.method === 'POST') {
-          if (q.type === 'MARKET' && !liveWire) {
+          if (q.type === 'MARKET') {
             assert.equal(q.price, undefined);
             assert.equal(q.timeInForce, undefined);
             assert.match(q.clientOrderId, /^[0-9a-f]{40}$/);
