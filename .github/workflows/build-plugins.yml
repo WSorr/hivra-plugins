@@ -87,6 +87,7 @@ jobs:
           cargo test --locked -p hivra_jack_ventura_plugin --features live-sweep
           cargo test --locked -p hivra_jack_ventura_plugin --features live-first-sweep
           cargo test --locked -p hivra_jack_ventura_plugin --features live-first-sweep-mock
+          cargo test --locked -p hivra_jack_ventura_plugin --features live-first-sweep-v2
           python3 scripts/validate_catalog.py --self-test --dist-dir dist/candidate-a --allow-unbound-artifacts
 
       - name: Download First Sweep candidate A
