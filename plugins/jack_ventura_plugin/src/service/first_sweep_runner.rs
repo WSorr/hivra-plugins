@@ -2824,6 +2824,7 @@ pub(super) fn detach(c: &mut Checkpoint) {
 mod status_tests {
     use super::*;
 
+    #[cfg(feature = "live-first-sweep-v2")]
     #[test]
     fn conditional_protection_uses_exchange_identity_in_live_v2() {
         use crate::AccountSnapshot;
