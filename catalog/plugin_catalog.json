@@ -32,21 +32,21 @@
       "sha256_hex": "343de49ec0208a5ea6d186a73a301fe2607ee57d843896838019228dd6f2b25b"
     },
     {
-      "id": "jack-ventura-live-test",
+      "id": "jack-ventura-entry-modes-rc2-test",
       "plugin_id": "hivra.contract.jack-ventura.v1",
-      "display_name": "Jack Ventura LIVE test (Hivra test13)",
-      "version": "0.2.12",
+      "display_name": "Jack Ventura Entry Modes RC.2 (Hivra test14)",
+      "version": "0.2.13-entry-modes.rc.2",
       "channel": "test",
       "package_kind": "zip",
-      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.19-plugins/jack_ventura_plugin-0.2.12.zip",
-      "sha256_hex": "9921ab18e45923245d27f61f8786167ac0997acfa78c58b90f085ac49d76c5cb"
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/jack-ventura-0.2.13-entry-modes.rc.2/jack_ventura_plugin-0.2.13-entry-modes.rc.2.zip",
+      "sha256_hex": "20d6746c87e36f39447c50d944a9a3bc5f3f8c9abe13aa336f78d2eed03e6258"
     }
   ],
   "signatures": [
     {
       "algorithm": "ed25519",
       "key_id": "f4757da54ecb6f16431bcfb4fcc947633d6f68c9b4576b69ddb61fc4fe2de7a3",
-      "signature_hex": "cca3c6b3b32ec9a6ae7240ca6341d3687ff963d9375b5bd0e9bf25e179a7e15e287d75ae83c42a4102c8a2940b1fe51792d3f96a951136485bdf68f802d3d00e"
+      "signature_hex": "3b4a20fb635769cf6174cde3376fab9f8863536af3d6df6648777650bb6ad4980b8231097833cd01fc21ad60e2f4344006fbbf5b3d6fd227e7326a5d785f150a"
     }
   ]
 }
