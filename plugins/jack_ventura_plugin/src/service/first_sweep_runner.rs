@@ -674,7 +674,35 @@ fn assignment_fields(settings: &Settings) -> Vec<Value> {
         "source":{"action":"instruments", "access":super::market_access()}
     })];
     fields.extend(entry_fields(settings, true));
+    fields.push(json!({"id":"entry_margin", "label":"Entry margin (USDT)",
+        "type":"number", "value":settings.entry_margin}));
+    fields.push(
+        json!({"id":"stop_percent", "label":"Stop budget (% of margin)",
+        "type":"number", "value":settings.stop_percent}),
+    );
     fields
+}
+
+fn next_assignment_settings(current: &Settings, updates: &Value) -> R<Settings> {
+    let changes = updates
+        .as_object()
+        .ok_or("Invalid next assignment settings")?;
+    let mut configured = json!(current);
+    for key in [
+        "symbol",
+        "entry_mode",
+        "zone_timeframe",
+        "entry_margin",
+        "stop_percent",
+    ] {
+        if let Some(value) = changes.get(key) {
+            configured[key] = value.clone();
+        }
+    }
+    let next: Settings =
+        serde_json::from_value(configured).map_err(|_| "Invalid next assignment settings")?;
+    next.validate()?;
+    Ok(next)
 }
 
 impl Managed {
@@ -2433,15 +2461,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 .settings
                 .as_ref()
                 .ok_or("Choose the next assignment first")?;
-            let mut configured = json!(c.engine.settings);
-            for key in ["symbol", "entry_mode", "zone_timeframe"] {
-                if let Some(value) = updates.get(key) {
-                    configured[key] = value.clone();
-                }
-            }
-            let next: Settings = serde_json::from_value(configured)
-                .map_err(|_| "Invalid instrument, mode or zone timeframe")?;
-            next.validate()?;
+            let next = next_assignment_settings(&c.engine.settings, updates)?;
             let contract = [("symbol", next.symbol.clone())];
             runner.next_assignment = None;
             Some((
@@ -2823,6 +2843,32 @@ pub(super) fn detach(c: &mut Checkpoint) {
 #[cfg(test)]
 mod status_tests {
     use super::*;
+
+    #[test]
+    fn assignment_shows_and_applies_entry_budget_for_start_and_restart() {
+        let current = Settings::default();
+        let fields = assignment_fields(&current);
+        for (id, value) in [
+            ("entry_margin", current.entry_margin),
+            ("stop_percent", current.stop_percent),
+        ] {
+            let field = fields.iter().find(|field| field["id"] == id).unwrap();
+            assert_eq!(field["type"], "number");
+            assert_eq!(field["value"], json!(value));
+        }
+        let next = next_assignment_settings(
+            &current,
+            &json!({"symbol":"BNB-USDT", "zone_timeframe":"1m",
+                "entry_margin":2.5, "stop_percent":15.0}),
+        )
+        .unwrap();
+        assert_eq!(next.symbol, "BNB-USDT");
+        assert_eq!(next.zone_timeframe, "1m");
+        assert_eq!(next.entry_margin, 2.5);
+        assert_eq!(next.stop_percent, 15.0);
+        assert_eq!(next.entry_mode, current.entry_mode);
+        assert!(next_assignment_settings(&current, &json!({"entry_margin":0})).is_err());
+    }
 
     #[cfg(feature = "live-first-sweep-v2")]
     #[test]
