@@ -10,6 +10,7 @@ const pluginId = process.env.JACK_PLUGIN_ID ?? 'hivra.contract.jack-ventura-firs
 const generation = 'a'.repeat(64);
 const venue = new Venue();
 venue.rejectFrame = '15m';
+const entryOnly = process.env.JACK_ENTRY_ONLY === '1';
 
 function invoke(action, current, now, execution = {}, more = {}) {
   const input = Buffer.from(JSON.stringify({
@@ -74,6 +75,25 @@ output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execut
 const plan = output.state.first_sweep.stage_one;
 assert(plan, JSON.stringify(output.view));
 assert.deepEqual(plan.orders.map(o=>o.kind), ['MARKET','LIMIT','LIMIT']);
+if (entryOnly) {
+  assert.equal(venue.sent.length, 3, 'Only three entry orders may be sent');
+  assert.deepEqual([...venue.orders.values()].map(o=>o.type), ['MARKET','LIMIT','LIMIT']);
+  assert(plan.orders[0].leg.filled > 0, 'Market entry must be confirmed');
+  assert.equal(plan.stops.length, 0, 'Entry stage must not place SL');
+  assert.equal(plan.takes.length, 0, 'Entry stage must not place TP');
+  assert.match(output.view.message, /manual|entry/i);
+  const ids = plan.orders.map(o=>o.leg.id);
+  const totalNotional = plan.orders.reduce((sum,o)=>sum+o.leg.quantity*o.leg.price,0);
+  assert(totalNotional <= 300.00001, `One 1 USDT margin cap at 300x was exceeded: ${totalNotional}`);
+  for (let i=0; i<3; i++) {
+    venue.now += 5000;
+    output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
+  }
+  assert.deepEqual(output.state.first_sweep.stage_one.orders.map(o=>o.leg.id), ids);
+  assert.equal(venue.sent.length, 3, 'Repeated cycles must not duplicate entries or place protection');
+  console.log(`PASS: one crossing placed MARKET + 2 LIMIT under one margin cap; market filled; no duplicate, SL or TP; notional=${totalNotional.toFixed(5)}`);
+  process.exit(0);
+}
 if (process.env.JACK_STAGE_ONE_LOST_PROTECTION === '1') {
   assert.equal(venue.sent.length, 4, 'No TP may follow an unverified stop');
   assert.equal(plan.stops[0].status, 'DeliveryUnknown');

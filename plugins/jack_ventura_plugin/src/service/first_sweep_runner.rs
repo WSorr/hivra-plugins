@@ -582,15 +582,23 @@ impl Runner {
         }
         #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         if let Some(plan) = &self.stage_one {
-            view["details_title"] = json!("Entry and protection");
+            view["details_title"] = json!(if cfg!(feature = "live-first-sweep-v2-entry-only") {
+                "Entry orders · manual protection"
+            } else {
+                "Entry and protection"
+            });
             let target = plan.target.as_ref().map_or_else(
                 || "TP awaiting a post-entry opposite zone".to_string(),
                 |target| format!("Fixed {} TP {:.8}", target.timeframe, target.price),
             );
-            view["details"] = json!(format!(
-                "{} line {:.8}; stop {:.8}; {}. MARKET and two limits share one budget.",
-                frame, plan.zone.line, plan.stop_reference, target
-            ));
+            view["details"] = json!(if cfg!(feature = "live-first-sweep-v2-entry-only") {
+                format!("{} line {:.8}. MARKET and two limits share one margin cap. Automatic SL/TP is not active in this entry test; manage fills and remaining limits manually.", frame, plan.zone.line)
+            } else {
+                format!(
+                    "{} line {:.8}; stop {:.8}; {}. MARKET and two limits share one budget.",
+                    frame, plan.zone.line, plan.stop_reference, target
+                )
+            });
             let mut rows = plan
                 .orders
                 .iter()
@@ -1869,6 +1877,23 @@ fn receive(
                 }
                 _ => return Err("Conflicting position on the staged contract".into()),
             };
+            if cfg!(feature = "live-first-sweep-v2-entry-only") {
+                runner.note = if quantity > 0.0 {
+                    format!("Entry confirmed · position {quantity}. Automatic SL/TP is not active in this entry test; manage the position and remaining limits manually.")
+                } else if runner
+                    .stage_one
+                    .as_ref()
+                    .unwrap()
+                    .orders
+                    .iter()
+                    .any(|o| o.leg.filled > 0.0)
+                {
+                    "Position is flat after an entry. Remaining limits require manual review; no new ladder will be sent.".into()
+                } else {
+                    "Entry orders submitted · waiting for exchange fills. Automatic SL/TP is not active in this entry test.".into()
+                };
+                return Ok(None);
+            }
             if quantity > 0.0 {
                 let plan = runner.stage_one.as_mut().unwrap();
                 let entered: f64 = plan.orders.iter().map(|order| order.leg.filled).sum();
@@ -2843,6 +2868,62 @@ pub(super) fn detach(c: &mut Checkpoint) {
 #[cfg(test)]
 mod status_tests {
     use super::*;
+
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    #[test]
+    fn entry_only_position_read_never_sends_sl_or_tp() {
+        use crate::AccountSnapshot;
+
+        const NOW: i64 = 1_796_000_000_000;
+        let mut checkpoint = Checkpoint::default();
+        checkpoint.engine.settings.symbol = "DOGE-USDT".into();
+        checkpoint.engine.account = Some(AccountSnapshot {
+            symbol: "DOGE-USDT".into(),
+            endpoint: crate::ENVIRONMENT.into(),
+            account_id: "a".repeat(64),
+            account_label: "Isolated account".into(),
+            available_margin: 1.0,
+            long_leverage: 300,
+            short_leverage: 300,
+            price_precision: 5,
+            quantity_precision: 0,
+            min_quantity: 1.0,
+            min_notional: 2.0,
+            observed_at_ms: NOW,
+        });
+        let zone = EntryZone {
+            buy: true,
+            origin_ms: NOW - 28_800_000,
+            known_ms: NOW - 14_400_000,
+            line: 0.06000,
+            far: 0.05970,
+        };
+        let quote = Quote {
+            at: NOW,
+            bid: 0.05997,
+            ask: 0.05999,
+        };
+        let mut runner = Runner::new(&checkpoint, Some(&"b".repeat(64))).unwrap();
+        runner.stage_one = Some(
+            StageOnePlan::new(&checkpoint.engine, zone, quote, &"b".repeat(64), 1, NOW).unwrap(),
+        );
+        let result = json!({"outcome":"response", "status":200,
+            "body":json!({"code":0,"data":[{"symbol":"DOGE-USDT",
+                "positionAmt":"100","positionSide":"BOTH","positionId":"42",
+                "avgPrice":"0.05999"}]}).to_string()});
+        assert!(receive(
+            &mut runner,
+            &mut checkpoint,
+            Step::StageOnePosition,
+            &result,
+            NOW
+        )
+        .unwrap()
+        .is_none());
+        let plan = runner.stage_one.as_ref().unwrap();
+        assert!(plan.stops.is_empty() && plan.takes.is_empty());
+        assert!(runner.note.contains("manage the position"));
+    }
 
     #[test]
     fn assignment_shows_and_applies_entry_budget_for_start_and_restart() {
