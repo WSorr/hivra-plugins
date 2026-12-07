@@ -456,9 +456,7 @@ impl Runner {
             };
             return Ok(None);
         }
-        let (zone, _) = self.watched.take().unwrap();
-        self.consumed.insert(key(&zone));
-        Ok(Some(zone))
+        Ok(Some(zone.clone()))
     }
 
     fn status(
@@ -684,10 +682,12 @@ fn assignment_fields(settings: &Settings) -> Vec<Value> {
     fields.extend(entry_fields(settings, true));
     fields.push(json!({"id":"entry_margin", "label":"Entry margin (USDT)",
         "type":"number", "value":settings.entry_margin}));
-    fields.push(
-        json!({"id":"stop_percent", "label":"Stop budget (% of margin)",
-        "type":"number", "value":settings.stop_percent}),
-    );
+    if !cfg!(feature = "live-first-sweep-v2-entry-only") {
+        fields.push(
+            json!({"id":"stop_percent", "label":"Stop budget (% of margin)",
+            "type":"number", "value":settings.stop_percent}),
+        );
+    }
     fields
 }
 
@@ -1802,6 +1802,12 @@ fn receive(
             run.prepare_entries(c, symbol, now).map(Some)
         }
         Step::SingleEntry => {
+            if result["outcome"] != "not_dispatched" {
+                if let Some(run) = runner.managed.as_ref() {
+                    runner.consumed.insert(key(&run.ladder.zone));
+                    runner.watched = None;
+                }
+            }
             let run = runner.managed.as_mut().ok_or("Missing dispatched limit")?;
             let selector = Selector::Entry(0);
             if !run.has_leg(selector) || run.ladder.legs.len() != 1 {
@@ -1818,6 +1824,12 @@ fn receive(
         }
         #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         Step::StageOnePosted(index) => {
+            if index == 0 && result["outcome"] != "not_dispatched" {
+                if let Some(plan) = runner.stage_one.as_ref() {
+                    runner.consumed.insert(key(&plan.zone));
+                    runner.watched = None;
+                }
+            }
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
             let order = plan
                 .orders
@@ -2243,6 +2255,12 @@ fn receive(
             Ok(None)
         }
         Step::Batch => {
+            if result["outcome"] != "not_dispatched" {
+                if let Some(run) = runner.managed.as_ref() {
+                    runner.consumed.insert(key(&run.ladder.zone));
+                    runner.watched = None;
+                }
+            }
             let run = runner.managed.as_mut().ok_or("Missing dispatched ladder")?;
             run.apply_batch(result, symbol)?;
             Ok(Some(run.read_exact(None, symbol, now)))
@@ -2933,7 +2951,12 @@ mod status_tests {
             ("entry_margin", current.entry_margin),
             ("stop_percent", current.stop_percent),
         ] {
-            let field = fields.iter().find(|field| field["id"] == id).unwrap();
+            let field = fields.iter().find(|field| field["id"] == id);
+            if id == "stop_percent" && cfg!(feature = "live-first-sweep-v2-entry-only") {
+                assert!(field.is_none());
+                continue;
+            }
+            let field = field.unwrap();
             assert_eq!(field["type"], "number");
             assert_eq!(field["value"], json!(value));
         }
