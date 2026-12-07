@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLUGIN_NAME="${1:-}"
 
 if [[ -z "$PLUGIN_NAME" ]]; then
-  echo "usage: $0 <plugin_dir_name> [--paper|--first-sweep|--entry-v2]"
+  echo "usage: $0 <plugin_dir_name> [--paper|--first-sweep|--entry-v2|--entry-only]"
   exit 1
 fi
 
@@ -27,8 +27,12 @@ elif [[ "${2:-}" == "--entry-v2" && "$PLUGIN_NAME" == "jack_ventura_plugin" && $
   MANIFEST_PATH="$PLUGIN_DIR/manifest.entry-v2-test.json"
   TARGET_DIR="$TARGET_DIR/entry-v2"
   FEATURE_ARGS=(--features live-first-sweep-v2)
+elif [[ "${2:-}" == "--entry-only" && "$PLUGIN_NAME" == "jack_ventura_plugin" && $# -eq 2 ]]; then
+  MANIFEST_PATH="$PLUGIN_DIR/manifest.entry-only-local.json"
+  TARGET_DIR="$TARGET_DIR/entry-only"
+  FEATURE_ARGS=(--features live-first-sweep-v2-entry-only)
 elif [[ $# -ne 1 ]]; then
-  echo "usage: $0 <plugin_dir_name> [--paper|--first-sweep|--entry-v2]"
+  echo "usage: $0 <plugin_dir_name> [--paper|--first-sweep|--entry-v2|--entry-only]"
   exit 1
 elif [[ "$PLUGIN_NAME" == "jack_ventura_plugin" ]]; then
   FEATURE_ARGS=(--features live-sweep)

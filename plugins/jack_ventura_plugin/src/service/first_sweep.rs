@@ -108,9 +108,73 @@ pub(super) fn stage_one_entry_budget(
     } else {
         zone.far.max(prices[2]) + tick
     };
-    let side = if zone.buy { "long" } else { "short" };
-    let (quantities, _, _) = structural_quantities(state, side, prices, stop, now)?;
+    let quantities = if cfg!(feature = "live-first-sweep-v2-entry-only") {
+        // Entry v2 is sized against one margin ceiling. Protection belongs to
+        // a separate pass and must not veto an otherwise valid entry.
+        entry_only_quantities(state, zone.buy, prices, now)?
+    } else {
+        let side = if zone.buy { "long" } else { "short" };
+        structural_quantities(state, side, prices, stop, now)?.0
+    };
     Ok((prices, quantities, stop))
+}
+
+#[cfg(any(
+    test,
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2"
+))]
+fn entry_only_quantities(state: &State, buy: bool, prices: [f64; 3], now: i64) -> R<[f64; 3]> {
+    state.settings.validate()?;
+    let account = state.account.as_ref().ok_or("Account limits unavailable")?;
+    account.validate()?;
+    if account.symbol != state.settings.symbol
+        || !(now.saturating_sub(60_000)..=now).contains(&account.observed_at_ms)
+    {
+        return Err("Fresh account limits for this contract are required".into());
+    }
+    let leverage = if buy {
+        account.long_leverage
+    } else {
+        account.short_leverage
+    };
+    let cap = state.settings.entry_margin.min(account.available_margin) * f64::from(leverage);
+    let scale = 10_f64.powi(account.quantity_precision as i32);
+    let mut minimum_units = [0.0; 3];
+    for (i, price) in prices.iter().copied().enumerate() {
+        if !price.is_finite() || price <= 0.0 {
+            return Err("Invalid entry price".into());
+        }
+        let required = account.min_quantity.max(account.min_notional / price);
+        let mut units = (required * scale).ceil().max(1.0);
+        if units / scale < account.min_quantity || units / scale * price < account.min_notional {
+            units += 1.0;
+        }
+        minimum_units[i] = units;
+    }
+    let notional = |units: &[f64; 3]| {
+        units
+            .iter()
+            .zip(prices)
+            .map(|(units, price)| units / scale * price)
+            .sum::<f64>()
+    };
+    let minimum = notional(&minimum_units);
+    if !minimum.is_finite() || minimum > cap {
+        return Err("Exchange minimums for 3 legs exceed the available margin cap".into());
+    }
+    let additional = ((cap - minimum) * scale / prices.iter().sum::<f64>()).floor();
+    if !additional.is_finite() || additional >= (1_u64 << 53) as f64 {
+        return Err("Authorized quantity exceeds the exact exchange step range".into());
+    }
+    let mut units = minimum_units.map(|minimum| minimum + additional);
+    if notional(&units) > cap {
+        units = minimum_units.map(|minimum| minimum + (additional - 1.0).max(0.0));
+    }
+    if notional(&units) > cap {
+        return Err("Rounded sizes exceed the authorized entry margin".into());
+    }
+    Ok(units.map(|units| units / scale))
 }
 
 #[cfg(any(
@@ -684,13 +748,23 @@ mod tests {
         assert_eq!(prices, [0.05999, 0.05940, 0.05880]);
         assert!(stop < prices[2]);
         let notional: f64 = prices.iter().zip(quantities).map(|(p, q)| p * q).sum();
+        assert!(notional <= 300.0);
+        assert!(prices.iter().zip(quantities).all(|(p, q)| p * q >= 2.0));
         let risk: f64 = prices
             .iter()
             .zip(quantities)
             .map(|(p, q)| (p - stop) * q)
             .sum();
-        assert!(notional <= 300.0);
-        assert!(risk <= 0.20);
+        if cfg!(feature = "live-first-sweep-v2-entry-only") {
+            assert!(risk > 0.20, "entry-only sizing must not use the SL budget");
+            let mut too_small = doge();
+            too_small.settings.entry_margin = 0.01;
+            assert!(stage_one_entry_budget(&too_small, &zone, inside, inside.at)
+                .unwrap_err()
+                .contains("margin cap"));
+        } else {
+            assert!(risk <= 0.20);
+        }
         let plan =
             StageOnePlan::new(&doge(), zone.clone(), inside, "generation", 1, inside.at).unwrap();
         assert_eq!(
