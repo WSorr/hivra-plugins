@@ -284,7 +284,14 @@ impl Crossing {
             self.previous = None;
             return Err(error);
         }
-        if quote.at < zone.known_ms || self.entered {
+        if quote.at < zone.known_ms {
+            return Ok(false);
+        }
+        if self.entered {
+            if quote.outside(zone) {
+                self.entered = false;
+                self.previous = Some(quote);
+            }
             return Ok(false);
         }
         let previous = self.previous;
@@ -715,6 +722,25 @@ mod tests {
             at,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn rejected_preflight_can_rearm_only_after_a_new_outside_quote() {
+        let zone = zone();
+        let mut crossing = Crossing::default();
+        assert!(!crossing.observe(&zone, quote(NOW, 0.06001), NOW).unwrap());
+        assert!(crossing
+            .observe(&zone, quote(NOW + 1000, 0.05999), NOW + 1000)
+            .unwrap());
+        assert!(!crossing
+            .observe(&zone, quote(NOW + 2000, 0.05998), NOW + 2000)
+            .unwrap());
+        assert!(!crossing
+            .observe(&zone, quote(NOW + 3000, 0.06001), NOW + 3000)
+            .unwrap());
+        assert!(crossing
+            .observe(&zone, quote(NOW + 4000, 0.05999), NOW + 4000)
+            .unwrap());
     }
 
     fn dispatch_and_open(ladder: &mut Ladder) {
