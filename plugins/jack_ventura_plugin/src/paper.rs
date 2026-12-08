@@ -1108,6 +1108,15 @@ impl Review {
         })
     }
 
+    #[cfg(any(test, feature = "live-first-sweep"))]
+    pub(super) fn entry_snapshot_ready(&self, timeframe: &str) -> bool {
+        self.listing_ms.is_some()
+            && self
+                .frames
+                .get(timeframe)
+                .is_some_and(|frame| frame.calculation.last_open.is_some() && !frame.interrupted)
+    }
+
     #[cfg(any(
         test,
         feature = "live-first-sweep",
