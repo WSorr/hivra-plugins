@@ -118,6 +118,185 @@ function orders(s) { return [...s.venue.orders.values()]; }
 function types(s) { return orders(s).map(order => order.type); }
 function test(name, fn) { fn(); console.log('PASS', name); }
 
+// Dec 8, 2026 in Moscow. The confirmed line and far boundary come from the
+// VPS checkpoint. Fill IDs identify public BingX executions. The mock uses a
+// one-tick spread around the indicated side when a full book was unavailable.
+const dogeSweeps = [
+  {
+    time: '18:28',
+    outside: { at: 1796743696184, bid: 0.04806, ask: 0.04807 }, // BUY 407140964
+    inside: { at: 1796743704186, bid: 0.04803, ask: 0.04804 }, // BUY 407140970
+    after: { at: 1796743728184, bid: 0.04805, ask: 0.04806 }, // BUY 407140996
+  },
+  {
+    time: '18:36',
+    outside: { at: 1796744160914, bid: 0.04809, ask: 0.04810 }, // SELL 407141511
+    inside: { at: 1796744166186, bid: 0.04803, ask: 0.04804 }, // BUY 407141518
+    after: { at: 1796744176184, bid: 0.04804, ask: 0.04805 }, // BUY 407141535
+  },
+];
+
+function doge5m(episode, configure = () => {}) {
+  const s = session({tf:'5m', fixture:venue => {
+    venue.now = episode.outside.at - 5000;
+    venue.delay = 0;
+    configure(venue);
+  }});
+  s.state().review.listing_ms = 1635350400000;
+  const frame = s.frame();
+  frame.calculation.last_open = Math.floor(episode.outside.at / 300_000) * 300_000 - 300_000;
+  frame.sellside = [{
+    origin_ms: 1796695200000, first_known_ms: 1796742600000, revised_ms: 1796742600000,
+    line: 0.04806, top: 0.04806, bottom: 0.04784265724676826, touched: false, sweep: null,
+  }];
+  return s;
+}
+
+function replayQuote(s, quote) {
+  s.venue.now = quote.at;
+  price(s, quote.ask, quote.bid);
+  s.tick(0);
+}
+
+function lastEntry(s) { return s.state().entry_journal.decisions.at(-1); }
+
+for (const episode of dogeSweeps) {
+  test(`DOGE 5m ${episode.time} sends MARKET and two limits with the recorded crossing`, () => {
+    const recheckAt = episode.inside.at + 1000;
+    const afterAt = recheckAt + 1000;
+    const s = doge5m(episode, venue => {
+      const answer = venue.answer.bind(venue);
+      let crossingBookSeen = false;
+      venue.answer = req => {
+        if (new URL(req.url).pathname.endsWith('/bookTicker') &&
+            venue.now >= episode.inside.at && venue.now < afterAt) {
+          if (crossingBookSeen) venue.now += 1000;
+          crossingBookSeen = true;
+        }
+        return answer(req);
+      };
+    });
+    replayQuote(s, episode.outside);
+    assert.deepEqual(types(s), []);
+    replayQuote(s, episode.inside);
+    assert.deepEqual(types(s), ['MARKET', 'LIMIT', 'LIMIT']);
+    const entry = lastEntry(s);
+    assert.equal(entry.timeframe, '5m');
+    assert.equal(entry.zone.line, 0.04806);
+    assert.deepEqual(entry.before, [episode.outside]);
+    assert.deepEqual(entry.outside, episode.outside);
+    assert.deepEqual(entry.inside, episode.inside);
+    assert.deepEqual(entry.recheck, {...episode.inside, at:recheckAt});
+    assert.deepEqual(entry.after, [{...episode.inside, at:afterAt}]);
+    assert.equal(entry.market.status, 'exchange_confirmed');
+    s.reload();
+    assert.match(s.view().details, /MARKET order confirmed by BingX/);
+  });
+}
+
+test('DOGE 5m 18:28 preserves the expired preflight and the quote after it', () => {
+  const [episode] = dogeSweeps;
+  const s = doge5m(episode, venue => {
+    const answer = venue.answer.bind(venue);
+    venue.answer = req => {
+      const result = answer(req);
+      if (venue.now === episode.inside.at && new URL(req.url).pathname.endsWith('/user/balance')) {
+        venue.now = episode.after.at;
+        price({venue}, episode.after.ask, episode.after.bid);
+      }
+      return result;
+    };
+  });
+  replayQuote(s, episode.outside);
+  replayQuote(s, episode.inside);
+  assert.deepEqual(types(s), []);
+  const entry = lastEntry(s);
+  assert.deepEqual(entry.outside, episode.outside);
+  assert.deepEqual(entry.inside, episode.inside);
+  assert.equal(entry.market.status, 'not_sent');
+  assert.match(entry.market.reason, /Final quote and order sizing check.*Preflight outlived/);
+  replayQuote(s, episode.after);
+  s.reload();
+  assert.match(s.view().message, /Waiting/);
+  assert.match(s.view().details, /MARKET not sent.*Preflight outlived/);
+  assert.deepEqual(lastEntry(s).after, [episode.after]);
+});
+
+test('DOGE 5m 18:36 records a MARKET refused by the host before dispatch', () => {
+  const [, episode] = dogeSweeps;
+  let dispatchRequests = 0;
+  const s = doge5m(episode, venue => {
+    const answer = venue.answer.bind(venue);
+    venue.answer = req => {
+      if (req.method === 'POST' && new URL(req.url).searchParams.get('type') === 'MARKET') {
+        dispatchRequests++;
+        return {id:req.id, outcome:'not_dispatched', error:'access_unavailable'};
+      }
+      return answer(req);
+    };
+  });
+  replayQuote(s, episode.outside);
+  replayQuote(s, episode.inside);
+  assert.equal(dispatchRequests, 1);
+  assert.deepEqual(types(s), []);
+  assert.deepEqual(lastEntry(s).recheck, episode.inside);
+  assert.deepEqual(lastEntry(s).market, {
+    status:'not_sent', reason:'The host denied access before dispatch',
+  });
+  replayQuote(s, episode.after);
+  s.reload();
+  assert.match(s.view().details, /MARKET not sent · The host denied access/);
+  assert.equal(s.state().entry_journal.decisions.length, 1);
+  assert.deepEqual(lastEntry(s).after, [episode.after]);
+});
+
+test('DOGE 5m 18:36 records a first observation inside and keeps the reason on restart', () => {
+  const [, episode] = dogeSweeps;
+  const s = doge5m(episode);
+  assert.equal(s.state().entry_journal, undefined, 'Older empty checkpoints need no journal');
+  replayQuote(s, episode.inside);
+  replayQuote(s, episode.after);
+  const entry = lastEntry(s);
+  assert.deepEqual(entry.before, []);
+  assert.equal(entry.outside, null);
+  assert.deepEqual(entry.inside, episode.inside);
+  assert.deepEqual(entry.after, [episode.after]);
+  assert.equal(entry.market.status, 'not_sent');
+  assert.match(entry.market.reason, /first observed quote.*already inside/);
+  assert.equal(s.state().entry_journal.decisions.length, 1);
+  assert.deepEqual(types(s), []);
+  s.restart();
+  s.reload();
+  assert.deepEqual(s.state().entry_journal.quotes, []);
+  assert.deepEqual(lastEntry(s), entry);
+  assert.match(s.view().details, /MARKET not sent.*already inside/);
+});
+
+test('entry diagnostics stay bounded and yield space to the workspace checkpoint', () => {
+  const [, episode] = dogeSweeps;
+  const s = doge5m(episode);
+  replayQuote(s, episode.inside);
+  for (let i = 0; i < 16; i++) {
+    replayQuote(s, {...episode.after, at:episode.after.at + i * 1000});
+  }
+  assert.equal(s.state().entry_journal.quotes.length, 12);
+  assert.equal(s.state().entry_journal.decisions.length, 1);
+  assert.equal(lastEntry(s).after.length, 3);
+
+  const state = s.checkpoint();
+  state.first_sweep.context_errors.fixture = '';
+  const withoutJournal = JSON.parse(JSON.stringify(state));
+  delete withoutJournal.first_sweep.entry_journal;
+  const available = 32 * 1024 - Buffer.byteLength(JSON.stringify(withoutJournal));
+  assert(available > 32);
+  state.first_sweep.context_errors.fixture = 'x'.repeat(available - 32);
+  assert(Buffer.byteLength(JSON.stringify(state)) > 32 * 1024);
+  s.reload();
+  assert.equal(s.state().entry_journal, undefined);
+  assert.equal(s.checkpoint().engine.settings.symbol, symbol);
+  assert.deepEqual(types(s), []);
+});
+
 test('local Start confirms the selected contract only after the grant is active', () => {
   const s = session({savedSymbol:'TRB-USDT', trace:true});
   const savedAccount = s.checkpoint().engine.account;
@@ -337,9 +516,11 @@ test('partial MARKET and a lost receipt wait for exact fill and matching positio
   buy(s, lower.line);
   s.reload(); s.tick();
   assert.deepEqual(types(s), ['MARKET']);
+  assert.equal(lastEntry(s).market.status, 'delivery_unconfirmed');
   exactUnavailable = false;
   s.tick();
   assert.deepEqual(types(s), ['MARKET']);
+  assert.equal(lastEntry(s).market.status, 'exchange_confirmed');
   assert(s.state().stage_one.orders[0].leg.filled > 0);
   positionUnavailable = false;
   s.tick();

@@ -370,6 +370,11 @@ pub(super) struct Crossing {
 
 impl Crossing {
     #[cfg(feature = "live-first-sweep")]
+    pub(super) fn previous_quote(&self) -> Option<Quote> {
+        self.previous
+    }
+
+    #[cfg(feature = "live-first-sweep")]
     pub(super) fn outside_quote(&self, zone: &EntryZone, now: i64) -> Option<Quote> {
         self.previous
             .filter(|quote| quote.outside(zone) && quote.validate(now).is_ok())

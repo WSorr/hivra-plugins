@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, value::to_raw_value, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod entry_journal;
+use entry_journal::{EntryJournal, Market};
+
 const MOCK: bool = cfg!(feature = "live-first-sweep-mock");
 const SANDBOX: bool = cfg!(feature = "live-first-sweep-v2-sandbox");
 const ENTRY_ONLY: bool = cfg!(feature = "live-first-sweep-v2-entry-only");
@@ -58,6 +61,8 @@ pub(super) struct Runner {
     zone_watches: Vec<(EntryZone, Crossing)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_quote: Option<Quote>,
+    #[serde(default, skip_serializing_if = "EntryJournal::is_empty")]
+    entry_journal: EntryJournal,
     consumed: BTreeSet<(i64, bool)>,
     managed: Option<Managed>,
     #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
@@ -202,6 +207,22 @@ enum Step {
     ConfirmContract,
 }
 
+impl Step {
+    fn entry_preflight_stage(&self) -> Option<&'static str> {
+        match self {
+            Self::CheckPosition(_) => Some("Position check"),
+            Self::CheckOrders(_) => Some("Open order check"),
+            Self::CheckMode(_) => Some("Position mode check"),
+            Self::AccountUid(_) => Some("Account identity check"),
+            Self::Balance(_) => Some("Balance check"),
+            Self::Leverage(..) => Some("Leverage check"),
+            Self::EntryContract(..) => Some("Contract limits check"),
+            Self::Recheck(..) => Some("Final quote and order sizing check"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Pending {
     generation: String,
@@ -321,6 +342,7 @@ impl Runner {
             generation: generation.map(str::to_owned),
             zone_watches: Vec::new(),
             last_quote: None,
+            entry_journal: EntryJournal::default(),
             consumed: BTreeSet::new(),
             managed: None,
             #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
@@ -442,6 +464,7 @@ impl Runner {
         clock: i64,
         now: i64,
         settings: &Settings,
+        revision: u64,
     ) -> R<Option<(EntryZone, Option<Quote>)>> {
         let now = now.max(clock);
         quote.validate(now)?;
@@ -449,6 +472,9 @@ impl Runner {
             return Ok(None);
         }
         let previous = self.last_quote.replace(quote);
+        if ENTRY_ONLY && settings.entry_mode == EntryMode::FirstSweep {
+            self.entry_journal.observe(revision, quote);
+        }
         let frame = timeframe_label(&settings.zone_timeframe);
         if !self
             .review
@@ -480,6 +506,7 @@ impl Runner {
 
         let old_watches = std::mem::take(&mut self.zone_watches);
         let mut crossed = Vec::new();
+        let mut unarmed: Option<(EntryZone, &str)> = None;
         for zone in zones {
             // A line only inherits a sample if we observed this exact geometry.
             let mut watch = old_watches
@@ -487,6 +514,24 @@ impl Runner {
                 .find(|(old, _)| old == &zone)
                 .map_or_else(Crossing::default, |(_, watch)| watch.clone());
             let outside = watch.outside_quote(&zone, now);
+            let before = watch.previous_quote();
+            if ENTRY_ONLY
+                && outside.is_none()
+                && quote.inside(&zone)
+                && !before.is_some_and(|earlier| earlier.inside(&zone))
+                && !self.entry_journal.visit_logged(revision, &zone)
+                && unarmed.as_ref().is_none_or(|(other, _)| {
+                    (zone.line - quote.price(zone.buy)).abs()
+                        < (other.line - quote.price(other.buy)).abs()
+                })
+            {
+                let reason = match before {
+                    None => "The first observed quote for this line was already inside",
+                    Some(earlier) if earlier.outside(&zone) => "The outside quote had expired",
+                    Some(_) => "No fresh outside quote preceded this inside quote",
+                };
+                unarmed = Some((zone.clone(), reason));
+            }
             if watch.observe(&zone, quote, now)? {
                 if let Some(outside) = outside {
                     crossed.push((zone.clone(), outside));
@@ -507,6 +552,29 @@ impl Runner {
                     .total_cmp(&progress(b, *b_outside))
                     .then_with(|| key(a).cmp(&key(b)))
             });
+        if ENTRY_ONLY {
+            if let Some((zone, outside)) = &first {
+                self.entry_journal.record(
+                    settings,
+                    revision,
+                    zone.clone(),
+                    Some(*outside),
+                    quote,
+                    Market::Checking,
+                );
+            } else if let Some((zone, reason)) = unarmed {
+                self.entry_journal.record(
+                    settings,
+                    revision,
+                    zone,
+                    None,
+                    quote,
+                    Market::NotSent {
+                        reason: reason.into(),
+                    },
+                );
+            }
+        }
         if first.is_none() {
             self.note = if self.zone_watches.is_empty() {
                 format!("Waiting for an unused {frame} zone.")
@@ -576,6 +644,7 @@ impl Runner {
             if self.note.starts_with("Manual check:") {
                 view["message"] = json!(format!("{MANUAL_MANAGEMENT} {}", self.note));
             }
+            self.entry_journal.append_to_view(&mut view);
             return view;
         }
         view["actions"] = if running
@@ -798,6 +867,7 @@ impl Runner {
                     .join(", ")
             ));
         }
+        self.entry_journal.append_to_view(&mut view);
         view
     }
 
@@ -1960,7 +2030,9 @@ fn receive(
                 runner.zone_watches.clear();
                 return Ok(None);
             }
-            if let Some((zone, outside)) = runner.selected(quote, clock, now, &c.engine.settings)? {
+            if let Some((zone, outside)) =
+                runner.selected(quote, clock, now, &c.engine.settings, c.assignment_revision)?
+            {
                 let target = (!ENTRY_ONLY)
                     .then(|| {
                         runner
@@ -2117,6 +2189,7 @@ fn receive(
             }
             let new_quote = book_quote(result, symbol)?;
             new_quote.validate(now)?;
+            runner.entry_journal.recheck(new_quote);
             if new_quote.at < candidate.quote.at
                 || (new_quote.at == candidate.quote.at && new_quote != candidate.quote)
             {
@@ -2215,6 +2288,16 @@ fn receive(
                 order.leg.observe(Status::Rejected, 0.0)?;
                 #[cfg(feature = "live-first-sweep-v2-entry-only")]
                 {
+                    if order.kind == "MARKET" {
+                        let reason = if result["error"] == "access_unavailable" {
+                            "The host denied access before dispatch"
+                        } else {
+                            "The host confirmed non-dispatch"
+                        };
+                        runner.entry_journal.delivery(Market::NotSent {
+                            reason: reason.into(),
+                        });
+                    }
                     order.leg.terminal_confirmed = true;
                     order.note = Some("Not sent · the host confirmed non-dispatch.".into());
                     return Ok(read(Step::EntryOnlyPosition(now), POSITIONS));
@@ -2238,6 +2321,14 @@ fn receive(
                 } else {
                     let _ = observe_order(&mut order.leg, symbol, &order.kind, side, row);
                 }
+            }
+            if ENTRY_ONLY && order.kind == "MARKET" {
+                let outcome = if order.leg.exchange_id.is_some() {
+                    Market::ExchangeConfirmed
+                } else {
+                    Market::DeliveryUnconfirmed
+                };
+                runner.entry_journal.delivery(outcome);
             }
             stage_one_read(runner, symbol, index, now).map(Some)
         }
@@ -2271,6 +2362,9 @@ fn receive(
             plan.reconcile_cursor = (index + 1) % total;
             #[cfg(feature = "live-first-sweep-v2-entry-only")]
             {
+                if order.kind == "MARKET" {
+                    runner.entry_journal.delivery(Market::ExchangeConfirmed);
+                }
                 if index == 0
                     && (order.leg.filled > 0.0
                         || (order.kind == "LIMIT" && order.leg.status != Status::Rejected))
@@ -2301,14 +2395,13 @@ fn receive(
             entry_only_position(runner, c, symbol, &response(result)?, requested_at, now)
         }
         #[cfg(feature = "live-first-sweep-v2-entry-only")]
-        Step::EntryOnlyAddQuote(position_checked_at) => entry_only_add_on(
-            runner,
-            c,
-            symbol,
-            book_quote(result, symbol)?,
-            position_checked_at,
-            now,
-        ),
+        Step::EntryOnlyAddQuote(position_checked_at) => {
+            let quote = book_quote(result, symbol)?;
+            if quote.validate(now).is_ok() {
+                runner.entry_journal.observe(c.assignment_revision, quote);
+            }
+            entry_only_add_on(runner, c, symbol, quote, position_checked_at, now)
+        }
         #[cfg(feature = "live-first-sweep-v2-entry-only")]
         Step::EntryOnlyOpen(requested_at) => {
             if !(requested_at..=requested_at + 15_000).contains(&now) {
@@ -2915,6 +3008,10 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                     .map(|previous| previous.review.clone())
             })
             .flatten();
+        let journal = c.first_sweep.as_mut().map(|previous| {
+            previous.entry_journal.end_assignment();
+            std::mem::take(&mut previous.entry_journal)
+        });
         c.retire_assignment()?;
         if let Some(account) = target_account {
             c.engine = crate::State::new(next);
@@ -2925,6 +3022,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         c.observation = None;
         c.sweep_assignment = false;
         let mut runner = Runner::new(&c, generation)?;
+        runner.entry_journal = journal.unwrap_or_default();
         if let Some(review) = review {
             runner.review = review;
             runner
@@ -3003,6 +3101,9 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         "stop" => {
             c.new_entries = false;
             runner.zone_watches.clear();
+            runner
+                .entry_journal
+                .not_sent("New entries were stopped during the checks before submission".into());
             runner.note =
                 "New entries disabled · previously accepted orders can still fill.".into();
             None
@@ -3031,10 +3132,18 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         }
         CYCLE if !active || generation.is_none() => {
             runner.zone_watches.clear();
+            runner
+                .entry_journal
+                .not_sent("Runner authority ended during the checks before submission".into());
             runner.note = "Blocked · runner authority is unavailable.".into();
             None
         }
         CYCLE => {
+            if runner.pending_id.is_some() {
+                runner
+                    .entry_journal
+                    .not_sent("The next cycle started before the checks completed".into());
+            }
             if bind_generation(&mut c, &mut runner, generation.unwrap())?
                 || (!c.new_entries && runner.managed.is_none() && {
                     #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
@@ -3231,6 +3340,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                     .filter(|&at| (at..=at + 15_000).contains(&now)),
                 _ => context.managed_book_at,
             };
+            let preflight_stage = context.step.entry_preflight_stage();
             match receive(&mut runner, &mut c, context.step, result, now) {
                 Ok(None) if managed_book_at.is_some() => {
                     let clock = managed_book_at.take().unwrap();
@@ -3244,6 +3354,9 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                     None
                 }
                 Err(reason) => {
+                    if let Some(stage) = preflight_stage {
+                        runner.entry_journal.not_sent(format!("{stage} · {reason}"));
+                    }
                     if !runner.has_open_authority() {
                         runner.managed = None;
                         #[cfg(any(
@@ -3269,6 +3382,12 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     }) {
         return Err("Entry Only permits only new entry orders".into());
     }
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    if request.as_ref().is_some_and(|(step, request)| {
+        request["method"] == "POST" && matches!(step, Step::StageOnePosted(0))
+    }) {
+        runner.entry_journal.dispatch_requested();
+    }
     let zip_context = request.as_ref().map(|(step, request)| Pending {
         generation: generation.unwrap().to_string(),
         revision: c.assignment_revision,
@@ -3285,6 +3404,29 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             .as_ref()
             .map(|pending| pending.request_id.clone());
     }
+    c.first_sweep = Some(runner);
+    let checkpoint_error = "First Sweep checkpoint exceeds its workspace bound";
+    let context = to_raw_value(&zip_context).map_err(|_| "Cannot save First Sweep continuation")?;
+    if context.get().len() > 16 * 1024 {
+        return Err(checkpoint_error.into());
+    }
+    let state = loop {
+        let state = to_raw_value(&c).map_err(|_| "Cannot save First Sweep checkpoint")?;
+        if state.get().len() <= 32 * 1024 {
+            break state;
+        }
+        // Diagnostic history must never preclude saving an order checkpoint.
+        if !c
+            .first_sweep
+            .as_mut()
+            .unwrap()
+            .entry_journal
+            .discard_oldest()
+        {
+            return Err(checkpoint_error.into());
+        }
+    };
+    let runner = c.first_sweep.as_ref().unwrap();
     let symbol = &c.engine.settings.symbol;
     // Open projects the same ownership boundary as the scheduled cycle.
     // Leave the checkpoint and handoff transition to that cycle.
@@ -3322,12 +3464,6 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 .collect::<Vec<_>>()
                 .join(", "),
         ));
-    }
-    c.first_sweep = Some(runner);
-    let state = to_raw_value(&c).map_err(|_| "Cannot save First Sweep checkpoint")?;
-    let context = to_raw_value(&zip_context).map_err(|_| "Cannot save First Sweep continuation")?;
-    if state.get().len() > 32 * 1024 || context.get().len() > 16 * 1024 {
-        return Err("First Sweep checkpoint exceeds its workspace bound".into());
     }
     Ok(PackageOutput {
         state,
@@ -3403,6 +3539,7 @@ fn bind_generation(c: &mut Checkpoint, runner: &mut Runner, generation: &str) ->
     if previous.as_deref().is_none_or(|value| value == generation) {
         return Ok(false);
     }
+    runner.entry_journal.end_assignment();
     remember_manual_handoff(c, runner);
     if runner.has_open_authority() {
         runner.note = MANUAL_MANAGEMENT.into();
