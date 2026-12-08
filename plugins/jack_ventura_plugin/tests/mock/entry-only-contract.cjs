@@ -12,7 +12,7 @@ assert.deepEqual(WebAssembly.Module.imports(moduleBytes), []);
 const sweep = 'First Sweep (Market + 2 limits)';
 const pluginId = 'hivra.contract.jack-ventura.v1';
 
-function session({mode = sweep, tf = '4h', fixture = () => {}, trace = false} = {}) {
+function session({mode = sweep, tf = '4h', savedSymbol = symbol, fixture = () => {}, trace = false} = {}) {
   const wasm = new WebAssembly.Instance(moduleBytes).exports;
   const venue = new Venue();
   venue.rejectFrame = '15m';
@@ -70,9 +70,13 @@ function session({mode = sweep, tf = '4h', fixture = () => {}, trace = false} = 
     }
   }
   run('open');
-  run('connect', {settings});
+  run('connect', {settings:{...settings, symbol:savedSymbol}});
   execution = {running:true, runner_generation:'b'.repeat(64), scope:view.schedule};
-  run('start_first_sweep', {execution:{...execution, preparing_start:true}, settings});
+  const preparation = invoke('start_first_sweep', {
+    execution:{runner_generation:execution.runner_generation, preparing_start:true},
+    settings
+  });
+  assert.deepEqual(accept(preparation), [], 'Local Start must finish without capability requests');
   function tick(ms = 5000) { venue.now += ms; run('first_sweep_cycle'); }
   const frame = () => state.first_sweep.review.frames[tf];
   return {
@@ -112,6 +116,26 @@ function sell(s, line) {
 function orders(s) { return [...s.venue.orders.values()]; }
 function types(s) { return orders(s).map(order => order.type); }
 function test(name, fn) { fn(); console.log('PASS', name); }
+
+test('local Start confirms the selected contract only after the grant is active', () => {
+  const s = session({savedSymbol:'TRB-USDT', trace:true});
+  const savedAccount = s.checkpoint().engine.account;
+  assert.equal(savedAccount.symbol, 'TRB-USDT');
+  assert.equal(s.checkpoint().engine.settings.symbol, symbol);
+  const before = s.venue.calls.length;
+  s.tick();
+  const [contract] = s.venue.calls.slice(before);
+  assert.equal(s.venue.calls.length, before + 1);
+  assert.equal(contract.method, 'GET');
+  assert(contract.path.endsWith('/quote/contracts'));
+  assert.equal(contract.signed, false);
+  const account = s.checkpoint().engine.account;
+  assert.equal(account.symbol, symbol);
+  assert.equal(account.account_id, savedAccount.account_id);
+  s.tick();
+  assert(s.venue.calls.slice(before + 1).some(call => call.path.endsWith('/bookTicker')));
+  assert.deepEqual(types(s), []);
+});
 
 test('inside at startup, equality, duplicate timestamp and a gap require a new crossing', () => {
   let duplicateAt;

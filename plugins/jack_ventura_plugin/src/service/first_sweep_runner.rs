@@ -191,7 +191,7 @@ enum Step {
     Cancel(Selector),
     VerifyManual(i64, ManualCheck),
     PrepareInstrument(Settings),
-    StartInstrument(Settings),
+    ConfirmContract,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1920,28 +1920,23 @@ fn receive(
             runner.next_assignment = Some(AssignmentDraft { settings, account });
             Ok(None)
         }
-        Step::StartInstrument(settings) => {
+        Step::ConfirmContract => {
             let raw = response(result)?;
-            let row = super::contract_row(&raw, &settings.symbol)?;
+            let row = super::contract_row(&raw, symbol)?;
             let mut account = c
                 .engine
                 .account
                 .clone()
                 .ok_or("The account is no longer connected")?;
-            account.symbol.clone_from(&settings.symbol);
+            account.symbol = symbol.into();
             account.price_precision = super::contract_precision(&row["pricePrecision"])?;
             account.quantity_precision = super::contract_precision(&row["quantityPrecision"])?;
             account.min_quantity = number(&row["tradeMinQuantity"])?;
             account.min_notional = number(&row["tradeMinUSDT"])?;
-            account.observed_at_ms = now;
             account.validate()?;
-            c.engine.settings = settings;
             c.engine.account = Some(account);
-            c.new_entries = !c.blocked_symbols.contains(&c.engine.settings.symbol);
-            runner.note = format!(
-                "Contract details confirmed for {}. Waiting for fresh market data.",
-                c.engine.settings.symbol
-            );
+            runner.note =
+                format!("Contract details confirmed for {symbol}. Waiting for fresh market data.");
             Ok(None)
         }
         Step::Clock => {
@@ -2839,7 +2834,6 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     let action = input.action.as_str();
     let switching = action.starts_with(START_SWITCH_PREFIX);
     let now = input.observed_at_ms;
-    let mut start_instrument = None;
     if action == START || switching {
         if execution["preparing_start"] != true {
             return Err("Owner-authorized Start for First Sweep is required".into());
@@ -2849,9 +2843,6 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             .account
             .as_ref()
             .ok_or("Connect the Futures account first")?;
-        if account.symbol != c.engine.settings.symbol {
-            return Err("Refresh the account limits for the selected contract".into());
-        }
         if action == START
             && c.first_sweep
                 .as_ref()
@@ -2900,12 +2891,6 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             let mut merged = json!(next);
             merged.as_object_mut().unwrap().extend(changes.clone());
             next = serde_json::from_value(merged).map_err(|_| "Invalid First Sweep settings")?;
-            if c.blocked_symbols.contains(&next.symbol) {
-                return Err("Check manual close before starting this contract".into());
-            }
-            if next.symbol != account.symbol {
-                start_instrument = Some(next.clone());
-            }
             None
         } else {
             None
@@ -2940,8 +2925,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 .enable_ladder_frame(&c.engine.settings.zone_timeframe);
         }
         c.first_sweep = Some(runner);
-        c.new_entries =
-            start_instrument.is_none() && !c.blocked_symbols.contains(&c.engine.settings.symbol);
+        c.new_entries = !c.blocked_symbols.contains(&c.engine.settings.symbol);
     }
     let mut runner = c
         .first_sweep
@@ -2972,20 +2956,20 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     let can_prepare = (active || execution["enabled"] == true)
         && generation.is_some()
         && runner.generation.as_deref() == generation;
+    // The local host commits the assignment and grant together after Start.
+    // Confirm limits for a different contract only in the authorized cycle.
+    let contract_changed = c
+        .engine
+        .account
+        .as_ref()
+        .is_some_and(|account| account.symbol != c.engine.settings.symbol);
+    if action == START && contract_changed {
+        runner.note = format!(
+            "Waiting to confirm contract details for {}.",
+            c.engine.settings.symbol
+        );
+    }
     let request = match action {
-        START if start_instrument.is_some() => {
-            let settings = start_instrument.as_ref().unwrap();
-            Some((
-                Step::StartInstrument(settings.clone()),
-                io(
-                    CONTRACT,
-                    "GET",
-                    &[("symbol", settings.symbol.clone())],
-                    false,
-                    now,
-                ),
-            ))
-        }
         START | "open" => None,
         _ if switching => None,
         PREPARE_SWITCH => {
@@ -3162,6 +3146,17 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 {
                     None
                 }
+            } else if contract_changed {
+                Some((
+                    Step::ConfirmContract,
+                    io(
+                        CONTRACT,
+                        "GET",
+                        &[("symbol", c.engine.settings.symbol.clone())],
+                        false,
+                        now,
+                    ),
+                ))
             } else {
                 let path = VENUE_CLOCK_URL
                     .split_once(".com")
@@ -3184,11 +3179,8 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 .ok_or("Missing First Sweep exchange receipt")?;
             let checking_manual = matches!(context.step, Step::VerifyManual(..));
             settling_switch = matches!(context.step, Step::PrepareInstrument(_));
-            let starting_instrument = matches!(context.step, Step::StartInstrument(_));
             if if settling_switch {
                 !can_prepare
-            } else if starting_instrument {
-                execution["enabled"] != true && !active
             } else if checking_manual {
                 execution["enabled"] != true
             } else {
@@ -3297,7 +3289,10 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     let mut view = runner.status(
         &c.engine.settings,
         active,
-        c.engine.account.as_ref(),
+        c.engine
+            .account
+            .as_ref()
+            .filter(|account| account.symbol == *symbol),
         manual_management,
         c.new_entries,
         now,
