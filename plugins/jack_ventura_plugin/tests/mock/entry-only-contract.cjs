@@ -1,0 +1,377 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+process.env.JACK_LIVE_WIRE = '1';
+const {Venue, symbol, venueCode, HOUR} = require('./mock-venue.cjs');
+
+const [modulePath, tracePath] = process.argv.slice(2);
+assert(modulePath, 'Usage: node entry-only-contract.cjs MODULE_WASM [NATIVE_TRACE]');
+const moduleBytes = new WebAssembly.Module(fs.readFileSync(modulePath));
+assert.deepEqual(WebAssembly.Module.imports(moduleBytes), []);
+const sweep = 'First Sweep (Market + 2 limits)';
+const pluginId = 'hivra.contract.jack-ventura.v1';
+
+function session({mode = sweep, tf = '4h', fixture = () => {}, trace = false} = {}) {
+  const wasm = new WebAssembly.Instance(moduleBytes).exports;
+  const venue = new Venue();
+  venue.rejectFrame = '15m';
+  venue.dailyEntry = true;
+  fixture(venue);
+  const settings = {symbol, timeframes:'5m', zone_timeframe:tf, detection_length:7,
+    margin:6.9, entry_margin:1, entry_mode:mode};
+  let state, context, view, execution = {};
+
+  function invoke(action, more = {}) {
+    const input = {
+      api_version:2, schema_version:1, host_method:'workspace', plugin_id:pluginId,
+      action, state:state ?? null, context:context ?? null,
+      observed_at_ms:venue.now, execution, ...more,
+    };
+    const bytes = Buffer.from(JSON.stringify(input));
+    const ptr = wasm.hivra_alloc_v1(bytes.length);
+    assert(ptr);
+    new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
+    let packed;
+    try { packed = wasm.hivra_evaluate_v1(ptr, bytes.length); }
+    finally { wasm.hivra_dealloc_v1(ptr, bytes.length); }
+    assert(packed > 0n);
+    const out = Number(packed >> 32n), size = Number(packed & 0xffffffffn);
+    let output;
+    try { output = JSON.parse(Buffer.from(wasm.memory.buffer, out, size).toString()); }
+    finally { wasm.hivra_dealloc_v1(out, size); }
+    if (trace && tracePath && action !== 'open') {
+      fs.appendFileSync(tracePath, JSON.stringify({input, output}) + '\n');
+    }
+    return output;
+  }
+
+  function accept(output) {
+    assert.equal(output.status, 'executed', output.error_message);
+    ({state, context, view} = output.result);
+    return output.result.requests;
+  }
+  function run(action, more) {
+    let requests = accept(invoke(action, more));
+    for (let i = 0; requests.length; i++) {
+      assert(i < 100 && requests.length === 1);
+      const [request] = requests;
+      const url = new URL(request.url);
+      if (request.method !== 'GET') {
+        assert.equal(request.method, 'POST');
+        assert(url.pathname.endsWith('/trade/order'));
+        assert(['MARKET','LIMIT'].includes(url.searchParams.get('type')));
+        for (const field of ['stopLoss','takeProfit','reduceOnly','stopPrice']) {
+          assert(!url.searchParams.has(field));
+        }
+      }
+      const result = request.background ? venue.background(request) : venue.answer(request);
+      requests = accept(invoke(request.continuation, {result}));
+    }
+  }
+  run('open');
+  run('connect', {settings});
+  execution = {running:true, runner_generation:'b'.repeat(64), scope:view.schedule};
+  run('start_first_sweep', {execution:{...execution, preparing_start:true}, settings});
+  function tick(ms = 5000) { venue.now += ms; run('first_sweep_cycle'); }
+  const frame = () => state.first_sweep.review.frames[tf];
+  return {
+    venue, tick, frame, state:() => state.first_sweep, view:() => view,
+    reload() { run('open'); },
+    restart() {
+      execution = {...execution, runner_generation:'c'.repeat(64)};
+      tick();
+    },
+    ready() {
+      for (let i = 0; i < 80; i++) {
+        tick();
+        const f = frame();
+        const lower = f.sellside.find(z => !z.sweep);
+        const upper = f.buyside.find(z => !z.sweep);
+        if (f.calculation.last_open !== null && lower && upper) {
+          tick();
+          return {lower, upper};
+        }
+      }
+      assert.fail(view.message);
+    },
+  };
+}
+
+function price(s, ask, bid = +(ask - 0.00002).toFixed(5)) {
+  s.venue.ask = ask;
+  s.venue.bid = bid;
+}
+function buy(s, line) { price(s, +(line - 0.00002).toFixed(5)); s.tick(); }
+function sell(s, line) {
+  const bid = +(line + 0.00002).toFixed(5);
+  price(s, +(bid + 0.00002).toFixed(5), bid);
+  s.tick();
+}
+function orders(s) { return [...s.venue.orders.values()]; }
+function types(s) { return orders(s).map(order => order.type); }
+function test(name, fn) { fn(); console.log('PASS', name); }
+
+test('inside at startup, equality, duplicate timestamp and a gap require a new crossing', () => {
+  let duplicateAt;
+  const s = session({fixture:venue => {
+    venue.ask = 0.05995;
+    venue.bid = 0.05993;
+    const original = venue.answer.bind(venue);
+    venue.answer = req => {
+      const reply = original(req);
+      if (!duplicateAt || !new URL(req.url).pathname.endsWith('/bookTicker')) return reply;
+      const body = JSON.parse(reply.body);
+      body.data.book_ticker.time = duplicateAt;
+      return {...reply, body:JSON.stringify(body)};
+    };
+  }});
+  const {lower} = s.ready();
+  assert(s.venue.ask < lower.line);
+  assert.deepEqual(types(s), []);
+  price(s, +(lower.line + 0.00004).toFixed(5)); s.tick();
+  price(s, lower.line); s.tick();
+  assert.deepEqual(types(s), [], 'Equality is only a touch');
+  duplicateAt = s.state().last_quote.at - 1;
+  buy(s, lower.line);
+  assert.deepEqual(types(s), [], 'A delayed inside quote cannot trigger');
+  duplicateAt = undefined;
+  s.tick(16000);
+  assert.deepEqual(types(s), [], 'No trade can be replayed across a quote gap');
+  price(s, +(lower.line + 0.00004).toFixed(5)); s.tick();
+  price(s, lower.line); s.tick();
+  buy(s, lower.line);
+  assert.deepEqual(types(s), ['MARKET','LIMIT','LIMIT']);
+});
+
+test('a later BUY works even when the previous quote was nearest a sell trigger', () => {
+  const s = session();
+  const {lower, upper} = s.ready();
+  const nearUpper = +(upper.line - 0.00005).toFixed(5);
+  price(s, nearUpper); s.tick();
+  assert(Math.abs(upper.line - s.venue.bid) < Math.abs(s.venue.ask - lower.line));
+  buy(s, lower.line);
+  assert.deepEqual(types(s), ['MARKET','LIMIT','LIMIT']);
+  assert(orders(s).every(order => order.side === 'BUY'));
+});
+
+test('a revised line cannot borrow an outside sample from its old geometry', () => {
+  const s = session();
+  s.ready();
+  const lower = s.frame().sellside.find(zone => !zone.sweep);
+  // Change only the retained zone revision in this synthetic checkpoint.
+  lower.line = +(s.venue.ask + 0.00006).toFixed(5);
+  lower.revised_ms = s.venue.now;
+  s.tick();
+  assert.deepEqual(types(s), []);
+  price(s, +(lower.line + 0.00004).toFixed(5)); s.tick();
+  buy(s, lower.line);
+  assert.deepEqual(types(s), ['MARKET','LIMIT','LIMIT']);
+});
+
+test('one quote move selects the first line crossed along it', () => {
+  const s = session();
+  const {lower} = s.ready();
+  const firstLine = +(lower.line + 0.00012).toFixed(5);
+  s.frame().sellside.unshift({...lower, line:firstLine, origin_ms:lower.origin_ms - 4 * HOUR});
+  s.tick();
+  buy(s, lower.line);
+  assert.deepEqual(types(s), ['MARKET','LIMIT','LIMIT']);
+  assert.equal(s.state().stage_one.zone.line, firstLine);
+});
+
+test('the last confirmed zone is usable while the next active candle is loading', () => {
+  const s = session();
+  const {lower} = s.ready();
+  const lastOpen = s.frame().calculation.last_open;
+  s.venue.now = lastOpen + 8 * HOUR + 20000;
+  s.venue.historyDelay = 60000;
+  s.tick();
+  buy(s, lower.line);
+  assert.deepEqual(types(s), ['MARKET','LIMIT','LIMIT']);
+  assert.equal(s.frame().calculation.last_open, lastOpen);
+});
+
+test('a proven active history gap blocks a new entry until contiguous recovery', () => {
+  let shortPage = false;
+  const s = session({fixture:venue => {
+    const original = venue.answer.bind(venue);
+    venue.answer = req => {
+      const url = new URL(req.url);
+      if (shortPage && url.pathname.endsWith('/klines') && url.searchParams.get('interval') === '4h') {
+        return venueCode(req, []);
+      }
+      return original(req);
+    };
+  }});
+  const {lower} = s.ready();
+  const lastOpen = s.frame().calculation.last_open;
+  s.venue.now = lastOpen + 8 * HOUR + 20000;
+  shortPage = true;
+  for (let i=0; i<10 && !s.frame().interrupted; i++) s.tick();
+  assert(s.frame().interrupted);
+  buy(s, lower.line);
+  assert.deepEqual(types(s), []);
+  assert.equal(s.frame().calculation.last_open, lastOpen);
+  shortPage = false;
+  for (let i=0; i<10 && s.frame().interrupted; i++) s.tick();
+  assert(!s.frame().interrupted);
+  assert.equal(s.frame().calculation.last_open, lastOpen + 4 * HOUR);
+  s.tick();
+  assert.deepEqual(types(s), [], 'Recovery cannot replay a crossing');
+  price(s, +(lower.line + 0.00004).toFixed(5)); s.tick();
+  buy(s, lower.line);
+  assert.deepEqual(types(s), ['MARKET','LIMIT','LIMIT']);
+});
+
+test('zero fill makes no add-ons and a fresh outside quote can rearm the same zone', () => {
+  let cancelled = false;
+  const s = session({fixture:venue => {
+    const fill = venue.fill.bind(venue);
+    venue.fill = (id, qty) => {
+      const order = venue.orders.get(id);
+      if (!cancelled && order.type === 'MARKET') {
+        cancelled = true;
+        order.status = 'CANCELLED';
+      } else fill(id, qty);
+    };
+  }});
+  const {lower} = s.ready();
+  buy(s, lower.line);
+  for (let i=0; i<5; i++) s.tick();
+  assert.deepEqual(types(s), ['MARKET']);
+  assert.equal(s.venue.openQuantity, 0);
+  assert.match(s.state().last_closed, /zero fill/);
+  price(s, +(lower.line + 0.00004).toFixed(5)); s.tick();
+  buy(s, lower.line);
+  assert.deepEqual(types(s), ['MARKET','MARKET','LIMIT','LIMIT']);
+  assert.equal(new Set(s.venue.sent).size, 4);
+});
+
+test('partial MARKET and a lost receipt wait for exact fill and matching position', () => {
+  let exactUnavailable = true, positionUnavailable = true;
+  const s = session({trace:true, fixture:venue => {
+    venue.mode = 'lost';
+    const original = venue.answer.bind(venue);
+    const fill = venue.fill.bind(venue);
+    venue.fill = (id, qty) => fill(id, Math.floor(qty / 2));
+    venue.answer = req => {
+      const path = new URL(req.url).pathname;
+      if (path.endsWith('/trade/order') && req.method === 'GET' && exactUnavailable) {
+        return venueCode(req, {}, 109421);
+      }
+      if (path.endsWith('/user/positions') && positionUnavailable && venue.sent.length) {
+        return venueCode(req, []);
+      }
+      return original(req);
+    };
+  }});
+  const {lower} = s.ready();
+  buy(s, lower.line);
+  s.reload(); s.tick();
+  assert.deepEqual(types(s), ['MARKET']);
+  exactUnavailable = false;
+  s.tick();
+  assert.deepEqual(types(s), ['MARKET']);
+  assert(s.state().stage_one.orders[0].leg.filled > 0);
+  positionUnavailable = false;
+  s.tick();
+  assert.deepEqual(types(s), ['MARKET','LIMIT','LIMIT']);
+  const market = orders(s)[0];
+  assert.equal(market.status, 'PARTIALLYFILLED');
+  assert.equal(s.venue.openQuantity, Number(market.executedQty));
+  assert.match(s.view().details, /filled at average/);
+});
+
+test('a refused add-on keeps the confirmed MARKET and the accepted sibling', () => {
+  let rejected = false;
+  const s = session({fixture:venue => {
+    const original = venue.answer.bind(venue);
+    venue.answer = req => {
+      const url = new URL(req.url);
+      if (!rejected && req.method === 'POST' && url.searchParams.get('type') === 'LIMIT') {
+        rejected = true;
+        return {id:req.id, outcome:'not_dispatched'};
+      }
+      return original(req);
+    };
+  }});
+  buy(s, s.ready().lower.line);
+  s.tick();
+  assert.deepEqual(types(s), ['MARKET','LIMIT']);
+  assert(s.venue.openQuantity > 0);
+  assert.match(s.view().details, /host confirmed non-dispatch/);
+});
+
+test('the two add-ons share only the margin left after the actual fill', () => {
+  const s = session({fixture:venue => {
+    const fill = venue.fill.bind(venue);
+    venue.fill = (id, qty) => {
+      fill(id, qty);
+      const order = venue.orders.get(id);
+      if (order.type === 'MARKET') order.avgPrice = String(venue.ask * 1.2);
+    };
+  }});
+  buy(s, s.ready().lower.line);
+  const [market, first, second] = orders(s);
+  assert.equal(orders(s).length, 3);
+  const total = Number(market.executedQty) * Number(market.avgPrice)
+    + [first, second].reduce((sum, order) => sum + Number(order.origQty) * Number(order.price), 0);
+  assert(total <= 300);
+  assert.match(s.view().details, /remaining margin after the fill/);
+});
+
+test('First Sweep uses the selected 1D line and ignores a separate 4H crossing', () => {
+  const s = session({tf:'1d'});
+  const daily = s.ready().lower;
+  assert(Math.abs(daily.line - 0.0588) < 1e-8);
+  buy(s, 0.06);
+  assert.deepEqual(types(s), []);
+  buy(s, daily.line);
+  assert.deepEqual(types(s), ['MARKET','LIMIT','LIMIT']);
+  assert.equal(s.state().stage_one.zone.line, daily.line);
+  assert(s.venue.calls.some(call => call.interval === '1d'));
+});
+
+test('One limit uses the selected 1D midpoint and keeps its exit manual', () => {
+  const s = session({tf:'1d', mode:'One limit'});
+  for (let i=0; i<80 && !s.venue.sent.length; i++) s.tick();
+  assert.deepEqual(types(s), ['LIMIT']);
+  const [order] = orders(s);
+  const zone = s.state().stage_one.zone;
+  assert(Math.abs(zone.line - 0.0588) < 1e-8);
+  assert.equal(Number(order.price), Math.floor((zone.line + zone.far) / 2 * 100000 + 1e-8) / 100000);
+  s.venue.fill(order.clientOrderId, Number(order.origQty));
+  s.reload(); s.tick(); s.tick();
+  assert.deepEqual(types(s), ['LIMIT']);
+  assert.match(s.view().message, /Entry confirmed/);
+});
+
+test('manual cleanup permits a second entry without replacing the runner', () => {
+  const s = session();
+  const {lower, upper} = s.ready();
+  buy(s, lower.line);
+  assert.deepEqual(types(s), ['MARKET','LIMIT','LIMIT']);
+  // These are operator actions inside the fixture, independent of Jack.
+  s.venue.openQuantity = 0;
+  s.tick();
+  assert.equal(s.venue.sent.length, 3);
+  for (const order of orders(s).slice(1)) order.status = 'CANCELLED';
+  for (let i=0; i<5; i++) s.tick();
+  assert.match(s.state().last_closed, /Manually closed/);
+  price(s, 0.061); s.tick();
+  sell(s, upper.line);
+  assert.deepEqual(types(s), ['MARKET','LIMIT','LIMIT','MARKET','LIMIT','LIMIT']);
+  assert(orders(s).slice(3).every(order => order.side === 'SELL'));
+});
+
+test('new runner generation takes no authority over a partial old entry', () => {
+  const s = session();
+  buy(s, s.ready().lower.line);
+  const before = JSON.stringify(orders(s));
+  s.restart();
+  s.reload();
+  for (let i=0; i<3; i++) s.tick();
+  assert.equal(JSON.stringify(orders(s)), before);
+  assert.match(s.view().message, /manual management/);
+});

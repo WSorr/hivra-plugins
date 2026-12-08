@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
 const {join} = require('node:path');
-const {Venue, HOUR, origin} = require('./mock-venue.cjs');
+const {Venue, HOUR, origin, armedZone } = require('./mock-venue.cjs');
 const pluginId = process.env.JACK_PLUGIN_ID ?? 'hivra.contract.jack-ventura-first-sweep-mock.v1';
 
 const [profile, journal, portText] = process.argv.slice(2);
@@ -50,7 +50,7 @@ function advance() {
     audit({event:'start',generation,settings:state.engine.settings});
   }
   assert.equal(runner.generation,generation,'Only one Start is permitted');
-  const watched = runner.watched?.[0];
+  const watched = armedZone(runner);
   const plan = runner.stage_one;
   switch (stage) {
     case 'warming':

@@ -375,7 +375,7 @@ fn access(write: bool) -> Value {
     let mut access = market_access();
     access["network"].as_array_mut().unwrap().push(json!({
         "origin":TRADE_ORIGIN,
-        "methods":if !write {json!(["GET"])} else if SWEEP_EXECUTION && !cfg!(feature = "live-first-sweep") {json!(["GET","POST"])} else {json!(["GET","POST","DELETE"])},
+        "methods":if !write {json!(["GET"])} else if (SWEEP_EXECUTION && !cfg!(feature = "live-first-sweep")) || cfg!(feature = "live-first-sweep-v2-entry-only") {json!(["GET","POST"])} else {json!(["GET","POST","DELETE"])},
         "credential":CREDENTIAL
     }));
     access["credentials"] = json!({(CREDENTIAL):[
@@ -1005,7 +1005,9 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
                 .into()
         }
     } else if c.engine.account.is_none() {
-        if SWEEP_EXECUTION {
+        if cfg!(feature = "live-first-sweep-v2-entry-only") {
+            "Connect a BingX Futures account to configure entries.".into()
+        } else if SWEEP_EXECUTION {
             "Connect a BingX LIVE account\nChoose your instrument and risk settings before starting real trading.".into()
         } else {
             "Connect an account to trade\nChoose your instrument, entry margin and stop budget before Start.".into()
@@ -1101,6 +1103,9 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
     } else if c.last_trade.is_some() {
         message.push_str("\n\nLast trade result requires a fresh exchange read.");
     }
+    if cfg!(feature = "live-first-sweep-v2-entry-only") {
+        message.push_str("\nManage exits and any unfilled orders manually.");
+    }
     view["message"] = json!(message);
     view["summary"] = json!(format!(
         "BingX · {ENVIRONMENT} · {} · {}\n{} · Entry margin {} USDT · Stop budget {}% of margin",
@@ -1183,7 +1188,11 @@ fn presentation(c: &mut Checkpoint, w: &mut Work, now: i64) -> R<Value> {
     #[cfg(feature = "live-first-sweep")]
     {
         let fields = view["fields"].as_array_mut().unwrap();
-        fields.retain(|field| field["id"] != "timeframes");
+        fields.retain(|field| {
+            field["id"] != "timeframes"
+                && !(cfg!(feature = "live-first-sweep-v2-entry-only")
+                    && field["id"] == "stop_percent")
+        });
         let settings = &c.engine.settings;
         for (index, field) in first_sweep_runner::entry_fields(settings, false)
             .into_iter()
@@ -4241,8 +4250,10 @@ mod tests {
             let mut expected = vec![
                 ("symbol", json!(c.engine.settings.symbol)),
                 ("entry_margin", json!(c.engine.settings.entry_margin)),
-                ("stop_percent", json!(c.engine.settings.stop_percent)),
             ];
+            if !cfg!(feature = "live-first-sweep-v2-entry-only") {
+                expected.push(("stop_percent", json!(c.engine.settings.stop_percent)));
+            }
             if !cfg!(feature = "live-first-sweep") {
                 expected.push(("timeframes", json!(c.engine.settings.timeframes)));
             }

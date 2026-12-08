@@ -10,7 +10,7 @@ assert(modulePath, 'Pass the First Sweep WASM path');
 const wasm = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(modulePath))).exports;
 assert.equal(wasm.hivra_plugin_abi_version(), 2);
 
-const {Venue, symbol, venueCode, origin, liveWire} = require('./mock-venue.cjs');
+const {Venue, symbol, venueCode, origin, liveWire, armedZone } = require('./mock-venue.cjs');
 const pluginId = liveWire ? 'hivra.contract.jack-ventura.v1' : 'hivra.contract.jack-ventura-first-sweep-mock.v1';
 const gen = 'a'.repeat(64);
 const settings = {symbol, timeframes: '5m', detection_length: 7, margin: 6.9, entry_margin: 1, stop_percent: 20};
@@ -196,9 +196,9 @@ function waitUntil(venue, output, execution, predicate) {
 }
 
 function cross(venue, output, execution, buy, sequence) {
-  const watch = output.state.first_sweep.watched;
-  assert(watch && watch[0].buy === buy, JSON.stringify(watch));
-  const line = watch[0].line;
+  const watch = armedZone(output.state.first_sweep, buy);
+  assert(watch && watch.buy === buy, JSON.stringify(watch));
+  const line = watch.line;
   venue.ask = +((buy ? line - 0.00002 : line + 0.00004).toFixed(5));
   venue.bid = +(venue.ask-0.00002).toFixed(5);
   const tick = cycle(venue,output,execution);
@@ -245,7 +245,7 @@ assert.equal(venue.batches.length,1);
 
 venue.bid = 0.06400;
 venue.ask = 0.06402;
-output = waitUntil(venue,output,execution,out=>out.state.first_sweep.watched?.[0]?.buy === false);
+output = waitUntil(venue,output,execution,out=>armedZone(out.state.first_sweep, false));
 let secondDelay;
 ({output,elapsed:secondDelay} = cross(venue,output,execution,false,2));
 const second = output.state.first_sweep.managed.ladder;
@@ -351,7 +351,7 @@ assert.deepEqual(newStart.requests,[]);
 assert.equal(manual.batches.length,1);
 manual.bid=0.06051;
 manual.ask=0.06053;
-const newOutside=waitUntil(manual,newStart,takingOver,out=>out.state.first_sweep.watched?.[0]?.buy);
+const newOutside=waitUntil(manual,newStart,takingOver,out=>armedZone(out.state.first_sweep, true));
 let newTrade=cross(manual,newOutside,takingOver,true,2).output;
 for(let i=0;i<4;i++) newTrade=cycle(manual,newTrade,takingOver).output;
 assert.equal(manual.batches.length,2);
@@ -360,7 +360,7 @@ assert(oldOrders.every(order=>order.status==='CANCELLED'));
 
 const unresolvedVenue=new Venue();
 const unresolvedSetup=warmed(unresolvedVenue);
-const unresolvedLine=unresolvedSetup.output.state.first_sweep.watched[0].line;
+const unresolvedLine=armedZone(unresolvedSetup.output.state.first_sweep, true).line;
 unresolvedVenue.ask=+(unresolvedLine - 0.00002).toFixed(5);
 unresolvedVenue.bid=+(unresolvedVenue.ask - 0.00002).toFixed(5);
 unresolvedVenue.mode='lost';
@@ -387,7 +387,7 @@ assert.equal(unresolvedVenue.batches.length,1);
 const slow = new Venue();
 const slowSetup = warmed(slow);
 slow.delay = 2300;
-const slowLine = slowSetup.output.state.first_sweep.watched[0].line;
+const slowLine = armedZone(slowSetup.output.state.first_sweep, true).line;
 slow.ask = +(slowLine - 0.00002).toFixed(5);
 slow.bid = +(slow.ask - 0.00002).toFixed(5);
 const stale = cycle(slow,slowSetup.output,slowSetup.execution);
@@ -523,7 +523,7 @@ assert.equal(switchFrom.calls.filter(c=>c.method==='DELETE').length,0);
   for (let i=0; i<40 && !runningDaily.state.first_sweep.note.includes('15m target ready'); i++) {
     runningDaily = cycle(dual,runningDaily,next).output;
   }
-  const dailyLine = runningDaily.state.first_sweep.watched[0].line;
+  const dailyLine = armedZone(runningDaily.state.first_sweep, true).line;
   assert.equal(dailyLine,0.0588);
   const historyCalls = dual.calls.slice(firstDailyCall).filter(call=>call.interval);
   assert.equal(historyCalls[0].interval,'1d');
@@ -534,7 +534,7 @@ assert.equal(switchFrom.calls.filter(c=>c.method==='DELETE').length,0);
   dual.ask=0.05998;
   runningDaily = cycle(dual,runningDaily,next).output;
   assert.equal(dual.batches.length,0,'The 4H crossing must not activate a daily assignment');
-  assert.equal(runningDaily.state.first_sweep.watched[0].line,dailyLine);
+  assert.equal(armedZone(runningDaily.state.first_sweep, true).line,dailyLine);
   let dailyBuy = cross(dual,runningDaily,next,true,1).output;
   const entry = dailyBuy.state.first_sweep.managed.ladder.legs[0];
   dual.fill(entry.id,30);
@@ -546,7 +546,7 @@ assert.equal(switchFrom.calls.filter(c=>c.method==='DELETE').length,0);
   assert.match(nextCross.state.first_sweep.last_closed,/closed · SL/);
   dual.bid=0.06400;
   dual.ask=0.06402;
-  nextCross = waitUntil(dual,nextCross,next,out=>out.state.first_sweep.watched?.[0]?.buy===false);
+  nextCross = waitUntil(dual,nextCross,next,out=>armedZone(out.state.first_sweep, false));
   let dailySell = cross(dual,nextCross,next,false,2).output;
   const sellLeg = dailySell.state.first_sweep.managed.ladder.legs[0];
   dual.fill(sellLeg.id,sellLeg.quantity);

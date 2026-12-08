@@ -60,7 +60,7 @@ class Venue {
       symbol:fields.symbol ?? symbol, clientOrderId:fields.clientOrderId ?? '', positionSide:fields.positionSide, side:fields.side,
       orderID:liveWire ? String(90071992547409930n + BigInt(this.orders.size)) : String(1000 + this.orders.size), type:fields.type, price:fields.price ?? '0',
       stopPrice:fields.stopPrice ?? '0', reduceOnly:fields.reduceOnly === 'true',
-      origQty:fields.quantity, executedQty:'0', status:'NEW',
+      origQty:fields.quantity, executedQty:'0', avgPrice:'0', status:'NEW',
     };
     this.orders.set(order.clientOrderId || order.orderID, order);
     this.sent.push(order.clientOrderId || order.orderID);
@@ -73,6 +73,10 @@ class Venue {
     assert(['NEW','PARTIALLYFILLED'].includes(order.status));
     const total = Number(order.executedQty) + quantity;
     assert(total <= Number(order.origQty));
+    const price = Number(order.price) || Number(order.stopPrice) ||
+      (order.side === 'BUY' ? this.ask : this.bid);
+    order.avgPrice = String(
+      (Number(order.executedQty) * Number(order.avgPrice) + quantity * price) / total);
     order.executedQty = String(total);
     order.status = total === Number(order.origQty) ? 'FILLED' : 'PARTIALLYFILLED';
     if (order.reduceOnly) this.openQuantity -= quantity;
@@ -235,4 +239,16 @@ class Venue {
   }
 }
 
-module.exports = {Venue, symbol, venueCode, defaultAnchor, HOUR, origin, liveWire};
+function armedZone(runner, buy) {
+  const watches = runner.zone_watches ?? (runner.watched ? [runner.watched] : []);
+  const quote = runner.last_quote;
+  const distance = zone => Math.abs(zone.line - (zone.buy ? quote?.ask : quote?.bid));
+  return watches
+    .filter(([zone, watch]) => (buy === undefined || zone.buy === buy) &&
+      (!quote || (watch.previous && !watch.entered &&
+        (zone.buy ? watch.previous.ask > zone.line : watch.previous.bid < zone.line))))
+    .map(([zone]) => zone)
+    .sort((a, b) => distance(a) - distance(b) || a.origin_ms - b.origin_ms)[0];
+}
+
+module.exports = {Venue, symbol, venueCode, defaultAnchor, HOUR, origin, liveWire, armedZone};
