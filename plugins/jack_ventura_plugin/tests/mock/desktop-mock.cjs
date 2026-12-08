@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const {join} = require('node:path');
 const {setTimeout: delay} = require('node:timers/promises');
-const {Venue, HOUR, origin} = require('./mock-venue.cjs');
+const {Venue, HOUR, origin, armedZone } = require('./mock-venue.cjs');
 
 const [profile, auditFile, portText, scenario] = process.argv.slice(2);
 assert(profile && auditFile && Number(portText), 'Pass the isolated profile, audit file, and port');
@@ -60,7 +60,7 @@ function advance() {
   } else if (restartGeneration) {
     assert.equal(runner.generation, restartGeneration, 'Unexpected third runner generation');
   }
-  const watched = runner.watched?.[0];
+  const watched = armedZone(runner);
   if (watched && !entryReady) {
     entryReady = true;
     audit({event:'entry-zone-ready', line:watched.line});

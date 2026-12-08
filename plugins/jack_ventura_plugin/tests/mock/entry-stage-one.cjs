@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const {Venue, symbol, origin} = require('./mock-venue.cjs');
+const {Venue, symbol, origin, armedZone } = require('./mock-venue.cjs');
 const modulePath = process.argv[2];
 assert(modulePath, 'Pass the mock WASM module');
 const wasm = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(modulePath))).exports;
@@ -57,15 +57,15 @@ const execution = {running:true, runner_generation:generation, scope:output.view
 output = invoke('start_first_sweep', output, venue.now,
   {...execution, preparing_start:true}, {settings});
 
-for (let i=0; i<35 && !output.state.first_sweep.watched; i++) {
+for (let i=0; i<35 && !armedZone(output.state.first_sweep); i++) {
   venue.now += 5000;
   output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
 }
-const watched = output.state.first_sweep.watched;
-assert(watched && watched[0].buy, JSON.stringify(output.view));
+const watched = armedZone(output.state.first_sweep, true);
+assert(watched && watched.buy, JSON.stringify(output.view));
 assert.equal(venue.sent.length, 0, 'No order before the first crossing');
 assert.equal(output.state.first_sweep.review.frames['15m'].calculation.last_open, null);
-const line = watched[0].line;
+const line = watched.line;
 if (process.env.JACK_STAGE_ONE_CANDLE_LAG === '1') {
   const span = 4 * 3600000;
   const lastOpen = output.state.first_sweep.review.frames['4h'].calculation.last_open;
@@ -73,7 +73,7 @@ if (process.env.JACK_STAGE_ONE_CANDLE_LAG === '1') {
   venue.historyDelay = 60000;
   venue.now += 5000;
   output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
-  assert(output.state.first_sweep.watched, 'Confirmed zone must remain watched while one candle loads');
+  assert(armedZone(output.state.first_sweep, true), 'Confirmed zone must remain watched while one candle loads');
   assert.equal(output.state.first_sweep.review.frames['4h'].calculation.last_open, lastOpen);
   assert.equal(venue.sent.length, 0);
 }
@@ -179,15 +179,15 @@ if (process.env.JACK_STAGE_ONE_EXIT === '1') {
     console.log('PASS: late fill during cancel reopened position, new stop covered it, final flat state confirmed');
     process.exit(0);
   }
-  for (let i=0; i<10 && !output.state.first_sweep.watched; i++) {
+  for (let i=0; i<10 && !armedZone(output.state.first_sweep); i++) {
     venue.now += 5000;
     output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
   }
-  const second = output.state.first_sweep.watched;
+  const second = armedZone(output.state.first_sweep);
   assert(second, 'A separate unconsumed zone must arm after SL');
-  const secondLine = second[0].line;
-  venue.ask = second[0].buy ? secondLine - 0.00002 : secondLine + 0.00004;
-  venue.bid = second[0].buy ? venue.ask - 0.00002 : secondLine + 0.00002;
+  const secondLine = second.line;
+  venue.ask = second.buy ? secondLine - 0.00002 : secondLine + 0.00004;
+  venue.bid = second.buy ? venue.ask - 0.00002 : secondLine + 0.00002;
   venue.now += 5000;
   output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
   assert.equal(venue.sent.length, 12, 'Second crossing must create three entries, SL, and TP');

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
 const { join } = require('node:path');
-const { Venue, HOUR, origin } = require('./mock-venue.cjs');
+const { Venue, HOUR, origin, armedZone } = require('./mock-venue.cjs');
 
 const [root, journal, port] = process.argv.slice(2);
 assert(root && journal && Number(port) && process.env.JACK_LIVE_WIRE === '1');
@@ -63,7 +63,7 @@ function advance() {
   if (!runner?.generation) return;
   const settings = checkpoint.engine.settings;
   const managed = runner.managed;
-  const watched = runner.watched?.[0];
+  const watched = armedZone(runner);
   const readyTarget = /target ready at/.test(runner.note);
   const shield = managed?.protection.find(item =>
     item.stop.status === 'Open' && item.take.status === 'Open');

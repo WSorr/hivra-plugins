@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MOCK: bool = cfg!(feature = "live-first-sweep-mock");
 const SANDBOX: bool = cfg!(feature = "live-first-sweep-v2-sandbox");
+const ENTRY_ONLY: bool = cfg!(feature = "live-first-sweep-v2-entry-only");
 const STAGED_ENTRY: bool = cfg!(any(
     feature = "live-first-sweep-mock",
     feature = "live-first-sweep-v2"
@@ -45,7 +46,10 @@ const MANUAL_MANAGEMENT: &str =
 pub(super) struct Runner {
     review: Review,
     generation: Option<String>,
-    watched: Option<(EntryZone, Crossing)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    zone_watches: Vec<(EntryZone, Crossing)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_quote: Option<Quote>,
     consumed: BTreeSet<(i64, bool)>,
     managed: Option<Managed>,
     #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
@@ -105,6 +109,8 @@ struct Candidate {
     zone: EntryZone,
     target: Option<crate::paper::PaperTarget>,
     quote: Quote,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outside: Option<Quote>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -146,6 +152,7 @@ enum Step {
     AccountUid(Candidate),
     Balance(Candidate),
     Leverage(Candidate, f64),
+    EntryContract(Candidate, crate::AccountSnapshot),
     Recheck(Candidate, crate::AccountSnapshot),
     Batch,
     SingleEntry,
@@ -155,6 +162,14 @@ enum Step {
     StageOneExact(usize),
     #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     StageOnePosition,
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    EntryOnlyPosition(i64),
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    EntryOnlyAddQuote(i64),
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    EntryOnlyOpen(i64),
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    EntryOnlyFlat(i64),
     #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     StageOneStopPosted(usize),
     #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
@@ -193,6 +208,8 @@ pub(super) fn schedule() -> Value {
     json!({"version":2,"action":CYCLE,"interval_seconds":5,"cadence":"fixed","access":access(true),
     "description":if MOCK || SANDBOX {
         "Jack uses the selected confirmed zone timeframe and submits orders to the offline exchange mock."
+    } else if ENTRY_ONLY {
+        "Jack opens positions on the connected BingX Futures account. Manage exits and any unfilled limits manually."
     } else {
         "Jack uses the selected confirmed zone timeframe and manages orders on the connected BingX Futures account."
     }})
@@ -223,6 +240,18 @@ fn response(result: &Value) -> R<Value> {
         return Err("BingX rejected the request".into());
     }
     Ok(p["data"].clone())
+}
+
+fn book_quote(result: &Value, symbol: &str) -> R<Quote> {
+    let raw = service_response(result)?;
+    let at = crate::paper::quote_observed_at(&raw, symbol)
+        .ok_or("Fresh BingX bid and ask are unavailable")?;
+    let book = &raw["data"]["book_ticker"];
+    Ok(Quote {
+        at,
+        bid: number(&book["bid_price"])?,
+        ask: number(&book["ask_price"])?,
+    })
 }
 
 fn key(zone: &EntryZone) -> (i64, bool) {
@@ -282,7 +311,8 @@ impl Runner {
         Ok(Self {
             review,
             generation: generation.map(str::to_owned),
-            watched: None,
+            zone_watches: Vec::new(),
+            last_quote: None,
             consumed: BTreeSet::new(),
             managed: None,
             #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
@@ -351,6 +381,18 @@ impl Runner {
             .map(|read| (Step::History(clock), read.request(&settings.symbol, now))))
     }
 
+    fn refresh_listing(&mut self, raw: &Value, clock: i64) -> R<bool> {
+        let changed = self.review.assess_listing(raw, clock)?;
+        if changed {
+            self.zone_watches.clear();
+            self.last_quote = None;
+            self.consumed.clear();
+            self.context_errors.clear();
+            self.context_retry_at.clear();
+        }
+        Ok(changed)
+    }
+
     fn receive_history(&mut self, result: &Value, clock: i64, entry_frame: &str) -> R<()> {
         match self
             .history_read
@@ -358,15 +400,7 @@ impl Runner {
             .ok_or("Missing background history request")?
         {
             HistoryRead::Listing(request_clock) => {
-                if self
-                    .review
-                    .assess_listing(&service_response(result)?, request_clock)?
-                {
-                    self.watched = None;
-                    self.consumed.clear();
-                    self.context_errors.clear();
-                    self.context_retry_at.clear();
-                }
+                self.refresh_listing(&service_response(result)?, request_clock)?;
             }
             HistoryRead::Page(request_clock, page) => {
                 let staged = (|| {
@@ -376,9 +410,12 @@ impl Runner {
                     self.review.merge_lane(lane, request_clock)?;
                     Ok(())
                 })();
-                if page.timeframe == entry_frame {
-                    staged?;
-                } else if let Err(reason) = staged {
+                if let Err(reason) = staged {
+                    self.review.interrupt_frame(&page.timeframe)?;
+                    if page.timeframe == entry_frame {
+                        self.zone_watches.clear();
+                        return Err(reason);
+                    }
                     self.context_retry_at
                         .insert(page.timeframe.clone(), clock + CONTEXT_RETRY_MS);
                     self.context_errors.insert(page.timeframe, reason);
@@ -391,73 +428,114 @@ impl Runner {
         Ok(())
     }
 
-    fn selected(&mut self, quote: Quote, clock: i64, settings: &Settings) -> R<Option<EntryZone>> {
-        quote.validate(clock)?;
+    fn selected(
+        &mut self,
+        quote: Quote,
+        clock: i64,
+        now: i64,
+        settings: &Settings,
+    ) -> R<Option<(EntryZone, Option<Quote>)>> {
+        let now = now.max(clock);
+        quote.validate(now)?;
+        if self.last_quote.is_some_and(|last| quote.at <= last.at) {
+            return Ok(None);
+        }
+        let previous = self.last_quote.replace(quote);
         let frame = timeframe_label(&settings.zone_timeframe);
-        let single = settings.entry_mode == EntryMode::OneLimit;
         if !self
             .review
             .entry_snapshot_ready(&settings.zone_timeframe, clock)
         {
-            self.watched = None;
+            self.zone_watches.clear();
             self.note =
                 format!("Blocked · no usable confirmed {frame} zone snapshot is available.");
             return Ok(None);
         }
-        let zones = self.review.entry_zones_for(&settings.zone_timeframe, clock);
-        if self
-            .watched
-            .as_ref()
-            .is_some_and(|(zone, _)| !zones.contains(zone) || (single && !quote.outside(zone)))
-        {
-            self.watched = None;
-        }
-        if self.watched.is_none() {
-            let reference = (quote.bid + quote.ask) / 2.0;
-            self.watched = zones
-                .into_iter()
-                .filter(|zone| !self.consumed.contains(&key(zone)) && quote.outside(zone))
-                .min_by(|a, b| {
-                    (a.line - reference)
-                        .abs()
-                        .total_cmp(&(b.line - reference).abs())
-                })
-                .map(|zone| (zone, Crossing::default()));
-        }
-        let Some((zone, crossing)) = self.watched.as_mut() else {
-            self.note = format!("Waiting for an unused {frame} zone beyond the current quote.");
-            return Ok(None);
-        };
-        if single {
-            if self
-                .review
-                .ladder_target(zone.buy, (quote.bid + quote.ask) / 2.0, clock)
-                .is_none()
-            {
+        let zones = self
+            .review
+            .entry_zones_for(&settings.zone_timeframe, clock)
+            .into_iter()
+            .filter(|zone| !self.consumed.contains(&key(zone)) && quote.at >= zone.known_ms);
+        if settings.entry_mode == EntryMode::OneLimit {
+            let nearest = zones.filter(|zone| quote.outside(zone)).min_by(|a, b| {
+                (a.line - quote.price(a.buy))
+                    .abs()
+                    .total_cmp(&(b.line - quote.price(b.buy)).abs())
+                    .then_with(|| key(a).cmp(&key(b)))
+            });
+            if nearest.is_none() {
                 self.note =
-                    "Blocked · no eligible target in the ready 15m, 30m, 1H, 4H or 1D snapshots."
-                        .into();
-                return Ok(None);
+                    format!("Waiting for an unused {frame} zone with price outside its line.");
             }
-        } else if !crossing.observe(zone, quote, clock)? {
-            if STAGED_ENTRY {
-                self.note = format!("Waiting for the first fresh crossing from outside the {frame} line. Entry does not require an opposite target.");
-                return Ok(None);
-            }
-            self.note = if let Some(target) =
-                self.review
-                    .ladder_target(zone.buy, (quote.bid + quote.ask) / 2.0, clock)
-            {
-                format!(
-                    "Waiting for the first fresh crossing from outside the {frame} line. {} target ready at {:.8}.",
-                    target.timeframe, target.price
-                )
-            } else {
-                format!("Waiting for the first fresh crossing from outside the {frame} line. No eligible opposite target in the ready snapshots; see market history status.")
-            };
-            return Ok(None);
+            return Ok(nearest.map(|zone| (zone, None)));
         }
-        Ok(Some(zone.clone()))
+
+        let old_watches = std::mem::take(&mut self.zone_watches);
+        let mut crossed = Vec::new();
+        for zone in zones {
+            // A line only inherits a sample if we observed this exact geometry.
+            let mut watch = old_watches
+                .iter()
+                .find(|(old, _)| old == &zone)
+                .map_or_else(Crossing::default, |(_, watch)| watch.clone());
+            let outside = watch.outside_quote(&zone, now);
+            if watch.observe(&zone, quote, now)? {
+                if let Some(outside) = outside {
+                    crossed.push((zone.clone(), outside));
+                }
+            }
+            self.zone_watches.push((zone, watch));
+        }
+        // Compare how far into the last quote move each line was crossed.
+        // Equal-price lines are ordered by origin, then by stable side identity.
+        let progress = |zone: &EntryZone, outside: Quote| {
+            let from = previous.unwrap_or(outside).price(zone.buy);
+            (zone.line - from) / (quote.price(zone.buy) - from)
+        };
+        let first = crossed
+            .into_iter()
+            .min_by(|(a, a_outside), (b, b_outside)| {
+                progress(a, *a_outside)
+                    .total_cmp(&progress(b, *b_outside))
+                    .then_with(|| key(a).cmp(&key(b)))
+            });
+        if first.is_none() {
+            self.note = if self.zone_watches.is_empty() {
+                format!("Waiting for an unused {frame} zone.")
+            } else if let Some(zone) = self.armed_line(quote, now, None) {
+                if !STAGED_ENTRY {
+                    if let Some(target) =
+                        self.review
+                            .ladder_target(zone.buy, (quote.bid + quote.ask) / 2.0, clock)
+                    {
+                        self.note = format!(
+                            "Waiting for the first fresh crossing from outside the {frame} line. {} target ready at {:.8}.",
+                            target.timeframe, target.price
+                        );
+                        return Ok(None);
+                    }
+                }
+                format!("Waiting for the first fresh crossing of an armed {frame} line.")
+            } else {
+                format!("Waiting for a fresh outside quote on a {frame} line.")
+            };
+        }
+        Ok(first.map(|(zone, outside)| (zone, Some(outside))))
+    }
+
+    fn armed_line(&self, quote: Quote, now: i64, buy: Option<bool>) -> Option<&EntryZone> {
+        self.zone_watches
+            .iter()
+            .filter(|(zone, watch)| {
+                buy.is_none_or(|side| side == zone.buy) && watch.outside_quote(zone, now).is_some()
+            })
+            .map(|(zone, _)| zone)
+            .min_by(|a, b| {
+                (a.line - quote.price(a.buy))
+                    .abs()
+                    .total_cmp(&(b.line - quote.price(b.buy)).abs())
+                    .then_with(|| key(a).cmp(&key(b)))
+            })
     }
 
     fn status(
@@ -478,7 +556,7 @@ impl Runner {
         let qty_dp = limits.map_or(8, |account| account.quantity_precision as usize);
         let frame = timeframe_label(&settings.zone_timeframe);
         let mut view = json!({"title":"Jack Ventura","summary":format!("{} · {frame} {} · {}", settings.symbol, mode_label(settings.entry_mode), if MOCK || SANDBOX { "Offline exchange mock" } else { "BingX LIVE" }),
-            "message":message,"details":"","details_title":"Orders and protection","fields":[],"actions":[],
+            "message":message,"details":"","details_title":if ENTRY_ONLY { "Entry orders" } else { "Orders and protection" },"fields":[],"actions":[],
             "rows":[],"columns":["Client order ID","Price","Quantity","Filled","Status"],"schedule":schedule()});
         if manual_management {
             view["access"] = access(false);
@@ -555,8 +633,38 @@ impl Runner {
                 .last_closed
                 .as_deref()
                 .map_or(String::new(), |last| format!("\n\n{last}"));
+            let quote_status = self.last_quote.map_or_else(String::new, |quote| {
+                let mut lines = vec![format!(
+                    "Bid {:.8} · Ask {:.8} · venue time {} ms UTC · {} ms ago",
+                    quote.bid,
+                    quote.ask,
+                    quote.at,
+                    now.saturating_sub(quote.at).max(0)
+                )];
+                for buy in [true, false] {
+                    if let Some((zone, _)) = self
+                        .zone_watches
+                        .iter()
+                        .filter(|(zone, watch)| {
+                            zone.buy == buy && watch.outside_quote(zone, now).is_some()
+                        })
+                        .min_by(|(a, _), (b, _)| {
+                            (a.line - quote.price(buy))
+                                .abs()
+                                .total_cmp(&(b.line - quote.price(buy)).abs())
+                        })
+                    {
+                        lines.push(format!(
+                            "{} armed at {:.8}",
+                            if buy { "BUY (ask)" } else { "SELL (bid)" },
+                            zone.line
+                        ));
+                    }
+                }
+                format!("\n{}", lines.join("\n"))
+            });
             view["details"] = json!(format!(
-                "{snapshot}\n{progress}\n\n{}{last_closed}",
+                "{snapshot}\n{progress}\n\n{}{quote_status}{last_closed}",
                 self.note
             ));
         }
@@ -590,8 +698,42 @@ impl Runner {
                 || "TP awaiting a post-entry opposite zone".to_string(),
                 |target| format!("Fixed {} TP {:.8}", target.timeframe, target.price),
             );
-            view["details"] = json!(if cfg!(feature = "live-first-sweep-v2-entry-only") {
-                format!("{} line {:.8}. MARKET and two limits share one margin cap. Automatic SL/TP is not active in this entry test; manage fills and remaining limits manually.", frame, plan.zone.line)
+            view["details"] = json!(if ENTRY_ONLY {
+                let mut details = format!(
+                    "{frame} {} line {:.8} · far boundary {:.8}. Manage exits and any unfilled orders manually.",
+                    if plan.zone.buy { "sellside" } else { "buyside" }, plan.zone.line, plan.zone.far
+                );
+                if let Some((outside, inside)) = plan.crossing {
+                    details.push_str(&format!(
+                        "\n{} crossed from {:.8} at {} ms UTC to {:.8} at {} ms UTC.",
+                        if plan.zone.buy { "Ask" } else { "Bid" },
+                        outside.price(plan.zone.buy),
+                        outside.at,
+                        inside.price(plan.zone.buy),
+                        inside.at
+                    ));
+                }
+                for order in &plan.orders {
+                    if let Some(exchange) = &order.leg.exchange_id {
+                        details.push_str(&format!(
+                            "\n{} · client {} · exchange {}",
+                            order.kind, order.leg.id, exchange
+                        ));
+                        if let Some(price) = order.average_fill {
+                            details.push_str(&format!(
+                                " · {} filled at average {price}",
+                                order.leg.filled
+                            ));
+                        }
+                    }
+                    if let Some(note) = &order.note {
+                        details.push_str(&format!(
+                            "\n{} at {:.8} · {note}",
+                            order.kind, order.leg.price
+                        ));
+                    }
+                }
+                details
             } else {
                 format!(
                     "{} line {:.8}; stop {:.8}; {}. MARKET and two limits share one budget.",
@@ -607,7 +749,16 @@ impl Runner {
                         format!("{} {:.8}", order.kind, order.leg.price),
                         format!("{:.*}", qty_dp, order.leg.quantity),
                         format!("{:.*}", qty_dp, order.leg.filled),
-                        format!("{:?}", order.leg.status),
+                        if order.leg.exchange_id.is_none()
+                            && order
+                                .note
+                                .as_ref()
+                                .is_some_and(|note| note.starts_with("Not sent"))
+                        {
+                            "Not sent".to_string()
+                        } else {
+                            format!("{:?}", order.leg.status)
+                        },
                     ])
                 })
                 .collect::<Vec<_>>();
@@ -992,6 +1143,196 @@ fn stage_one_read(runner: &Runner, symbol: &str, index: usize, now: i64) -> R<(S
     ))
 }
 
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
+fn entry_only_position(
+    runner: &mut Runner,
+    c: &Checkpoint,
+    symbol: &str,
+    raw: &Value,
+    requested_at: i64,
+    now: i64,
+) -> R<Option<(Step, Value)>> {
+    if !(requested_at..=requested_at + 15_000).contains(&now) {
+        return Err("Position evidence is stale".into());
+    }
+    let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
+    let positions = scoped_positions(raw, symbol)?;
+    let quantity = match positions.as_array().unwrap().as_slice() {
+        [] => 0.0,
+        [row] if row["side"] == if plan.zone.buy { "long" } else { "short" } => {
+            number(&row["quantity"])?
+        }
+        _ => return Err("Conflicting position on this contract".into()),
+    };
+    let filled: f64 = plan.orders.iter().map(|order| order.leg.filled).sum();
+    if quantity > 0.0 {
+        if filled <= 0.0 || !crate::same_price(quantity, filled) {
+            runner.note = "Blocked · position does not match the confirmed quantity of this entry. Checking exact orders again.".into();
+            return Ok(None);
+        }
+        plan.position_confirmed = true;
+        runner.note = format!("Entry confirmed · position {quantity}. Manage exits manually.");
+        if c.new_entries
+            && plan
+                .orders
+                .iter()
+                .any(|order| order.leg.status == Status::Planned)
+            && !plan
+                .orders
+                .iter()
+                .any(|order| order.leg.status == Status::DeliveryUnknown)
+        {
+            return Ok(Some((
+                Step::EntryOnlyAddQuote(now),
+                io(ENTRY_BOOK, "GET", &[("symbol", symbol.into())], false, now),
+            )));
+        }
+        return Ok(None);
+    }
+    if filled > 0.0 && !plan.position_confirmed {
+        runner.note = "Exchange fill confirmed · waiting for matching position evidence.".into();
+        return Ok(None);
+    }
+    if plan.position_confirmed {
+        for order in &mut plan.orders {
+            if order.leg.status == Status::Planned {
+                skip_add_on(order, "The confirmed position is now flat");
+            }
+        }
+    }
+    if plan.orders.iter().any(|order| {
+        order.leg.status != Status::Planned
+            && !(order.leg.terminal_confirmed && order.leg.status.terminal())
+    }) {
+        runner.note = if plan.position_confirmed {
+            "Position flat · manage remaining entry orders manually before the next setup."
+        } else {
+            "Entry submitted · waiting for an exchange fill."
+        }
+        .into();
+        return Ok(None);
+    }
+    Ok(Some((
+        Step::EntryOnlyOpen(now),
+        io(OPEN, "GET", &[("symbol", symbol.into())], true, now),
+    )))
+}
+
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
+fn skip_add_on(order: &mut super::first_sweep::StageOneOrder, reason: &str) {
+    order.leg.status = Status::Rejected;
+    order.leg.terminal_confirmed = true;
+    order.note = Some(format!("Not sent · {reason}."));
+}
+
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
+fn entry_only_add_on(
+    runner: &mut Runner,
+    c: &Checkpoint,
+    symbol: &str,
+    quote: Quote,
+    position_checked_at: i64,
+    now: i64,
+) -> R<Option<(Step, Value)>> {
+    if !c.new_entries {
+        return Ok(None);
+    }
+    if !(position_checked_at..=position_checked_at + 15_000).contains(&now) {
+        return Err("Position evidence expired before the add-on quote".into());
+    }
+    quote.validate(now)?;
+    let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
+    if !plan.position_confirmed || plan.orders[0].leg.filled <= 0.0 {
+        return Err("A confirmed entry fill and position are required before add-ons".into());
+    }
+    let account = c
+        .engine
+        .account
+        .as_ref()
+        .ok_or("Account limits unavailable")?;
+    let cap = plan
+        .entry_cap
+        .ok_or("The entry attempt has no saved margin cap")?;
+    let market = quote.price(plan.zone.buy);
+    // Reserve exchange fills at their actual average and the unfilled portion
+    // of each accepted order at its limit (or the current MARKET estimate).
+    let mut reserved = 0.0;
+    for order in &plan.orders {
+        let leg = &order.leg;
+        if leg.filled > 0.0 {
+            reserved += leg.filled
+                * order
+                    .average_fill
+                    .ok_or("Missing exact average fill price")?;
+        }
+        if matches!(leg.status, Status::Open | Status::Partial) {
+            let price = if order.kind == "MARKET" {
+                market.max(leg.price).max(order.average_fill.unwrap_or(0.0))
+            } else {
+                leg.price
+            };
+            reserved += (leg.quantity - leg.filled) * price;
+        }
+    }
+    let available = (cap - reserved).max(0.0);
+    let initial_market = plan.orders[0].leg.price;
+    for order in plan
+        .orders
+        .iter_mut()
+        .filter(|order| order.leg.status == Status::Planned)
+    {
+        let price = order.leg.price;
+        let passive = if plan.zone.buy {
+            price < market.min(initial_market)
+        } else {
+            price > market.max(initial_market)
+        };
+        if !passive {
+            skip_add_on(
+                order,
+                "The price reached the passive limit before it could be placed",
+            );
+        }
+    }
+    let scale = 10_f64.powi(account.quantity_precision as i32);
+    for index in 1..plan.orders.len() {
+        let pending: f64 = plan.orders[index..]
+            .iter()
+            .filter(|order| order.leg.status == Status::Planned)
+            .map(|order| order.leg.quantity * order.leg.price)
+            .sum();
+        let order = &mut plan.orders[index];
+        if order.leg.status != Status::Planned {
+            continue;
+        }
+        let leg = &mut order.leg;
+        let quantity = if pending <= available {
+            leg.quantity
+        } else {
+            (leg.quantity * (available / pending) * scale).floor() / scale
+        };
+        if quantity < account.min_quantity
+            || quantity * leg.price < account.min_notional
+            || quantity * leg.price > available
+        {
+            skip_add_on(
+                order,
+                "The remaining margin cannot satisfy this exchange minimum",
+            );
+            continue;
+        }
+        if quantity < leg.quantity {
+            order.note = Some(format!(
+                "Sized {quantity} from {} using the remaining margin after the fill.",
+                leg.quantity
+            ));
+            leg.quantity = quantity;
+        }
+        return stage_one_send(runner, c, symbol, index, now).map(Some);
+    }
+    Ok(None)
+}
+
 #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
 fn stage_one_stop_send(
     runner: &mut Runner,
@@ -1294,6 +1635,10 @@ fn next_for_position(
     now: i64,
 ) -> R<Option<(Step, Value)>> {
     use super::first_sweep::Decision;
+    if ENTRY_ONLY {
+        runner.note = "Orders from the previous package require manual management.".into();
+        return Ok(None);
+    }
     let run = runner.managed.as_mut().ok_or("Missing managed ladder")?;
     let positions = scoped_positions(raw, symbol)?;
     let rows = positions.as_array().unwrap();
@@ -1511,7 +1856,7 @@ fn verify_manual(
             c.first_sweep_manual.remove(symbol);
             c.blocked_symbols.remove(symbol);
             c.new_entries = false;
-            runner.watched = None;
+            runner.zone_watches.clear();
             runner.note =
                 "Position is flat and all orders are closed. Start to arm a new ladder.".into();
             Ok(None)
@@ -1520,6 +1865,9 @@ fn verify_manual(
 }
 
 fn scoped_open_orders<'a>(data: &'a Value, symbol: &str) -> R<&'a [Value]> {
+    if data["includesConditional"] == false {
+        return Err("The open-order response did not include conditional orders".into());
+    }
     let rows = data
         .get("orders")
         .unwrap_or(data)
@@ -1605,38 +1953,32 @@ fn receive(
             )))
         }
         Step::Book(clock) => {
-            let raw = service_response(result)?;
-            let at = crate::paper::quote_observed_at(&raw, symbol)
-                .ok_or("Fresh BingX bid and ask are unavailable")?;
-            let quote = Quote {
-                at,
-                bid: number(&raw["data"]["book_ticker"]["bid_price"])?,
-                ask: number(&raw["data"]["book_ticker"]["ask_price"])?,
-            };
+            let quote = book_quote(result, symbol)?;
             if !c.new_entries || c.blocked_symbols.contains(symbol) {
-                runner.watched = None;
+                runner.zone_watches.clear();
                 return Ok(None);
             }
-            if let Some(zone) = runner.selected(quote, now.max(clock), &c.engine.settings)? {
-                let target = runner.review.ladder_target(
-                    zone.buy,
-                    (quote.bid + quote.ask) / 2.0,
-                    now.max(clock),
-                );
-                if target.is_none()
-                    && !(STAGED_ENTRY && c.engine.settings.entry_mode == EntryMode::FirstSweep)
-                {
+            if let Some((zone, outside)) = runner.selected(quote, clock, now, &c.engine.settings)? {
+                let target = (!ENTRY_ONLY)
+                    .then(|| {
+                        runner
+                            .review
+                            .ladder_target(zone.buy, (quote.bid + quote.ask) / 2.0, clock)
+                    })
+                    .flatten();
+                if target.is_none() && !(ENTRY_ONLY || (STAGED_ENTRY && outside.is_some())) {
                     runner.note = "Blocked · no eligible target in the ready 15m, 30m, 1H, 4H or 1D snapshots.".into();
-                    return Ok(None);
+                } else {
+                    return Ok(read(
+                        Step::CheckPosition(Candidate {
+                            zone,
+                            target,
+                            quote,
+                            outside,
+                        }),
+                        POSITIONS,
+                    ));
                 }
-                return Ok(read(
-                    Step::CheckPosition(Candidate {
-                        zone,
-                        target,
-                        quote,
-                    }),
-                    POSITIONS,
-                ));
             }
             // The host schedules or polls this request without awaiting the
             // transport. Only this serial cycle may apply a completed page.
@@ -1681,10 +2023,7 @@ fn receive(
         Step::CheckMode(candidate) => {
             let mode = response(result)?;
             if mode["dualSidePosition"] != false && mode["dualSidePosition"] != "false" {
-                return Err(
-                    "First Sweep requires one-way mode for quantity-scoped reduce-only protection"
-                        .into(),
-                );
+                return Err("Use BingX one-way position mode for this entry assignment".into());
             }
             Ok(Some((
                 Step::AccountUid(candidate),
@@ -1737,6 +2076,31 @@ fn receive(
             account.long_leverage = leverage("longLeverage")?;
             account.short_leverage = leverage("shortLeverage")?;
             account.observed_at_ms = now;
+            if ENTRY_ONLY {
+                return Ok(Some((
+                    Step::EntryContract(candidate, account),
+                    io(CONTRACT, "GET", &symbol_field, false, now),
+                )));
+            }
+            Ok(Some((
+                Step::Recheck(candidate, account),
+                io(ENTRY_BOOK, "GET", &symbol_field, false, now),
+            )))
+        }
+        Step::EntryContract(candidate, mut account) => {
+            let raw = service_response(result)?;
+            if runner.refresh_listing(&raw, candidate.quote.at)? {
+                return Err(
+                    "The contract listing changed; reload its confirmed history before entry"
+                        .into(),
+                );
+            }
+            let row = super::contract_row(&raw["data"], symbol)?;
+            account.price_precision = super::contract_precision(&row["pricePrecision"])?;
+            account.quantity_precision = super::contract_precision(&row["quantityPrecision"])?;
+            account.min_quantity = number(&row["tradeMinQuantity"])?;
+            account.min_notional = number(&row["tradeMinUSDT"])?;
+            account.validate()?;
             Ok(Some((
                 Step::Recheck(candidate, account),
                 io(ENTRY_BOOK, "GET", &symbol_field, false, now),
@@ -1749,16 +2113,18 @@ fn receive(
                     "Preflight outlived the observed crossing or new entries were stopped".into(),
                 );
             }
-            let raw = service_response(result)?;
-            let at = crate::paper::quote_observed_at(&raw, symbol)
-                .ok_or("Fresh BingX bid and ask are unavailable")?;
-            let new_quote = Quote {
-                at,
-                bid: number(&raw["data"]["book_ticker"]["bid_price"])?,
-                ask: number(&raw["data"]["book_ticker"]["ask_price"])?,
-            };
-            if at < candidate.quote.at || at > now || now - at > 15_000 {
+            let new_quote = book_quote(result, symbol)?;
+            new_quote.validate(now)?;
+            if new_quote.at < candidate.quote.at
+                || (new_quote.at == candidate.quote.at && new_quote != candidate.quote)
+            {
                 return Err("Quote is stale after account preflight".into());
+            }
+            if (candidate.outside.is_some() && !new_quote.inside(&candidate.zone))
+                || (c.engine.settings.entry_mode == EntryMode::OneLimit
+                    && !new_quote.outside(&candidate.zone))
+            {
+                return Err("The quote left the entry side during preflight".into());
             }
             let generation = runner
                 .generation
@@ -1767,8 +2133,8 @@ fn receive(
             let mut sizing = crate::State::new(c.engine.settings.clone());
             sizing.account = Some(account);
             #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
-            if c.engine.settings.entry_mode == EntryMode::FirstSweep {
-                let plan = StageOnePlan::new(
+            if ENTRY_ONLY || c.engine.settings.entry_mode == EntryMode::FirstSweep {
+                let mut plan = StageOnePlan::new(
                     &sizing,
                     candidate.zone,
                     new_quote,
@@ -1776,9 +2142,16 @@ fn receive(
                     c.assignment_revision,
                     now,
                 )?;
+                plan.crossing = candidate.outside.map(|outside| (outside, candidate.quote));
+                let single = plan.orders.len() == 1;
                 runner.stage_one = Some(plan);
-                runner.note =
-                    "Crossing confirmed · sending MARKET entry, then two resting limits.".into();
+                c.engine.account = sizing.account;
+                runner.note = if single {
+                    "Sending one passive GTC limit · waiting for exchange confirmation."
+                } else {
+                    "Crossing confirmed · sending MARKET entry and checking its fill."
+                }
+                .into();
                 return stage_one_send(runner, c, symbol, 0, now).map(Some);
             }
             let ladder = Ladder::plan(
@@ -1806,7 +2179,7 @@ fn receive(
             if result["outcome"] != "not_dispatched" {
                 if let Some(run) = runner.managed.as_ref() {
                     runner.consumed.insert(key(&run.ladder.zone));
-                    runner.watched = None;
+                    runner.zone_watches.clear();
                 }
             }
             let run = runner.managed.as_mut().ok_or("Missing dispatched limit")?;
@@ -1825,10 +2198,10 @@ fn receive(
         }
         #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         Step::StageOnePosted(index) => {
-            if index == 0 && result["outcome"] != "not_dispatched" {
+            if !ENTRY_ONLY && index == 0 && result["outcome"] != "not_dispatched" {
                 if let Some(plan) = runner.stage_one.as_ref() {
                     runner.consumed.insert(key(&plan.zone));
-                    runner.watched = None;
+                    runner.zone_watches.clear();
                 }
             }
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
@@ -1838,42 +2211,150 @@ fn receive(
                 .ok_or("Unknown staged entry leg")?;
             if result["outcome"] == "not_dispatched" {
                 order.leg.observe(Status::Rejected, 0.0)?;
-                runner.note = "Blocked · entry was not dispatched; no further legs sent.".into();
-                return Ok(None);
+                #[cfg(feature = "live-first-sweep-v2-entry-only")]
+                {
+                    order.leg.terminal_confirmed = true;
+                    order.note = Some("Not sent · the host confirmed non-dispatch.".into());
+                    return Ok(read(Step::EntryOnlyPosition(now), POSITIONS));
+                }
+                #[cfg(not(feature = "live-first-sweep-v2-entry-only"))]
+                {
+                    runner.note =
+                        "Blocked · entry was not dispatched; no further legs sent.".into();
+                    return Ok(None);
+                }
             }
             if let Ok(raw) = response(result) {
                 let row = raw.get("order").unwrap_or(&raw);
                 let side = if plan.zone.buy { "BUY" } else { "SELL" };
-                let _ = observe_order(&mut order.leg, symbol, &order.kind, side, row);
+                if ENTRY_ONLY {
+                    // A placement receipt may bind the ID, but exact reads
+                    // establish the status and fill used for subsequent orders.
+                    if let Ok(id) = receipt_identity(&order.leg, symbol, &order.kind, side, row) {
+                        order.leg.exchange_id = Some(id);
+                    }
+                } else {
+                    let _ = observe_order(&mut order.leg, symbol, &order.kind, side, row);
+                }
             }
             stage_one_read(runner, symbol, index, now).map(Some)
         }
         #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         Step::StageOneExact(index) => {
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
+            let total = plan.orders.len() + plan.stops.len() + plan.takes.len();
             let order = plan
                 .orders
                 .get_mut(index)
                 .ok_or("Unknown staged entry leg")?;
-            let raw = response(result)?;
+            let raw = response(result).map_err(|error| {
+                format!(
+                    "Exact order evidence is unavailable for {} ({error})",
+                    order.leg.id
+                )
+            })?;
             let side = if plan.zone.buy { "BUY" } else { "SELL" };
-            observe_order(&mut order.leg, symbol, &order.kind, side, &raw)?;
-            order.leg.terminal_confirmed = order.leg.status.terminal();
-            plan.reconcile_cursor = (index + 1) % (3 + plan.stops.len() + plan.takes.len());
-            if index == 0 && !order.leg.status.terminal() {
-                runner.note = "Waiting · MARKET entry receipt is not terminal.".into();
-                return Ok(None);
+            let mut observed = order.leg.clone();
+            observe_order(&mut observed, symbol, &order.kind, side, &raw)?;
+            if ENTRY_ONLY && observed.filled > 0.0 {
+                let row = raw.get("order").unwrap_or(&raw);
+                let price = number(&row["avgPrice"])?;
+                if price <= 0.0 {
+                    return Err("The exact fill does not include a positive average price".into());
+                }
+                order.average_fill = Some(price);
             }
-            if order.leg.status == Status::Rejected {
-                runner.note = "Blocked · entry rejected; no further legs sent.".into();
-                return Ok(None);
+            observed.terminal_confirmed = observed.status.terminal();
+            order.leg = observed;
+            plan.reconcile_cursor = (index + 1) % total;
+            #[cfg(feature = "live-first-sweep-v2-entry-only")]
+            {
+                if index == 0
+                    && (order.leg.filled > 0.0
+                        || (order.kind == "LIMIT" && order.leg.status != Status::Rejected))
+                {
+                    runner.consumed.insert(key(&plan.zone));
+                    runner.zone_watches.clear();
+                }
+                return Ok(read(Step::EntryOnlyPosition(now), POSITIONS));
             }
-            if index < 2 && plan.orders[index + 1].leg.status == Status::Planned {
-                return stage_one_send(runner, c, symbol, index + 1, now).map(Some);
+            #[cfg(not(feature = "live-first-sweep-v2-entry-only"))]
+            {
+                if index == 0 && !order.leg.status.terminal() {
+                    runner.note = "Waiting · MARKET entry receipt is not terminal.".into();
+                    return Ok(None);
+                }
+                if order.leg.status == Status::Rejected {
+                    runner.note = "Blocked · entry rejected; no further legs sent.".into();
+                    return Ok(None);
+                }
+                if index < 2 && plan.orders[index + 1].leg.status == Status::Planned {
+                    return stage_one_send(runner, c, symbol, index + 1, now).map(Some);
+                }
+                Ok(read(Step::StageOnePosition, POSITIONS))
             }
-            Ok(read(Step::StageOnePosition, POSITIONS))
         }
-        #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
+        #[cfg(feature = "live-first-sweep-v2-entry-only")]
+        Step::EntryOnlyPosition(requested_at) => {
+            entry_only_position(runner, c, symbol, &response(result)?, requested_at, now)
+        }
+        #[cfg(feature = "live-first-sweep-v2-entry-only")]
+        Step::EntryOnlyAddQuote(position_checked_at) => entry_only_add_on(
+            runner,
+            c,
+            symbol,
+            book_quote(result, symbol)?,
+            position_checked_at,
+            now,
+        ),
+        #[cfg(feature = "live-first-sweep-v2-entry-only")]
+        Step::EntryOnlyOpen(requested_at) => {
+            if !(requested_at..=requested_at + 15_000).contains(&now) {
+                return Err("Open-order evidence is stale".into());
+            }
+            if !scoped_open_orders(&response(result)?, symbol)?.is_empty() {
+                runner.note = "Waiting for existing orders to be cleared manually.".into();
+                return Ok(None);
+            }
+            Ok(read(Step::EntryOnlyFlat(requested_at), POSITIONS))
+        }
+        #[cfg(feature = "live-first-sweep-v2-entry-only")]
+        Step::EntryOnlyFlat(requested_at) => {
+            if !(requested_at..=requested_at + 15_000).contains(&now) {
+                return Err("Final order and position evidence is stale".into());
+            }
+            if !scoped_positions(&response(result)?, symbol)?
+                .as_array()
+                .unwrap()
+                .is_empty()
+            {
+                return Err("The position changed during final reconciliation".into());
+            }
+            let plan = runner.stage_one.take().ok_or("Missing staged entry")?;
+            let first = &plan.orders[0].leg;
+            runner.last_closed = Some(if first.filled > 0.0 {
+                format!(
+                    "Manually closed · entry {} · position and open orders cleared.",
+                    first.id
+                )
+            } else {
+                format!(
+                    "Entry ended with zero fill · {} · no residual position or orders.",
+                    first.id
+                )
+            });
+            runner.zone_watches.clear();
+            runner.note = "Waiting for a new entry opportunity.".into();
+            Ok(None)
+        }
+        #[cfg(feature = "live-first-sweep-v2-entry-only")]
+        Step::StageOnePosition => {
+            entry_only_position(runner, c, symbol, &response(result)?, now, now)
+        }
+        #[cfg(all(
+            not(feature = "live-first-sweep-v2-entry-only"),
+            any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2")
+        ))]
         Step::StageOnePosition => {
             let positions = scoped_positions(&response(result)?, symbol)?;
             let rows = positions.as_array().unwrap();
@@ -1890,23 +2371,6 @@ fn receive(
                 }
                 _ => return Err("Conflicting position on the staged contract".into()),
             };
-            if cfg!(feature = "live-first-sweep-v2-entry-only") {
-                runner.note = if quantity > 0.0 {
-                    format!("Entry confirmed · position {quantity}. Automatic SL/TP is not active in this entry test; manage the position and remaining limits manually.")
-                } else if runner
-                    .stage_one
-                    .as_ref()
-                    .unwrap()
-                    .orders
-                    .iter()
-                    .any(|o| o.leg.filled > 0.0)
-                {
-                    "Position is flat after an entry. Remaining limits require manual review; no new ladder will be sent.".into()
-                } else {
-                    "Entry orders submitted · waiting for exchange fills. Automatic SL/TP is not active in this entry test.".into()
-                };
-                return Ok(None);
-            }
             if quantity > 0.0 {
                 let plan = runner.stage_one.as_mut().unwrap();
                 let entered: f64 = plan.orders.iter().map(|order| order.leg.filled).sum();
@@ -2251,7 +2715,7 @@ fn receive(
                 "Last staged trade closed · {reason} · residual orders absent."
             ));
             runner.stage_one = None;
-            runner.watched = None;
+            runner.zone_watches.clear();
             runner.note = "Waiting for a new outside-to-inside crossing.".into();
             Ok(None)
         }
@@ -2259,7 +2723,7 @@ fn receive(
             if result["outcome"] != "not_dispatched" {
                 if let Some(run) = runner.managed.as_ref() {
                     runner.consumed.insert(key(&run.ladder.zone));
-                    runner.watched = None;
+                    runner.zone_watches.clear();
                 }
             }
             let run = runner.managed.as_mut().ok_or("Missing dispatched ladder")?;
@@ -2476,6 +2940,14 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     {
         return Err("The saved order count differs from the active entry mode".into());
     }
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
+    if runner
+        .stage_one
+        .as_ref()
+        .is_some_and(|plan| plan.orders.len() != expected_legs)
+    {
+        return Err("The saved entry count differs from the active entry mode".into());
+    }
     let mut managed_book_at = None;
     let mut settling_switch = false;
     let can_prepare = (active || execution["enabled"] == true)
@@ -2520,9 +2992,9 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         }
         "stop" => {
             c.new_entries = false;
+            runner.zone_watches.clear();
             runner.note =
-                "New entries disabled · previously accepted orders still require reconciliation."
-                    .into();
+                "New entries disabled · previously accepted orders can still fill.".into();
             None
         }
         CHECK_MANUAL => {
@@ -2548,7 +3020,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             }
         }
         CYCLE if !active || generation.is_none() => {
-            runner.watched = None;
+            runner.zone_watches.clear();
             runner.note = "Blocked · runner authority is unavailable.".into();
             None
         }
@@ -2599,31 +3071,69 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
                 {
                     let plan = runner.stage_one.as_ref().unwrap();
-                    let unknown_conditional = !MOCK
-                        && plan.stops.iter().chain(&plan.takes).any(|leg| {
-                            leg.status == Status::DeliveryUnknown && leg.exchange_id.is_none()
-                        });
-                    if unknown_conditional {
-                        runner.note = "Blocked · conditional order delivery is unverified. Check the exchange and manage the position manually.".into();
-                        None
-                    } else {
-                        let total = 3 + plan.stops.len() + plan.takes.len();
-                        let index = (0..total)
-                            .map(|offset| (plan.reconcile_cursor + offset) % total)
-                            .find(|&i| {
-                                stage_one_owned(plan, i).is_some_and(|(leg, _, _)| {
-                                    leg.status != Status::Planned && !leg.status.terminal()
-                                })
+                    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+                    {
+                        let count = plan.orders.len();
+                        let index = (0..count)
+                            .map(|offset| (plan.reconcile_cursor + offset) % count)
+                            .find(|&index| {
+                                let leg = &plan.orders[index].leg;
+                                leg.status != Status::Planned
+                                    && (!leg.terminal_confirmed || !leg.status.terminal())
                             });
-                        index
-                            .map(|i| {
-                                if i < 3 {
-                                    stage_one_read(&runner, &c.engine.settings.symbol, i, now)
-                                } else {
-                                    stage_one_exit_read(&runner, &c.engine.settings.symbol, i, now)
-                                }
-                            })
-                            .transpose()?
+                        if let Some(index) = index {
+                            Some(stage_one_read(
+                                &runner,
+                                &c.engine.settings.symbol,
+                                index,
+                                now,
+                            )?)
+                        } else {
+                            Some((
+                                Step::EntryOnlyPosition(now),
+                                io(
+                                    POSITIONS,
+                                    "GET",
+                                    &[("symbol", c.engine.settings.symbol.clone())],
+                                    true,
+                                    now,
+                                ),
+                            ))
+                        }
+                    }
+                    #[cfg(not(feature = "live-first-sweep-v2-entry-only"))]
+                    {
+                        let unknown_conditional = !MOCK
+                            && plan.stops.iter().chain(&plan.takes).any(|leg| {
+                                leg.status == Status::DeliveryUnknown && leg.exchange_id.is_none()
+                            });
+                        if unknown_conditional {
+                            runner.note = "Blocked · conditional order delivery is unverified. Check the exchange and manage the position manually.".into();
+                            None
+                        } else {
+                            let total = 3 + plan.stops.len() + plan.takes.len();
+                            let index = (0..total)
+                                .map(|offset| (plan.reconcile_cursor + offset) % total)
+                                .find(|&i| {
+                                    stage_one_owned(plan, i).is_some_and(|(leg, _, _)| {
+                                        leg.status != Status::Planned && !leg.status.terminal()
+                                    })
+                                });
+                            index
+                                .map(|i| {
+                                    if i < 3 {
+                                        stage_one_read(&runner, &c.engine.settings.symbol, i, now)
+                                    } else {
+                                        stage_one_exit_read(
+                                            &runner,
+                                            &c.engine.settings.symbol,
+                                            i,
+                                            now,
+                                        )
+                                    }
+                                })
+                                .transpose()?
+                        }
                     }
                 }
                 #[cfg(not(any(
@@ -2718,10 +3228,15 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 Err(reason) => {
                     if !runner.has_open_authority() {
                         runner.managed = None;
+                        #[cfg(any(
+                            feature = "live-first-sweep-mock",
+                            feature = "live-first-sweep-v2"
+                        ))]
+                        {
+                            runner.stage_one = None;
+                        }
                     }
-                    if let Some((_, crossing)) = runner.watched.as_mut() {
-                        crossing.clear_quote();
-                    }
+                    runner.zone_watches.clear();
                     runner.note = format!("Blocked · {reason}.");
                     None
                 }
@@ -2729,6 +3244,13 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         }
         _ => return Err("Unsupported First Sweep runner action".into()),
     };
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    if request.as_ref().is_some_and(|(step, request)| {
+        request["method"] != "GET"
+            && !(request["method"] == "POST" && matches!(step, Step::StageOnePosted(_)))
+    }) {
+        return Err("Entry Only permits only new entry orders".into());
+    }
     let zip_context = request.as_ref().map(|(step, request)| Pending {
         generation: generation.unwrap().to_string(),
         revision: c.assignment_revision,
@@ -2806,11 +3328,13 @@ fn remember_manual_handoff(c: &mut Checkpoint, runner: &Runner) {
             .orders
             .iter()
             .filter_map(|order| {
-                (!order.leg.status.terminal()).then(|| UnresolvedOrder {
-                    leg: order.leg.clone(),
-                    kind: order.kind.clone(),
-                    side: if plan.zone.buy { "BUY" } else { "SELL" }.into(),
-                })
+                (order.leg.status != Status::Planned
+                    && !(order.leg.status.terminal() && order.leg.terminal_confirmed))
+                    .then(|| UnresolvedOrder {
+                        leg: order.leg.clone(),
+                        kind: order.kind.clone(),
+                        side: if plan.zone.buy { "BUY" } else { "SELL" }.into(),
+                    })
             })
             .collect();
         for (kind, legs) in [
@@ -2867,7 +3391,8 @@ fn bind_generation(c: &mut Checkpoint, runner: &mut Runner, generation: &str) ->
     {
         runner.stage_one = None;
     }
-    runner.watched = None;
+    runner.zone_watches.clear();
+    runner.last_quote = None;
     runner.history_read = None;
     runner.next_assignment = None;
     runner.switch_request_id = None;
@@ -2941,7 +3466,9 @@ mod status_tests {
         .is_none());
         let plan = runner.stage_one.as_ref().unwrap();
         assert!(plan.stops.is_empty() && plan.takes.is_empty());
-        assert!(runner.note.contains("manage the position"));
+        assert!(runner
+            .note
+            .contains("does not match the confirmed quantity"));
     }
 
     #[test]

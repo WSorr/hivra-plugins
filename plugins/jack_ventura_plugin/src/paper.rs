@@ -1104,8 +1104,17 @@ impl Review {
     pub(super) fn frame_is_current(&self, timeframe: &str, clock_ms: i64) -> bool {
         self.frames.get(timeframe).is_some_and(|frame| {
             let span = frame_span(timeframe).expect("validated timeframe");
-            frame.calculation.last_open == Some(expected_open(clock_ms, span))
+            !frame.interrupted && frame.calculation.last_open == Some(expected_open(clock_ms, span))
         })
+    }
+
+    #[cfg(feature = "live-first-sweep")]
+    pub(super) fn interrupt_frame(&mut self, timeframe: &str) -> Result<()> {
+        self.frames
+            .get_mut(timeframe)
+            .ok_or("Unknown candle frame")?
+            .interrupted = true;
+        Ok(())
     }
 
     #[cfg(any(test, feature = "live-first-sweep"))]
@@ -1227,6 +1236,7 @@ impl Review {
                 latest = signals.iter().map(|signal| json!(signal)).collect();
             }
         }
+        frame.interrupted = false;
         self.last_venue_time_ms = Some(clock_ms);
         Ok(latest)
     }

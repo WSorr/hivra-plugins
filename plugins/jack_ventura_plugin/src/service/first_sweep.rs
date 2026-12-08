@@ -6,7 +6,7 @@ use serde_json::json;
 
 const MAX_QUOTE_GAP_MS: i64 = 15_000;
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Quote {
     pub(super) bid: f64,
     pub(super) ask: f64,
@@ -26,7 +26,7 @@ impl Quote {
         Ok(())
     }
 
-    fn price(self, buy: bool) -> f64 {
+    pub(super) fn price(self, buy: bool) -> f64 {
         if buy {
             self.ask
         } else {
@@ -40,6 +40,15 @@ impl Quote {
             self.ask > zone.line
         } else {
             self.bid < zone.line
+        }
+    }
+
+    #[cfg(feature = "live-first-sweep")]
+    pub(super) fn inside(self, zone: &EntryZone) -> bool {
+        if zone.buy {
+            self.ask < zone.line
+        } else {
+            self.bid > zone.line
         }
     }
 }
@@ -61,23 +70,8 @@ pub(super) fn stage_one_entry_prices(
     if !line.is_finite() || line <= 0.0 || price_precision > 12 {
         return Err("Invalid entry line or price precision".into());
     }
-    let scale = 10_f64.powi(price_precision as i32);
-    let round_limit = |fraction: f64| {
-        let raw = line * fraction * scale;
-        let nearest = raw.round();
-        let stable = if (raw - nearest).abs() <= 1e-10 * raw.abs().max(1.0) {
-            nearest
-        } else {
-            raw
-        };
-        if buy {
-            stable.floor() / scale
-        } else {
-            stable.ceil() / scale
-        }
-    };
-    let first = round_limit(if buy { 0.99 } else { 1.01 });
-    let second = round_limit(if buy { 0.98 } else { 1.02 });
+    let first = round_entry_price(line * if buy { 0.99 } else { 1.01 }, buy, price_precision);
+    let second = round_entry_price(line * if buy { 0.98 } else { 1.02 }, buy, price_precision);
     if first <= 0.0
         || second <= 0.0
         || (buy && !(second < first && first < line))
@@ -86,6 +80,27 @@ pub(super) fn stage_one_entry_prices(
         return Err("Two distinct limits cannot be placed beyond this line".into());
     }
     Ok([quote.price(buy), first, second])
+}
+
+#[cfg(any(
+    test,
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2"
+))]
+fn round_entry_price(price: f64, buy: bool, precision: u32) -> f64 {
+    let scale = 10_f64.powi(precision as i32);
+    let raw = price * scale;
+    let tick = raw.round();
+    let stable = if (raw - tick).abs() <= 4.0 * f64::EPSILON * raw.abs().max(1.0) {
+        tick
+    } else {
+        raw
+    };
+    if buy {
+        stable.floor() / scale
+    } else {
+        stable.ceil() / scale
+    }
 }
 
 #[cfg(any(
@@ -124,7 +139,7 @@ pub(super) fn stage_one_entry_budget(
     feature = "live-first-sweep-mock",
     feature = "live-first-sweep-v2"
 ))]
-fn entry_only_quantities(state: &State, buy: bool, prices: [f64; 3], now: i64) -> R<[f64; 3]> {
+fn entry_only_cap(state: &State, buy: bool, now: i64) -> R<f64> {
     state.settings.validate()?;
     let account = state.account.as_ref().ok_or("Account limits unavailable")?;
     account.validate()?;
@@ -139,8 +154,27 @@ fn entry_only_quantities(state: &State, buy: bool, prices: [f64; 3], now: i64) -
         account.short_leverage
     };
     let cap = state.settings.entry_margin.min(account.available_margin) * f64::from(leverage);
+    if !cap.is_finite() || cap <= 0.0 {
+        return Err("Insufficient available margin for the entry".into());
+    }
+    Ok(cap)
+}
+
+#[cfg(any(
+    test,
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2"
+))]
+fn entry_only_quantities<const N: usize>(
+    state: &State,
+    buy: bool,
+    prices: [f64; N],
+    now: i64,
+) -> R<[f64; N]> {
+    let cap = entry_only_cap(state, buy, now)?;
+    let account = state.account.as_ref().unwrap();
     let scale = 10_f64.powi(account.quantity_precision as i32);
-    let mut minimum_units = [0.0; 3];
+    let mut minimum_units = [0.0; N];
     for (i, price) in prices.iter().copied().enumerate() {
         if !price.is_finite() || price <= 0.0 {
             return Err("Invalid entry price".into());
@@ -152,7 +186,7 @@ fn entry_only_quantities(state: &State, buy: bool, prices: [f64; 3], now: i64) -
         }
         minimum_units[i] = units;
     }
-    let notional = |units: &[f64; 3]| {
+    let notional = |units: &[f64; N]| {
         units
             .iter()
             .zip(prices)
@@ -161,10 +195,16 @@ fn entry_only_quantities(state: &State, buy: bool, prices: [f64; 3], now: i64) -
     };
     let minimum = notional(&minimum_units);
     if !minimum.is_finite() || minimum > cap {
-        return Err("Exchange minimums for 3 legs exceed the available margin cap".into());
+        return Err(format!(
+            "Exchange minimums for {N} leg(s) exceed the available margin cap"
+        ));
     }
     let additional = ((cap - minimum) * scale / prices.iter().sum::<f64>()).floor();
-    if !additional.is_finite() || additional >= (1_u64 << 53) as f64 {
+    if !additional.is_finite()
+        || minimum_units
+            .iter()
+            .any(|min| min + additional >= (1_u64 << 53) as f64)
+    {
         return Err("Authorized quantity exceeds the exact exchange step range".into());
     }
     let mut units = minimum_units.map(|minimum| minimum + additional);
@@ -186,6 +226,10 @@ fn entry_only_quantities(state: &State, buy: bool, prices: [f64; 3], now: i64) -
 pub(super) struct StageOneOrder {
     pub(super) kind: String,
     pub(super) leg: Leg,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) average_fill: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) note: Option<String>,
 }
 
 #[cfg(any(
@@ -197,7 +241,13 @@ pub(super) struct StageOneOrder {
 pub(super) struct StageOnePlan {
     pub(super) zone: EntryZone,
     pub(super) stop_reference: f64,
-    pub(super) orders: [StageOneOrder; 3],
+    pub(super) orders: Vec<StageOneOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) entry_cap: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) crossing: Option<(Quote, Quote)>,
+    #[serde(default)]
+    pub(super) position_confirmed: bool,
     #[serde(default)]
     pub(super) stops: Vec<Leg>,
     #[serde(default)]
@@ -230,37 +280,77 @@ impl StageOnePlan {
         if generation.is_empty() || quote.at < zone.known_ms {
             return Err("The runner and closed zone must precede activation".into());
         }
-        let (prices, quantities, stop_reference) =
-            stage_one_entry_budget(state, &zone, quote, now)?;
-        let orders = std::array::from_fn(|index| StageOneOrder {
-            kind: if index == 0 { "MARKET" } else { "LIMIT" }.into(),
-            leg: Leg {
-                id: hash(&json!([
-                    "entry_v2",
-                    generation,
-                    revision,
-                    state.settings.symbol,
-                    zone.origin_ms,
-                    zone.known_ms,
-                    zone.buy,
-                    quote.at,
-                    index
-                ]))[..40]
-                    .to_owned(),
-                #[cfg(feature = "live-first-sweep")]
-                exchange_id: None,
-                #[cfg(feature = "live-first-sweep")]
-                terminal_confirmed: false,
-                price: prices[index],
-                quantity: quantities[index],
-                filled: 0.0,
-                status: Status::Planned,
-            },
-        });
+        quote.validate(now)?;
+        let entry_only = cfg!(feature = "live-first-sweep-v2-entry-only");
+        let single = entry_only && state.settings.entry_mode == crate::EntryMode::OneLimit;
+        let entry_cap = entry_only
+            .then(|| entry_only_cap(state, zone.buy, now))
+            .transpose()?;
+        let (legs, stop_reference) = if single {
+            let account = state.account.as_ref().ok_or("Account limits unavailable")?;
+            let midpoint = zone.line + (zone.far - zone.line) / 2.0;
+            let price = round_entry_price(midpoint, zone.buy, account.price_precision);
+            if !quote.outside(&zone)
+                || price <= 0.0
+                || if zone.buy {
+                    !(zone.far <= price && price < zone.line)
+                } else {
+                    !(zone.line < price && price <= zone.far)
+                }
+            {
+                return Err(
+                    "No passive midpoint price fits this zone and the exchange tick".into(),
+                );
+            }
+            let [quantity] = entry_only_quantities(state, zone.buy, [price], now)?;
+            (vec![(price, quantity)], zone.far)
+        } else {
+            let (prices, quantities, stop) = stage_one_entry_budget(state, &zone, quote, now)?;
+            (prices.into_iter().zip(quantities).collect(), stop)
+        };
+        let orders = legs
+            .into_iter()
+            .enumerate()
+            .map(|(index, (price, quantity))| StageOneOrder {
+                kind: if index == 0 && !single {
+                    "MARKET"
+                } else {
+                    "LIMIT"
+                }
+                .into(),
+                leg: Leg {
+                    id: hash(&json!([
+                        "entry_v2",
+                        generation,
+                        revision,
+                        state.settings.symbol,
+                        zone.origin_ms,
+                        zone.known_ms,
+                        zone.buy,
+                        quote.at,
+                        index
+                    ]))[..40]
+                        .to_owned(),
+                    #[cfg(feature = "live-first-sweep")]
+                    exchange_id: None,
+                    #[cfg(feature = "live-first-sweep")]
+                    terminal_confirmed: false,
+                    price,
+                    quantity,
+                    filled: 0.0,
+                    status: Status::Planned,
+                },
+                average_fill: None,
+                note: None,
+            })
+            .collect();
         Ok(Self {
             zone,
             stop_reference,
             orders,
+            entry_cap,
+            crossing: None,
+            position_confirmed: false,
             stops: Vec::new(),
             takes: Vec::new(),
             target: None,
@@ -279,6 +369,12 @@ pub(super) struct Crossing {
 }
 
 impl Crossing {
+    #[cfg(feature = "live-first-sweep")]
+    pub(super) fn outside_quote(&self, zone: &EntryZone, now: i64) -> Option<Quote> {
+        self.previous
+            .filter(|quote| quote.outside(zone) && quote.validate(now).is_ok())
+    }
+
     pub(super) fn observe(&mut self, zone: &EntryZone, quote: Quote, now: i64) -> R<bool> {
         if let Err(error) = quote.validate(now) {
             self.previous = None;
@@ -310,6 +406,7 @@ impl Crossing {
         Ok(self.entered)
     }
 
+    #[cfg(test)]
     pub(super) fn clear_quote(&mut self) {
         self.previous = None;
     }
@@ -794,7 +891,10 @@ mod tests {
         let plan =
             StageOnePlan::new(&doge(), zone.clone(), inside, "generation", 1, inside.at).unwrap();
         assert_eq!(
-            plan.orders.each_ref().map(|order| order.kind.as_str()),
+            plan.orders
+                .iter()
+                .map(|order| order.kind.as_str())
+                .collect::<Vec<_>>(),
             ["MARKET", "LIMIT", "LIMIT"]
         );
         assert_ne!(plan.orders[0].leg.id, plan.orders[1].leg.id);
