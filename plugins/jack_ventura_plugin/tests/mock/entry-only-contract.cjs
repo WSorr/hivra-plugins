@@ -12,7 +12,7 @@ assert.deepEqual(WebAssembly.Module.imports(moduleBytes), []);
 const sweep = 'First Sweep (Market + 2 limits)';
 const pluginId = 'hivra.contract.jack-ventura.v1';
 
-function session({mode = sweep, tf = '4h', savedSymbol = symbol, fixture = () => {}, trace = false} = {}) {
+function session({mode = sweep, tf = '4h', savedSymbol = symbol, startGeometry = {}, fixture = () => {}, trace = false} = {}) {
   const wasm = new WebAssembly.Instance(moduleBytes).exports;
   const venue = new Venue();
   venue.rejectFrame = '15m';
@@ -71,16 +71,17 @@ function session({mode = sweep, tf = '4h', savedSymbol = symbol, fixture = () =>
   }
   run('open');
   run('connect', {settings:{...settings, symbol:savedSymbol}});
+  const beforeStart = view;
   execution = {running:true, runner_generation:'b'.repeat(64), scope:view.schedule};
   const preparation = invoke('start_first_sweep', {
     execution:{runner_generation:execution.runner_generation, preparing_start:true},
-    settings
+    settings:{...settings, ...startGeometry}
   });
   assert.deepEqual(accept(preparation), [], 'Local Start must finish without capability requests');
   function tick(ms = 5000) { venue.now += ms; run('first_sweep_cycle'); }
   const frame = () => state.first_sweep.review.frames[tf];
   return {
-    venue, tick, frame, state:() => state.first_sweep, view:() => view,
+    venue, tick, frame, beforeStart, state:() => state.first_sweep, view:() => view,
     invoke, run, checkpoint:() => state,
     reload() { run('open'); },
     restart() {
@@ -134,6 +135,47 @@ test('local Start confirms the selected contract only after the grant is active'
   assert.equal(account.account_id, savedAccount.account_id);
   s.tick();
   assert(s.venue.calls.slice(before + 1).some(call => call.path.endsWith('/bookTicker')));
+  assert.deepEqual(types(s), []);
+});
+
+test('Start and same-symbol Restart apply the displayed zone calculation settings', () => {
+  const saved = {detection_length:7, margin:6.9};
+  const selected = {detection_length:5, margin:8.2};
+  const baseline = session();
+  const s = session({startGeometry:selected, trace:true});
+  for (const [id, value] of Object.entries(saved)) {
+    const field = s.beforeStart.fields.find(field => field.id === id);
+    assert.equal(field.value, value);
+    assert.notEqual(field.advanced, true);
+  }
+  const original = baseline.ready().lower;
+  const recalculated = s.ready().lower;
+  assert.equal(s.frame().calculation.last_open, baseline.frame().calculation.last_open);
+  assert.notDeepEqual([recalculated.top, recalculated.bottom], [original.top, original.bottom]);
+  function assertGeometry(expected) {
+    for (const [id, value] of Object.entries(expected)) {
+      assert.equal(s.checkpoint().engine.settings[id], value);
+      assert.equal(s.state().review.config[id], value);
+    }
+    assert.equal(s.checkpoint().engine.settings.entry_margin, 1);
+  }
+  assertGeometry(selected);
+  assert.match(s.view().summary, /Detection length 5 · Cluster margin 8\.2/);
+
+  s.run('prepare_first_sweep_instrument', {settings:saved});
+  const view = s.view();
+  const action = view.actions.find(candidate => candidate.id.startsWith('switch_first_sweep_'));
+  const confirmed = Object.fromEntries(view.fields.map(field => [field.id, field.value]));
+  assertGeometry(selected);
+  assert.match(view.summary, /Detection length 5 · Cluster margin 8\.2/);
+  assert.match(view.message, /Detection length 7 · Cluster margin 6\.9/);
+  for (const [id, value] of Object.entries(saved)) assert.equal(confirmed[id], value);
+  const execution = {running:true, enabled:true, preparing_start:true,
+    runner_generation:'e'.repeat(64), scope:view.schedule};
+  assert.notEqual(s.invoke(action.id, {execution, settings:{...confirmed, margin:8.2}}).status, 'executed');
+  s.run(action.id, {execution, settings:confirmed});
+  assertGeometry(saved);
+  assert.equal(s.frame().calculation.last_open, null, 'Changed geometry must not reuse the previous snapshot');
   assert.deepEqual(types(s), []);
 });
 
