@@ -1109,12 +1109,15 @@ impl Review {
     }
 
     #[cfg(any(test, feature = "live-first-sweep"))]
-    pub(super) fn entry_snapshot_ready(&self, timeframe: &str) -> bool {
+    pub(super) fn entry_snapshot_ready(&self, timeframe: &str, clock_ms: i64) -> bool {
         self.listing_ms.is_some()
-            && self
-                .frames
-                .get(timeframe)
-                .is_some_and(|frame| frame.calculation.last_open.is_some() && !frame.interrupted)
+            && self.frames.get(timeframe).is_some_and(|frame| {
+                let span = frame_span(timeframe).expect("validated timeframe");
+                frame.calculation.last_open.is_some_and(|open| {
+                    open >= expected_open(clock_ms, span) - span
+                        && open <= expected_open(clock_ms, span)
+                }) && !frame.interrupted
+            })
     }
 
     #[cfg(any(
