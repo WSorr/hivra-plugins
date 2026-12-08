@@ -124,13 +124,15 @@ if (liveWire) {
   assert(start);
   const pendingStart = invoke(start.id, assigned, staleSettingsVenue.now,
     {...nextExecution, preparing_start:true}, {settings:selected});
-  assert.equal(pendingStart.requests.length, 1);
-  assert.equal(pendingStart.requests[0].method, 'GET');
-  assert.equal(new URL(pendingStart.requests[0].url).pathname,
+  assert.deepEqual(pendingStart.requests, []);
+  const firstCycle = invoke('first_sweep_cycle', pendingStart, staleSettingsVenue.now, nextExecution);
+  assert.equal(firstCycle.requests.length, 1);
+  assert.equal(firstCycle.requests[0].method, 'GET');
+  assert.equal(new URL(firstCycle.requests[0].url).pathname,
     '/openApi/swap/v2/quote/contracts');
-  assert.equal(new URL(pendingStart.requests[0].url).searchParams.get('symbol'), 'ETH-USDT');
+  assert.equal(new URL(firstCycle.requests[0].url).searchParams.get('symbol'), 'ETH-USDT');
   assert.equal(staleSettingsVenue.batches.length, 0);
-  const refreshedStart = drain(staleSettingsVenue, pendingStart, nextExecution).output;
+  const refreshedStart = drain(staleSettingsVenue, firstCycle, nextExecution).output;
   assert.equal(refreshedStart.state.engine.settings.symbol, 'ETH-USDT');
   assert.equal(refreshedStart.state.engine.settings.entry_mode, 'One limit');
   assert.equal(refreshedStart.state.engine.settings.zone_timeframe, '1d');

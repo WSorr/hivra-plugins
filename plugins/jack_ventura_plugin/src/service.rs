@@ -4556,14 +4556,37 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        let mut wrong_account = c.engine.settings.clone();
-        wrong_account.symbol = "MNT-USDT".into();
-        start["settings"] = json!(wrong_account);
+        start["settings"] = json!({
+            "symbol": "MNT-USDT",
+            "entry_mode": "One limit",
+            "zone_timeframe": "1d",
+            "entry_margin": 1.0,
+        });
         let prepared = call(&start);
         assert_eq!(prepared["status"], "executed", "{prepared}");
-        let request = &prepared["result"]["requests"][0];
+        let next = &prepared["result"]["state"];
+        assert_eq!(prepared["result"]["requests"], json!([]));
+        for (field, value) in start["settings"].as_object().unwrap() {
+            assert_eq!(&next["engine"]["settings"][field], value);
+        }
+        assert_eq!(next["engine"]["account"]["symbol"], "BTC-USDT");
+        assert_eq!(next["blocked_symbols"], json!(["BTC-USDT"]));
+
+        start["action"] = json!("first_sweep_cycle");
+        start["state"] = next.clone();
+        start["execution"] = json!({
+            "enabled":true, "running":true, "runner_generation":generation,
+            "scope":prepared["result"]["view"]["schedule"],
+        });
+        let first = call(&start);
+        assert_eq!(first["status"], "executed", "{first}");
+        let request = &first["result"]["requests"][0];
         assert_eq!(request["method"], "GET");
-        assert!(request["url"].as_str().unwrap().contains("symbol=MNT-USDT"));
+        assert!(request["credential"].is_null());
+        assert!(request["url"]
+            .as_str()
+            .unwrap()
+            .contains("quote/contracts?symbol=MNT-USDT"));
         let receipt = json!({
             "id": request["id"],
             "outcome": "response",
@@ -4574,24 +4597,39 @@ mod tests {
             }]})
             .to_string()
         });
-        start["action"] = json!("first_sweep_result");
-        start["state"] = prepared["result"]["state"].clone();
-        start["context"] = prepared["result"]["context"].clone();
-        start["result"] = receipt;
-        start["execution"] = json!({"enabled":true,"runner_generation":generation});
-        let activated = call(&start);
+        let mut delivery = start.clone();
+        delivery["action"] = json!("first_sweep_result");
+        delivery["state"] = first["result"]["state"].clone();
+        delivery["context"] = first["result"]["context"].clone();
+        delivery["result"] = receipt;
+        let mut unauthorized = delivery.clone();
+        unauthorized["execution"]["running"] = json!(false);
+        assert_eq!(call(&unauthorized)["status"], "rejected");
+
+        let mut unavailable = delivery.clone();
+        unavailable["result"]["body"] = json!(r#"{"code":0,"data":[]}"#);
+        let blocked = call(&unavailable);
+        assert_eq!(blocked["status"], "executed", "{blocked}");
+        assert_eq!(blocked["result"]["requests"], json!([]));
+        assert_eq!(
+            blocked["result"]["state"]["engine"]["account"]["symbol"],
+            "BTC-USDT"
+        );
+        assert!(blocked["result"]["view"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Instrument unavailable"));
+        let mut retry = start.clone();
+        retry["state"] = blocked["result"]["state"].clone();
+        assert_eq!(call(&retry)["result"]["requests"][0]["url"], request["url"]);
+
+        let activated = call(&delivery);
         assert_eq!(activated["status"], "executed", "{activated}");
         let active_state = &activated["result"]["state"];
-        assert_eq!(active_state["engine"]["settings"]["symbol"], "MNT-USDT");
         assert_eq!(
-            active_state["engine"]["settings"]["entry_mode"],
-            if cfg!(feature = "live-first-sweep-v2") {
-                "First Sweep (Market + 2 limits)"
-            } else {
-                "First Sweep (3 limits)"
-            }
+            active_state["engine"]["settings"],
+            next["engine"]["settings"]
         );
-        assert_eq!(active_state["engine"]["settings"]["zone_timeframe"], "4h");
         assert_eq!(
             active_state["engine"]["account"]["symbol"], "MNT-USDT",
             "{activated}"
