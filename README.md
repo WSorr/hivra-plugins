@@ -205,3 +205,121 @@ when its version becomes the default.
   Build with
   `./scripts/build_plugin_zip.sh jack_ventura_plugin`; package changes within
   the existing API do not require a Capsule rebuild.
+
+### Jack Ventura local Pine review
+
+The local paper review checks closed BingX contract candles against Saint
+Julia Pine v6 rev46 at commit `362e93c`. Choose one signal timeframe
+(`5m`, `15m` or `30m`) and optionally display `4h`, `1d` or `1w` context.
+Each signal records the far-edge breach and first confirmed reclaim on its
+own timeframe. It retains the zone geometry at the breach. Sweep volume
+and lower-timeframe reclaim delta are optional diagnostics.
+
+Run from the repository root with Cargo and curl. The output includes the
+public read plan and a local checkpoint for the next invocation.
+
+```sh
+cargo run --locked -q -p hivra_jack_ventura_plugin --example jack_paper_review -- ICP-USDT 15m 4h,1d,1w > icp-cold.json
+cargo run --locked -q -p hivra_jack_ventura_plugin --example jack_paper_review -- ICP-USDT 15m 4h,1d,1w icp-cold.json > icp-warm.json
+```
+
+A cold run uses up to 720 candles per frame in pages of at most 240.
+Each frame retains its own cursor and calculation under the verified listing
+epoch. A verified relisting discards previous-incarnation data. The first
+partially listed candle is excluded. Weekly opens align to Monday 00:00 UTC.
+Historical signals are for review. The next run asks for closed bars after
+each committed cursor. An incomplete frame retains its previous cursor.
+The quote age limit is 60 seconds. Touch coverage ends at the last complete
+minute. The example uses public GET requests in a separate local process.
+
+Frozen tests compare ICP 15m lengths 5 and 7 and MNT 5m length 7 in
+Historical (50 levels) and Present (3 levels) modes against the Saint Julia
+research replay. The Pine and BingX source digests accompany the fixtures.
+Present mode fixes its formation window at bootstrap. With 900 additional
+MNT 5m candles, the November 28 BUY moves from 03:45 to 03:55 UTC. The
+November 30 09:50 UTC SELL retains its 0.3999 line and 0.3997 reclaim close.
+The corresponding BingX 1m volume yields +99.44% estimated reclaim delta,
+opposing that SELL.
+
+For Jack Ventura Paper 0.1.2, build with
+`./scripts/build_plugin_zip.sh jack_ventura_plugin --paper`. Install
+`dist/plugins/jack_ventura_paper-0.1.2.zip` from **Capsule → Plugins → Add
+package** and open the installed workspace. Trading simulation requires a Hivra
+build that supplies the workspace process generation. Other hosts can still
+read signals.
+
+1. Select **Load recorded ZIL 15m demo**. Wait for 15m to show ready. The
+   recording leaves daily context unavailable.
+2. Select **Replay next observation** for the confirmed reclaim and plan.
+3. Select **Place paper order**. Advance three more observations to see a
+   partial fill, full fill, and TP closure. Planned and simulated fill prices
+   are displayed separately. The demo uses frozen BingX candles and simulated
+   bid/ask quotes. It needs no network access or credentials.
+4. To check restart, load the demo again and stop after the partial fill.
+   Quit Hivra, reopen it, and open the same workspace. The previous simulation
+   is shown under manual management and its order, simulated position and SL/TP
+   stay frozen. Changing the selected market also ends the assignment.
+
+For current market data, enter the contract and signal timeframe and select
+**Review selected market**. The plugin requests public BingX GET access. A
+confirmed reclaim on the next closed bar can prepare a one-unit simulation
+with a fixed opposite-zone target. Refresh its paper order to sample public
+bid/ask prices independently of candle updates. Quotes have a 60-second
+freshness limit. This simulation approximates execution at sampled quotes
+and does not model fees, slippage, queue priority, or fills between observations.
+It runs on demand. Context reads at most one bounded page per action and
+neither delays nor authorizes a paper entry. The workspace shows the latest
+unfinished assignment retired to manual management.
+
+### Jack Ventura Paper 0.1.4
+
+Build with `./scripts/build_plugin_zip.sh jack_ventura_plugin --paper` and import
+`dist/plugins/jack_ventura_paper-0.1.4.zip` from **Plugins → Add package** in
+Hivra test13. In **Entry mode**, choose **First Sweep** or **Confirmed Retest**.
+Select **Load recorded BTC 4H/15m scenario**. In First Sweep, the workspace
+starts with zero orders. The first **Replay next observation** crosses the
+confirmed 4H line before the next 15m close and places three limits. The
+second repeats the same quote. The third and fourth simulate a partial fill
+and a take-profit exit. Confirmed Retest places its limits on the second
+observation, after the 15m reclaim, then uses the last two observations for
+execution and exit. Open **Paper calculation and execution** for activation
+times and remaining limits.
+
+First Sweep requires an observed outside quote followed by a quote inside
+the tracked 4H zone. A first quote inside the zone after startup, a missing
+quote, or a gap over 60 seconds cannot activate it. The quote that triggers
+placement does not fill the resulting limits.
+
+The recorded paths use synthetic closed candles and quotes through the same
+calculation and simulated execution as **Start public paper review** and
+**Refresh market and paper orders**. Public review samples top-of-book quotes
+on demand. It does not model fees, queue position, or fills between samples.
+Order reconciliation can continue on a fresh quote if required history fails.
+An earlier assignment's paper limits and protection appear under manual
+management after an instrument or process change.
+
+### Jack Ventura 0.2.12 LIVE test
+
+Import the verified Jack Ventura ZIP in **Capsule → Plugins → Add package**.
+Use Hivra test13 or a compatible build that passes the executor process
+generation through workspace Start. On a VPS, use the matching bundled runtime.
+Select a contract and open **Configuration → Timeframe** to choose one signal
+timeframe (**5m**, **15m** or **30m**). Version 0.2.12 restores this picker in
+Hivra test13.
+**Connect BingX LIVE** reads the account. **Start LIVE** delegates real
+order placement to this assignment. Stop or revoke through the existing
+workspace controls. Previous assignments' orders, positions and exchange-side
+SL/TP remain under manual management.
+
+The LIVE cycle waits for a new closed-bar sweep and reclaim and requires
+a same-timeframe target. Warm-up, gaps, stale quotes, conflicting exposure
+and incompatible sizing block a new entry. The entry is a price-limited
+IOC with fixed attached SL and TP. The workspace reports exchange-confirmed
+fills and protection separately from requested prices. A lost response is
+reconciled by exact client order ID. Stop and take-profit triggers can fill
+at different prices. Existing assignments are never adopted on restart.
+
+The offline fixture covers the same package workflow with recorded market
+data and mocked exchange responses. This prerelease is for controlled LIVE
+acceptance on the tester's designated account. Use **Observation mode**
+for public market reads.

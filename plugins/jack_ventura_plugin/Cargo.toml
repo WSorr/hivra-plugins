@@ -1,9 +1,18 @@
 [package]
 name = "hivra_jack_ventura_plugin"
-version = "0.2.10"
+version = "0.2.12"
 edition = "2021"
 license.workspace = true
 publish = false
+
+[features]
+paper-workspace = []
+live-sweep = []
+live-first-sweep = ["live-sweep"]
+live-first-sweep-mock = ["live-first-sweep"]
+live-first-sweep-v2 = ["live-first-sweep"]
+live-first-sweep-v2-entry-only = ["live-first-sweep-v2"]
+live-first-sweep-v2-sandbox = ["live-first-sweep-v2"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

@@ -8,7 +8,10 @@ on:
   workflow_dispatch:
 
 jobs:
-  candidate-a:
+  candidate:
+    strategy:
+      matrix:
+        replica: [a, b]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -22,42 +25,46 @@ jobs:
           targets: wasm32-unknown-unknown
           components: rustfmt
 
-      - name: Build canonical candidate A
+      - name: Build canonical candidates
         run: ./scripts/build_all_plugins.sh
 
-      - name: Upload canonical candidate A
+      - name: Upload canonical candidates
         uses: actions/upload-artifact@v4
         with:
-          name: plugin-zips-a
+          name: plugin-zips-${{ matrix.replica }}
           path: dist/plugins/*.zip
           if-no-files-found: error
 
-  candidate-b:
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Build the First Sweep candidate
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        env:
+          PLUGIN_ZIP_OUTPUT_DIR: ${{ github.workspace }}/dist/jack-first-sweep
+        run: scripts/build_plugin_zip.sh jack_ventura_plugin --first-sweep
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.93.0
-        with:
-          targets: wasm32-unknown-unknown
-          components: rustfmt
-
-      - name: Build canonical candidate B
-        run: ./scripts/build_all_plugins.sh
-
-      - name: Upload canonical candidate B
+      - name: Upload the First Sweep candidate
+        if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/upload-artifact@v4
         with:
-          name: plugin-zips-b
-          path: dist/plugins/*.zip
+          name: jack-first-sweep-${{ matrix.replica }}
+          path: dist/jack-first-sweep/*.zip
+          if-no-files-found: error
+
+      - name: Build Entry v2 test package
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        env:
+          PLUGIN_ZIP_OUTPUT_DIR: ${{ github.workspace }}/dist/jack-entry-v2
+        run: scripts/build_plugin_zip.sh jack_ventura_plugin --entry-v2
+
+      - name: Upload Entry v2 test package
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: jack-entry-v2-${{ matrix.replica }}
+          path: dist/jack-entry-v2/*.zip
           if-no-files-found: error
 
   build:
-    needs: [candidate-a, candidate-b]
+    needs: candidate
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -91,7 +98,72 @@ jobs:
           python3 scripts/validate_plugins.py
           cargo fmt --all -- --check
           cargo test --workspace --locked
+          cargo test --locked -p hivra_jack_ventura_plugin --features live-sweep
+          cargo test --locked -p hivra_jack_ventura_plugin --features live-first-sweep
+          cargo test --locked -p hivra_jack_ventura_plugin --features live-first-sweep-mock
+          cargo test --locked -p hivra_jack_ventura_plugin --features live-first-sweep-v2
           python3 scripts/validate_catalog.py --self-test --dist-dir dist/candidate-a --allow-unbound-artifacts
+
+      - name: Download First Sweep candidate A
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/download-artifact@v4
+        with:
+          name: jack-first-sweep-a
+          path: dist/jack-first-sweep-a
+
+      - name: Download First Sweep candidate B
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/download-artifact@v4
+        with:
+          name: jack-first-sweep-b
+          path: dist/jack-first-sweep-b
+
+      - name: Exercise the First Sweep ZIP verified by both builders
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        run: |
+          diff -rq dist/jack-first-sweep-a dist/jack-first-sweep-b
+          version="$(python3 -c 'import json; print(json.load(open("plugins/jack_ventura_plugin/manifest.first-sweep-live.json"))["release_version"])')"
+          archive="dist/jack-first-sweep-a/jack_ventura_plugin-$version.zip"
+          unzip -p "$archive" plugin/module.wasm > "$RUNNER_TEMP/jack-first-sweep.wasm"
+          JACK_LIVE_WIRE=1 node plugins/jack_ventura_plugin/tests/mock/doge-first-sweep.cjs \
+            "$RUNNER_TEMP/jack-first-sweep.wasm" \
+            "$RUNNER_TEMP/jack-first-sweep-evidence.jsonl"
+
+      - name: Retain the verified First Sweep package
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: jack-first-sweep-candidate
+          path: |
+            dist/jack-first-sweep-a/*.zip
+            ${{ runner.temp }}/jack-first-sweep-evidence.jsonl
+          if-no-files-found: error
+
+      - name: Download Entry v2 package A
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/download-artifact@v4
+        with:
+          name: jack-entry-v2-a
+          path: dist/jack-entry-v2-a
+
+      - name: Download Entry v2 package B
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/download-artifact@v4
+        with:
+          name: jack-entry-v2-b
+          path: dist/jack-entry-v2-b
+
+      - name: Verify and retain Entry v2 package
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        run: diff -rq dist/jack-entry-v2-a dist/jack-entry-v2-b
+
+      - name: Upload verified Entry v2 package
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: jack-entry-v2-candidate
+          path: dist/jack-entry-v2-a/*.zip
+          if-no-files-found: error
 
       - name: Require catalog binding for release tag
         if: startsWith(github.ref, 'refs/tags/')

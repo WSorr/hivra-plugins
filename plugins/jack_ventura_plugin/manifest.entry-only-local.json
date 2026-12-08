@@ -1,0 +1,22 @@
+{
+  "schema": "hivra.plugin.manifest",
+  "version": 1,
+  "release_version": "0.2.15-entry-only.local.4",
+  "plugin_id": "hivra.contract.jack-ventura.v1",
+  "display_name": "Jack Ventura Entry Only",
+  "wasm_module": "hivra_jack_ventura_plugin.wasm",
+  "capabilities": [
+    "credentials.use",
+    "network.http",
+    "state.plugin.read_write",
+    "workspace.continue",
+    "workspace.render",
+    "workspace.schedule"
+  ],
+  "contract": {"kind": "plugin_workspace_v1"},
+  "runtime": {
+    "abi": "hivra_host_abi_v2",
+    "entry_export": "hivra_evaluate_v1",
+    "module_path": "plugin/module.wasm"
+  }
+}

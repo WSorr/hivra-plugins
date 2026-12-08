@@ -1,8 +1,31 @@
+pub mod paper;
 mod service;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 
+const SWEEP_EXECUTION: bool = cfg!(feature = "live-sweep");
+#[cfg(not(any(
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2-sandbox"
+)))]
+const ENVIRONMENT: &str = "LIVE";
+#[cfg(any(
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2-sandbox"
+))]
+const ENVIRONMENT: &str = "MOCK";
+#[cfg(not(any(
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2-sandbox"
+)))]
 pub const PLUGIN_ID: &str = "hivra.contract.jack-ventura.v1";
+#[cfg(feature = "live-first-sweep-mock")]
+pub const PLUGIN_ID: &str = "hivra.contract.jack-ventura-first-sweep-mock.v1";
+#[cfg(all(
+    feature = "live-first-sweep-v2-sandbox",
+    not(feature = "live-first-sweep-mock")
+))]
+pub const PLUGIN_ID: &str = "hivra.contract.jack-ventura-entry-v2-sandbox.v1";
 const TIMEFRAMES: [(&str, i64); 6] = [
     ("1d", 86_400_000),
     ("4h", 14_400_000),
@@ -36,14 +59,48 @@ struct Settings {
     entry_margin: f64,
     #[serde(default = "default_stop_percent")]
     stop_percent: f64,
+    #[cfg(feature = "live-first-sweep")]
+    #[serde(default)]
+    entry_mode: EntryMode,
+    #[cfg(feature = "live-first-sweep")]
+    #[serde(default = "default_zone_timeframe")]
+    zone_timeframe: String,
+}
+
+#[cfg(feature = "live-first-sweep")]
+const ZONE_TIMEFRAMES: [&str; 7] = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
+
+#[cfg(feature = "live-first-sweep")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum EntryMode {
+    #[serde(rename = "One limit")]
+    OneLimit,
+    #[default]
+    #[cfg_attr(
+        feature = "live-first-sweep-v2",
+        serde(
+            rename = "First Sweep (Market + 2 limits)",
+            alias = "First Sweep (3 limits)"
+        )
+    )]
+    #[cfg_attr(
+        not(feature = "live-first-sweep-v2"),
+        serde(rename = "First Sweep (3 limits)")
+    )]
+    FirstSweep,
+}
+
+#[cfg(feature = "live-first-sweep")]
+fn default_zone_timeframe() -> String {
+    "4h".into()
 }
 
 fn all_timeframes() -> String {
-    "all".into()
+    if SWEEP_EXECUTION { "15m" } else { "all" }.into()
 }
 
 fn is_all_timeframes(value: &String) -> bool {
-    value == "all"
+    !SWEEP_EXECUTION && value == "all"
 }
 
 fn default_entry_margin() -> f64 {
@@ -62,6 +119,10 @@ impl Default for Settings {
             timeframes: all_timeframes(),
             entry_margin: default_entry_margin(),
             stop_percent: default_stop_percent(),
+            #[cfg(feature = "live-first-sweep")]
+            entry_mode: EntryMode::default(),
+            #[cfg(feature = "live-first-sweep")]
+            zone_timeframe: default_zone_timeframe(),
         }
     }
 }
@@ -82,8 +143,14 @@ impl Settings {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if !matches!(self.timeframes.as_str(), "all" | "5m" | "1m") {
-            return Err("Timeframes must be all, 5m or 1m".into());
+        let known = matches!(self.timeframes.as_str(), "all" | "5m" | "1m")
+            || (SWEEP_EXECUTION && paper::SIGNAL_TIMEFRAMES.contains(&self.timeframes.as_str()));
+        if !known {
+            return Err("Unknown timeframe".into());
+        }
+        #[cfg(feature = "live-first-sweep")]
+        if !ZONE_TIMEFRAMES.contains(&self.zone_timeframe.as_str()) {
+            return Err("Choose a supported zone timeframe".into());
         }
         let parts: Vec<_> = self.symbol.split('-').collect();
         if self.symbol.len() > 64
@@ -292,6 +359,36 @@ impl Frame {
     }
 
     fn process(&mut self, bar: Candle, settings: &Settings, duration: i64, form_levels: bool) {
+        self.advance_swings(
+            &bar,
+            settings.detection_length,
+            |frame, direction, price| {
+                if form_levels {
+                    if let Some(atr) = frame.atr {
+                        frame.cluster(
+                            direction,
+                            price,
+                            atr * settings.margin / 10.0,
+                            bar.0 + duration,
+                        );
+                    }
+                }
+            },
+        );
+        for level in &mut self.buy {
+            level.observe(&bar, 1);
+        }
+        for level in &mut self.sell {
+            level.observe(&bar, -1);
+        }
+    }
+
+    fn advance_swings(
+        &mut self,
+        bar: &Candle,
+        length: usize,
+        mut on_pivot: impl FnMut(&mut Self, i8, f64),
+    ) {
         let tr = match self.bars.last() {
             Some(previous) => (bar.2 - bar.3)
                 .max((bar.2 - previous.4).abs())
@@ -307,7 +404,6 @@ impl Frame {
             }
         };
         self.bars.push(bar.clone());
-        let length = settings.detection_length;
         if self.bars.len() >= length + 2 {
             let pivot = self.bars[self.bars.len() - 2].clone();
             let left = &self.bars[self.bars.len() - length - 2..self.bars.len() - 2];
@@ -343,23 +439,8 @@ impl Frame {
                         self.swings.truncate(50);
                     }
                 }
-                if form_levels {
-                    if let Some(atr) = self.atr {
-                        self.cluster(
-                            direction,
-                            price,
-                            atr * settings.margin / 10.0,
-                            bar.0 + duration,
-                        );
-                    }
-                }
+                on_pivot(self, direction, price);
             }
-        }
-        for level in &mut self.buy {
-            level.observe(&bar, 1);
-        }
-        for level in &mut self.sell {
-            level.observe(&bar, -1);
         }
         self.last_open = Some(bar.0);
         if self.bars.len() > length + 1 {
@@ -367,7 +448,7 @@ impl Frame {
         }
     }
 
-    fn cluster(&mut self, direction: i8, pivot: f64, width: f64, known: i64) {
+    fn cluster_geometry(&self, direction: i8, pivot: f64, width: f64, known: i64) -> Option<Level> {
         let mut matches = Vec::new();
         for point in &self.swings {
             if point.direction != direction {
@@ -383,7 +464,7 @@ impl Frame {
             }
         }
         if matches.len() < 3 {
-            return;
+            return None;
         }
         let last = matches.last().unwrap();
         let origin = last.time;
@@ -397,6 +478,29 @@ impl Frame {
             .map(|m| m.price)
             .fold(f64::INFINITY, f64::min);
         let center = (highest + lowest) / 2.0;
+        Some(Level {
+            origin,
+            first_known: known,
+            price,
+            top: center + width,
+            bottom: center - width,
+            touched: false,
+            zone_checked: true,
+            consumed: false,
+        })
+    }
+
+    fn cluster(&mut self, direction: i8, pivot: f64, width: f64, known: i64) {
+        let Some(geometry) = self.cluster_geometry(direction, pivot, width, known) else {
+            return;
+        };
+        let Level {
+            origin,
+            price,
+            top,
+            bottom,
+            ..
+        } = geometry;
         let previous = self
             .rebuild_levels
             .as_deref()
@@ -411,15 +515,12 @@ impl Frame {
         };
         if let Some(index) = levels.iter().position(|l| l.origin == origin) {
             let mut level = levels.remove(index);
-            if !level.touched
-                && !level.consumed
-                && (level.top != center + width || level.bottom != center - width)
-            {
+            if !level.touched && !level.consumed && (level.top != top || level.bottom != bottom) {
                 level.zone_checked = false;
             }
             level.price = price;
-            level.top = center + width;
-            level.bottom = center - width;
+            level.top = top;
+            level.bottom = bottom;
             if let Some(old) = previous {
                 level.touched |= old.touched;
                 level.consumed |= old.consumed;
@@ -429,14 +530,9 @@ impl Frame {
             levels.insert(
                 0,
                 Level {
-                    origin,
-                    first_known: known,
-                    price,
-                    top: center + width,
-                    bottom: center - width,
                     touched: previous.is_some_and(|old| old.touched),
-                    zone_checked: true,
                     consumed: previous.is_some_and(|old| old.consumed),
+                    ..geometry
                 },
             );
             levels.truncate(3);
@@ -737,7 +833,7 @@ struct AccountSnapshot {
 
 impl AccountSnapshot {
     fn validate(&self) -> Result<(), String> {
-        if self.endpoint != "LIVE"
+        if self.endpoint != ENVIRONMENT
             || self.account_id.len() != 64
             || !self
                 .account_id
@@ -793,6 +889,15 @@ struct EntryPlan {
     leverage: u32,
     prepared_at_ms: i64,
     expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sweep: Option<SweepOrder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SweepOrder {
+    signal_id: String,
+    target: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1008,6 +1113,18 @@ impl ManagedEntry {
                 .any(|n| !n.is_finite() || *n <= 0.0)
             || (p.side == "long" && (p.price > p.line_price || p.stop_price >= p.price))
             || (p.side == "short" && (p.price < p.line_price || p.stop_price <= p.price))
+            || (!SWEEP_EXECUTION && p.sweep.is_some())
+            || p.sweep.as_ref().is_some_and(|sweep| {
+                sweep.signal_id.is_empty()
+                    || sweep.signal_id.len() > 128
+                    || !sweep.target.is_finite()
+                    || sweep.target <= 0.0
+                    || if p.side == "long" {
+                        sweep.target <= p.price
+                    } else {
+                        sweep.target >= p.price
+                    }
+            })
         {
             return Err("Invalid managed entry".into());
         }
@@ -1422,7 +1539,6 @@ fn evaluate_state(input: Input<'_>, mut state: State) -> Result<Output<'_>, Stri
             {
                 return Err("Settings changed; prepare an entry again".into());
             }
-            let current_price = state.current_price.ok_or("No current market quote")?;
             let entry = state.entry.as_mut().ok_or("Prepare an entry first")?;
             if entry.attempted && !entry.not_sent() {
                 return Err("This entry was already attempted; refresh its exact order".into());
@@ -1430,10 +1546,13 @@ fn evaluate_state(input: Input<'_>, mut state: State) -> Result<Output<'_>, Stri
             if observed > entry.plan.expires_at_ms || observed < entry.plan.prepared_at_ms {
                 return Err("Draft history window expired; prepare a fresh entry".into());
             }
-            if (entry.plan.side == "long" && current_price <= entry.plan.price)
-                || (entry.plan.side == "short" && current_price >= entry.plan.price)
-            {
-                return Err("Price already passed this entry; prepare a fresh entry".into());
+            if entry.plan.sweep.is_none() {
+                let current_price = state.current_price.ok_or("No current market quote")?;
+                if (entry.plan.side == "long" && current_price <= entry.plan.price)
+                    || (entry.plan.side == "short" && current_price >= entry.plan.price)
+                {
+                    return Err("Price already passed this entry; prepare a fresh entry".into());
+                }
             }
             entry.attempted = true;
             entry.evidence = None;
@@ -1475,8 +1594,6 @@ fn evaluate_state(input: Input<'_>, mut state: State) -> Result<Output<'_>, Stri
                     .filter(|e| e.attempted)
                     .ok_or("No attempted entry")?;
                 requests.push(entry.lifecycle_request());
-                state.request_market(&mut requests);
-                resume_action = Some("exit_ready");
             }
         }
         "validate_entry" => {
@@ -2002,6 +2119,7 @@ fn prepare_entry(state: &mut State, observed: i64) -> Result<(), String> {
             leverage: leverage as u32,
             prepared_at_ms: observed,
             expires_at_ms: observed + ENTRY_HISTORY_WINDOW,
+            sweep: None,
         },
         attempted: false,
         evidence: None,
@@ -2810,7 +2928,11 @@ pub unsafe extern "C" fn hivra_evaluate_v1(ptr: u32, len: u32) -> u64 {
     if ptr == 0 || len == 0 || len as usize > INPUT_LIMIT {
         return 0;
     }
-    let bytes = evaluate_json(std::slice::from_raw_parts(ptr as *const u8, len as usize));
+    let input = std::slice::from_raw_parts(ptr as *const u8, len as usize);
+    #[cfg(feature = "paper-workspace")]
+    let bytes = service::paper_workspace::ladder::evaluate(input);
+    #[cfg(not(feature = "paper-workspace"))]
+    let bytes = evaluate_json(input);
     if bytes.len() > 128 * 1024 {
         return 0;
     }
@@ -2826,11 +2948,17 @@ mod tests {
 
     #[test]
     fn timeframe_scope_defaults_to_existing_settings_and_rejects_unknown_modes() {
-        let old = serde_json::to_value(settings()).unwrap();
-        assert!(old.get("timeframes").is_none());
-        let restored: Settings = serde_json::from_value(old.clone()).unwrap();
-        assert_eq!(restored.timeframes, "all");
-        assert_eq!(serde_json::to_value(restored).unwrap(), old);
+        let explicit_all = serde_json::to_value(settings()).unwrap();
+        let explicit_restored: Settings = serde_json::from_value(explicit_all.clone()).unwrap();
+        assert_eq!(explicit_restored.timeframes, "all");
+
+        let mut old = explicit_all;
+        old.as_object_mut().unwrap().remove("timeframes");
+        let restored: Settings = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            restored.timeframes,
+            if SWEEP_EXECUTION { "15m" } else { "all" }
+        );
         let mut invalid = settings();
         invalid.timeframes = "2m".into();
         assert!(invalid.validate().is_err());
@@ -2960,7 +3088,7 @@ mod tests {
     }
 
     #[test]
-    fn returning_to_all_preserves_a_minute_order_and_requests_its_original_frame() {
+    fn returning_to_all_preserves_the_original_minute_order() {
         let mut state = managed_pending_state(100_000_000);
         add_minute_frame(&mut state, 100_000_000);
         state.entry.as_mut().unwrap().plan.timeframe = "1m".into();
@@ -2976,8 +3104,8 @@ mod tests {
         assert_eq!(out["status"], "executed", "{out}");
         assert_eq!(out["result"]["state"]["entry"]["plan"], plan);
         let requests = out["result"]["requests"].as_array().unwrap();
-        assert_eq!(requests.len(), 8);
-        assert_eq!(requests.last().unwrap()["timeframe"], "1m");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["plan"]["timeframe"], "1m");
         let reopened = invoke("present", out["result"]["state"].clone(), Value::Null);
         assert_eq!(reopened["status"], "executed", "{reopened}");
         assert_eq!(reopened["result"]["state"]["entry"]["plan"], plan);
@@ -3095,16 +3223,9 @@ mod tests {
                 scope
             );
             let requests = out["result"]["requests"].as_array().unwrap();
-            assert_eq!(requests.len(), if scope != "all" { 3 } else { 7 });
+            assert_eq!(requests.len(), 1);
             assert_eq!(requests[0]["kind"], "order.snapshot.read");
             assert_eq!(requests[0]["plan"], plan);
-            assert!(requests[1..]
-                .iter()
-                .all(|r| r["kind"] == "market.candles.read"));
-            if scope != "all" {
-                assert_eq!(requests[1]["timeframe"], "30m");
-                assert_eq!(requests[2]["timeframe"], scope);
-            }
             saved = out["result"]["state"].clone();
             let reopened = invoke_at("open", saved.clone(), Value::Null, now);
             assert_eq!(reopened["result"]["state"], saved);
@@ -3406,6 +3527,7 @@ mod tests {
     fn settings() -> Settings {
         Settings {
             detection_length: 3,
+            timeframes: "all".into(),
             ..Settings::default()
         }
     }
@@ -3413,7 +3535,7 @@ mod tests {
     fn account() -> AccountSnapshot {
         AccountSnapshot {
             symbol: "BTC-USDT".into(),
-            endpoint: "LIVE".into(),
+            endpoint: ENVIRONMENT.into(),
             account_id: "a".repeat(64),
             account_label: "BingX LIVE / account ending 1234".into(),
             available_margin: 30.0,
@@ -4448,7 +4570,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_refresh_streams_all_frames_without_changing_plan_and_recovers_after_interruption() {
+    fn pending_order_refresh_preserves_the_plan_and_candle_recovery_remains_separate() {
         let now = 1_800_000_123_456;
         let state = managed_pending_state(now);
         let plan = serde_json::to_value(&state.entry.as_ref().unwrap().plan).unwrap();
@@ -4460,16 +4582,14 @@ mod tests {
         );
         assert_eq!(out["status"], "executed", "{out}");
         let requests = out["result"]["requests"].as_array().unwrap();
-        assert_eq!(requests.len(), 7);
+        assert_eq!(requests.len(), 1);
         assert_eq!(requests[0]["kind"], "order.snapshot.read");
         assert_eq!(requests[0]["plan"], plan);
-        assert_eq!(out["result"]["resume_action"], "exit_ready");
-        for ((tf, _), r) in TIMEFRAMES.iter().zip(&requests[1..]) {
-            assert_eq!(r["kind"], "market.candles.read");
-            assert_eq!(r["timeframe"], *tf);
-            assert_eq!(r["symbol"], "BTC-USDT");
-        }
-        let mut state = out["result"]["state"].clone();
+        assert!(out["result"]["resume_action"].is_null());
+        let mut separate_market: State =
+            serde_json::from_value(out["result"]["state"].clone()).unwrap();
+        separate_market.request_market(&mut Vec::new());
+        let mut state = json!(separate_market);
         for (tf, span) in TIMEFRAMES {
             let end = now - now % span - span;
             let quote = json!({"symbol":"BTC-USDT", "timeframe":tf,
@@ -5682,7 +5802,7 @@ mod tests {
     fn inspect_requests_only_selected_symbol_and_six_timeframes() {
         let raw = json!({"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
             "action":"inspect","state":null,"observed_at_ms":100_000_000,
-            "settings":{"symbol":"XRP-USDT","detection_length":7,"margin":6.9}});
+            "settings":{"symbol":"XRP-USDT","detection_length":7,"margin":6.9,"timeframes":"all"}});
         let first = evaluate_engine_json(&serde_json::to_vec(&raw).unwrap());
         assert_eq!(
             first,
@@ -5771,7 +5891,10 @@ mod tests {
     fn changed_symbol_discards_old_lines_and_partial_data_is_not_a_candidate() {
         let initial = invoke(
             "market",
-            Value::Null,
+            json!(State::new(Settings {
+                timeframes: "all".into(),
+                ..Settings::default()
+            })),
             json!({"symbol":"BTC-USDT","timeframe":"5m","candles":repeated_swings(),"current_price":100.}),
         );
         let initial = invoke("present", initial["result"]["state"].clone(), Value::Null);
@@ -5785,7 +5908,7 @@ mod tests {
             .contains("Entry candidate"));
         let raw = json!({"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
             "action":"inspect","state":initial["result"]["state"],"observed_at_ms":100_000_000,
-            "settings":{"symbol":"XRP-USDT","detection_length":7,"margin":6.9}});
+            "settings":{"symbol":"XRP-USDT","detection_length":7,"margin":6.9,"timeframes":"all"}});
         let out: Value =
             serde_json::from_slice(&evaluate_engine_json(&serde_json::to_vec(&raw).unwrap()))
                 .unwrap();
@@ -5867,7 +5990,11 @@ mod tests {
             ))
             .unwrap()
         };
-        let initial = inspect(Value::Null, &bars, true);
+        let empty = json!(State::new(Settings {
+            timeframes: "all".into(),
+            ..Settings::default()
+        }));
+        let initial = inspect(empty.clone(), &bars, true);
         assert_eq!(initial["status"], "executed", "{initial}");
         let mut saved: State = serde_json::from_value(initial["result"]["state"].clone()).unwrap();
         let frame = &mut saved.frames[0];
@@ -5881,12 +6008,13 @@ mod tests {
         let entry = serde_json::to_value(&saved.entry).unwrap();
         let index = bars.len() - 2;
         bars[index].4 += 0.25;
-        let retry = invoke_at(
-            "refresh_order",
-            serde_json::to_value(saved).unwrap(),
-            Value::Null,
-            now,
-        );
+        let account = saved.account.as_ref().unwrap();
+        let raw = json!({"schema_version":1,"plugin_id":PLUGIN_ID,"host_method":"workspace",
+            "action":"cycle","state":saved,"observed_at_ms":now,
+            "execution":{"account_id":account.account_id,"symbol":account.symbol,"allow_new_entries":true}});
+        let retry: Value =
+            serde_json::from_slice(&evaluate_engine_json(&serde_json::to_vec(&raw).unwrap()))
+                .unwrap();
         assert_eq!(retry["status"], "executed", "{retry}");
         assert_eq!(retry["result"]["state"]["entry"], entry);
         let requests = retry["result"]["requests"].as_array().unwrap();
@@ -5911,8 +6039,7 @@ mod tests {
         assert!(actual.frames[0].rebuild_levels.is_none());
         assert_eq!(actual.frames[0].checked_at_ms, Some(now));
         let fresh: State =
-            serde_json::from_value(inspect(Value::Null, &bars, true)["result"]["state"].clone())
-                .unwrap();
+            serde_json::from_value(inspect(empty, &bars, true)["result"]["state"].clone()).unwrap();
         assert_eq!(actual.frames[0].atr, fresh.frames[0].atr);
         assert_eq!(actual.frames[0].bars, fresh.frames[0].bars);
         assert_eq!(
