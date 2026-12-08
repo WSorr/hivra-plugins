@@ -105,8 +105,12 @@ projected HTTP response and execution budget required for its full instrument
 catalog. The signed catalog pins the verified canonical release packages.
 Local ZIP installation remains a development path.
 
-Hivra test13 also offers a separate **Jack Ventura LIVE test** card for
-Jack 0.2.12. Discovery verifies its published ZIP against the signed digest.
+For [Hivra v1.0.6-test14](https://github.com/WSorr/Hivra-App/releases/tag/v1.0.6-test14),
+refresh Discovery and install **Jack Ventura Entry Modes RC.2 (Hivra test14)**.
+The card installs the signed catalog's pinned
+[Jack Ventura 0.2.13-entry-modes.rc.2 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.2.13-entry-modes.rc.2)
+for installation and mock-venue testing.
+
 Catalog entries with `"channel": "test"` keep their published URL and digest
 when the default packages are rebound for a release. Remove the test card
 when its version becomes the default.
