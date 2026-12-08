@@ -77,6 +77,7 @@ function session({mode = sweep, tf = '4h', fixture = () => {}, trace = false} = 
   const frame = () => state.first_sweep.review.frames[tf];
   return {
     venue, tick, frame, state:() => state.first_sweep, view:() => view,
+    invoke, run, checkpoint:() => state,
     reload() { run('open'); },
     restart() {
       execution = {...execution, runner_generation:'c'.repeat(64)};
@@ -345,6 +346,34 @@ test('One limit uses the selected 1D midpoint and keeps its exit manual', () => 
   s.reload(); s.tick(); s.tick();
   assert.deepEqual(types(s), ['LIMIT']);
   assert.match(s.view().message, /Entry confirmed/);
+});
+
+test('Restart carries the reviewed settings in the host confirmation', () => {
+  const s = session({mode:'One limit'});
+  s.ready();
+  const previous = structuredClone(orders(s));
+  assert.equal(previous.length, 1);
+  const draft = {symbol:'ETH-USDT', entry_mode:sweep, zone_timeframe:'1d', entry_margin:0.75};
+  s.run('prepare_first_sweep_instrument', {settings:draft});
+  const view = s.view();
+  const action = view.actions.find(candidate => candidate.id.startsWith('switch_first_sweep_'));
+  assert(action);
+  const confirmed = action.settings === false ? {} : Object.fromEntries(
+    view.fields.map(field => [field.id, field.value]),
+  );
+  for (const [key, value] of Object.entries(draft)) assert.equal(confirmed[key], value, key);
+  const execution = {running:true, enabled:true, preparing_start:true,
+    runner_generation:'e'.repeat(64), scope:view.schedule};
+  for (const settings of [{}, {...confirmed, zone_timeframe:'4h'}, {...confirmed, entry_mode:'One limit'}]) {
+    const denied = s.invoke(action.id, {execution, settings});
+    assert.notEqual(denied.status, 'executed');
+    assert.match(denied.error_message, /reviewed settings/i);
+  }
+  s.run(action.id, {execution, settings:confirmed});
+  const active = s.checkpoint().engine.settings;
+  for (const [key, value] of Object.entries(draft)) assert.equal(active[key], value, key);
+  assert.deepEqual(orders(s), previous);
+  assert.match(s.view().message, /manual management: DOGE-USDT/);
 });
 
 test('manual cleanup permits a second entry without replacing the runner', () => {
