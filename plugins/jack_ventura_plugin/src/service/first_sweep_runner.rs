@@ -395,7 +395,10 @@ impl Runner {
         quote.validate(clock)?;
         let frame = timeframe_label(&settings.zone_timeframe);
         let single = settings.entry_mode == EntryMode::OneLimit;
-        if !self.review.entry_snapshot_ready(&settings.zone_timeframe) {
+        if !self
+            .review
+            .entry_snapshot_ready(&settings.zone_timeframe, clock)
+        {
             self.watched = None;
             self.note =
                 format!("Blocked · no usable confirmed {frame} zone snapshot is available.");

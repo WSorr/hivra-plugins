@@ -13,9 +13,10 @@ fn confirmed_entry_snapshot_remains_usable_while_next_candle_loads() {
     let frame = review.frames.get_mut("5m").unwrap();
     frame.calculation.last_open = Some(expected_open(clock, span) - span);
     assert!(!review.frame_is_current("5m", clock));
-    assert!(review.entry_snapshot_ready("5m"));
+    assert!(review.entry_snapshot_ready("5m", clock));
+    assert!(!review.entry_snapshot_ready("5m", clock + span));
     review.frames.get_mut("5m").unwrap().interrupted = true;
-    assert!(!review.entry_snapshot_ready("5m"));
+    assert!(!review.entry_snapshot_ready("5m", clock));
 }
 
 fn fixture(raw: &str) -> (Value, Vec<Value>, i64) {
