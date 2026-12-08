@@ -66,6 +66,17 @@ assert(watched && watched[0].buy, JSON.stringify(output.view));
 assert.equal(venue.sent.length, 0, 'No order before the first crossing');
 assert.equal(output.state.first_sweep.review.frames['15m'].calculation.last_open, null);
 const line = watched[0].line;
+if (process.env.JACK_STAGE_ONE_CANDLE_LAG === '1') {
+  const span = 4 * 3600000;
+  const lastOpen = output.state.first_sweep.review.frames['4h'].calculation.last_open;
+  venue.now = lastOpen + 2 * span + 1000;
+  venue.historyDelay = 60000;
+  venue.now += 5000;
+  output = drain(invoke('first_sweep_cycle', output, venue.now, execution), execution);
+  assert(output.state.first_sweep.watched, 'Confirmed zone must remain watched while one candle loads');
+  assert.equal(output.state.first_sweep.review.frames['4h'].calculation.last_open, lastOpen);
+  assert.equal(venue.sent.length, 0);
+}
 venue.ask = +(line - 0.00002).toFixed(5);
 venue.bid = +(venue.ask - 0.00002).toFixed(5);
 if (process.env.JACK_STAGE_ONE_LOST === '1') venue.mode = 'lost';
