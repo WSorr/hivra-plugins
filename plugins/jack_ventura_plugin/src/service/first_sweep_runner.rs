@@ -39,6 +39,14 @@ const RESULT: &str = "first_sweep_result";
 const BATCH: &str = "/openApi/swap/v2/trade/batchOrders";
 const CONTEXT_RETRY_MS: i64 = 60_000;
 const MANUAL_CHECK_MS: i64 = 15_000;
+const ASSIGNMENT_FIELDS: [&str; 6] = [
+    "symbol",
+    "entry_mode",
+    "zone_timeframe",
+    "entry_margin",
+    "detection_length",
+    "margin",
+];
 const MANUAL_MANAGEMENT: &str =
     "Earlier orders, position, and SL/TP remain under manual management. New entries are blocked.";
 
@@ -555,7 +563,11 @@ impl Runner {
         let price_dp = limits.map_or(8, |account| account.price_precision as usize);
         let qty_dp = limits.map_or(8, |account| account.quantity_precision as usize);
         let frame = timeframe_label(&settings.zone_timeframe);
-        let mut view = json!({"title":"Jack Ventura","summary":format!("{} · {frame} {} · {}", settings.symbol, mode_label(settings.entry_mode), if MOCK || SANDBOX { "Offline exchange mock" } else { "BingX LIVE" }),
+        let mut view = json!({"title":"Jack Ventura","summary":format!(
+            "{} · {frame} {} · {}\nDetection length {} · Cluster margin {}",
+            settings.symbol, mode_label(settings.entry_mode),
+            if MOCK || SANDBOX { "Offline exchange mock" } else { "BingX LIVE" },
+            settings.detection_length, settings.margin),
             "message":message,"details":"","details_title":if ENTRY_ONLY { "Entry orders" } else { "Orders and protection" },"fields":[],"actions":[],
             "rows":[],"columns":["Client order ID","Price","Quantity","Filled","Status"],"schedule":schedule()});
         if manual_management {
@@ -817,9 +829,9 @@ impl Runner {
             );
             actions.push(json!({"id":CANCEL_SWITCH,"label":"Cancel Restart","host":"workspace.authorize","settings":false}));
             view["message"] = json!(format!(
-                "{}\nNext assignment: {} · {} · {}. Confirming Restart ends Jack's current assignment for {}. Earlier limits, positions and exchange SL/TP remain under manual management.",
+                "{}\nNext assignment: {} · {} · {} · Detection length {} · Cluster margin {}. Confirming Restart ends Jack's current assignment for {}. Earlier limits, positions and exchange SL/TP remain under manual management.",
                 view["message"].as_str().unwrap(), next.settings.symbol, timeframe_label(&next.settings.zone_timeframe),
-                mode_label(next.settings.entry_mode), active.symbol,
+                mode_label(next.settings.entry_mode), next.settings.detection_length, next.settings.margin, active.symbol,
             ));
         }
     }
@@ -834,6 +846,7 @@ fn assignment_fields(settings: &Settings) -> Vec<Value> {
     fields.extend(entry_fields(settings, true));
     fields.push(json!({"id":"entry_margin", "label":"Entry margin (USDT)",
         "type":"number", "value":settings.entry_margin}));
+    fields.extend(settings.zone_fields(false));
     if !cfg!(feature = "live-first-sweep-v2-entry-only") {
         fields.push(
             json!({"id":"stop_percent", "label":"Stop budget (% of margin)",
@@ -848,13 +861,7 @@ fn next_assignment_settings(current: &Settings, updates: &Value) -> R<Settings> 
         .as_object()
         .ok_or("Invalid next assignment settings")?;
     let mut configured = json!(current);
-    for key in [
-        "symbol",
-        "entry_mode",
-        "zone_timeframe",
-        "entry_margin",
-        "stop_percent",
-    ] {
+    for key in ASSIGNMENT_FIELDS.into_iter().chain(["stop_percent"]) {
         if let Some(value) = changes.get(key) {
             configured[key] = value.clone();
         }
@@ -2869,7 +2876,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                     .as_ref()
                     .and_then(Value::as_object)
                     .filter(|fields| {
-                        ["symbol", "entry_mode", "zone_timeframe", "entry_margin"]
+                        ASSIGNMENT_FIELDS
                             .iter()
                             .all(|key| fields.contains_key(*key))
                     })
@@ -3486,7 +3493,7 @@ mod status_tests {
     }
 
     #[test]
-    fn assignment_shows_and_applies_entry_budget_for_start_and_restart() {
+    fn assignment_shows_and_applies_zone_settings_and_entry_budget() {
         let current = Settings::default();
         let fields = assignment_fields(&current);
         for (id, value) in [
@@ -3502,18 +3509,35 @@ mod status_tests {
             assert_eq!(field["type"], "number");
             assert_eq!(field["value"], json!(value));
         }
+        for (id, kind, value) in [
+            (
+                "detection_length",
+                "integer",
+                json!(current.detection_length),
+            ),
+            ("margin", "number", json!(current.margin)),
+        ] {
+            let field = fields.iter().find(|field| field["id"] == id).unwrap();
+            assert_ne!(field["advanced"], true);
+            assert_eq!(field["type"], kind);
+            assert_eq!(field["value"], value);
+        }
         let next = next_assignment_settings(
             &current,
             &json!({"symbol":"BNB-USDT", "zone_timeframe":"1m",
-                "entry_margin":2.5, "stop_percent":15.0}),
+                "detection_length":5, "margin":8.2, "entry_margin":2.5, "stop_percent":15.0}),
         )
         .unwrap();
         assert_eq!(next.symbol, "BNB-USDT");
         assert_eq!(next.zone_timeframe, "1m");
+        assert_eq!(next.detection_length, 5);
+        assert_eq!(next.margin, 8.2);
         assert_eq!(next.entry_margin, 2.5);
         assert_eq!(next.stop_percent, 15.0);
         assert_eq!(next.entry_mode, current.entry_mode);
         assert!(next_assignment_settings(&current, &json!({"entry_margin":0})).is_err());
+        assert!(next_assignment_settings(&current, &json!({"detection_length":14})).is_err());
+        assert!(next_assignment_settings(&current, &json!({"margin":3.9})).is_err());
     }
 
     #[cfg(feature = "live-first-sweep-v2")]

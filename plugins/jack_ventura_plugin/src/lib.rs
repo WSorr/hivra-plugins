@@ -128,6 +128,15 @@ impl Default for Settings {
 }
 
 impl Settings {
+    fn zone_fields(&self, advanced: bool) -> [Value; 2] {
+        [
+            json!({"id":"detection_length", "label":"Detection length", "type":"integer",
+                "value":self.detection_length, "advanced":advanced}),
+            json!({"id":"margin", "label":"Cluster margin", "type":"number",
+                "value":self.margin, "advanced":advanced}),
+        ]
+    }
+
     fn includes_timeframe(&self, timeframe: &str) -> bool {
         if self.timeframes == "all" {
             TIMEFRAMES.iter().any(|(tf, _)| *tf == timeframe)
@@ -2852,14 +2861,17 @@ fn view_for_execution(state: &State, now: i64, autonomous: bool, render_lines: b
         }
         actions.push(json!({"id":"list_orders", "label":"Refresh open orders"}));
     }
+    let [detection_length, cluster_margin] = state
+        .settings
+        .zone_fields(!cfg!(feature = "live-first-sweep"));
     json!({"title":"Jack Ventura", "message":message, "summary":summary, "confirmation":confirmation,
         "fields":[
             {"id":"symbol", "label":"Instrument", "type":"choice", "value":state.settings.symbol, "source":{"action":"instruments", "access":service::market_access()}},
             {"id":"entry_margin", "label":"Entry margin (USDT)", "type":"number", "value":state.settings.entry_margin},
             {"id":"stop_percent", "label":"Stop budget (% of margin)", "type":"number", "value":state.settings.stop_percent},
             {"id":"timeframes", "label":"Timeframes (all, 5m or 1m)", "type":"text", "value":state.settings.timeframes, "advanced":true},
-            {"id":"detection_length", "label":"Detection length", "type":"integer", "value":state.settings.detection_length, "advanced":true},
-            {"id":"margin", "label":"Cluster margin", "type":"number", "value":state.settings.margin, "advanced":true}
+            detection_length,
+            cluster_margin
         ],
         "actions":actions,
         "columns":["Timeframe", "Line / direction", "Price", "Status", "First known"], "rows":rows,
