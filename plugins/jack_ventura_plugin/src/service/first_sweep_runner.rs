@@ -812,7 +812,7 @@ impl Runner {
                 0,
                 json!({
                     "id":switch_action, "label":format!("Confirm Restart: {}", next.settings.symbol),
-                    "host":"workspace.start", "settings":false
+                    "host":"workspace.start", "settings":ENTRY_ONLY
                 }),
             );
             actions.push(json!({"id":CANCEL_SWITCH,"label":"Cancel Restart","host":"workspace.authorize","settings":false}));
@@ -2872,6 +2872,25 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                         && target.account.account_id == account.account_id
                 })
                 .ok_or("Review the next assignment before restarting Jack")?;
+            if ENTRY_ONLY {
+                let confirmed = input
+                    .settings
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .filter(|fields| {
+                        ["symbol", "entry_mode", "zone_timeframe", "entry_margin"]
+                            .iter()
+                            .all(|key| fields.contains_key(*key))
+                    })
+                    .ok_or("Confirm the reviewed settings before restarting Jack")?;
+                let mut merged = json!(target.settings);
+                merged.as_object_mut().unwrap().extend(confirmed.clone());
+                if serde_json::from_value::<Settings>(merged).ok().as_ref()
+                    != Some(&target.settings)
+                {
+                    return Err("Restart settings differ from the reviewed settings".into());
+                }
+            }
             next = target.settings.clone();
             Some(target.account.clone())
         } else if let Some(configured) = &input.settings {
