@@ -3,6 +3,21 @@ use super::*;
 const ICP: &str = include_str!("../../tests/fixtures/ICP-USDT-15m.json");
 const MNT: &str = include_str!("../../tests/fixtures/MNT-USDT-5m.json");
 
+#[test]
+fn confirmed_entry_snapshot_remains_usable_while_next_candle_loads() {
+    let mut review = Review::new(Configuration::default()).unwrap();
+    review.enable_ladder_frame("5m");
+    review.listing_ms = Some(0);
+    let span = 300_000;
+    let clock = 10 * span;
+    let frame = review.frames.get_mut("5m").unwrap();
+    frame.calculation.last_open = Some(expected_open(clock, span) - span);
+    assert!(!review.frame_is_current("5m", clock));
+    assert!(review.entry_snapshot_ready("5m"));
+    review.frames.get_mut("5m").unwrap().interrupted = true;
+    assert!(!review.entry_snapshot_ready("5m"));
+}
+
 fn fixture(raw: &str) -> (Value, Vec<Value>, i64) {
     let fixture: Value = serde_json::from_str(raw).unwrap();
     let bars = fixture["candles"]
