@@ -40,13 +40,24 @@
       "package_kind": "zip",
       "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/jack-ventura-0.2.13-entry-modes.rc.2/jack_ventura_plugin-0.2.13-entry-modes.rc.2.zip",
       "sha256_hex": "20d6746c87e36f39447c50d944a9a3bc5f3f8c9abe13aa336f78d2eed03e6258"
+    },
+    {
+      "id": "jack-ventura-dev2-test",
+      "plugin_id": "hivra.contract.jack-ventura.v1",
+      "display_name": "Jack Ventura 0.3.0-dev.2 (Test)",
+      "version": "0.3.0-dev.2",
+      "channel": "test",
+      "description": "Unsigned test prerelease for isolated Discovery installation. Jack uses the selected timeframe and passive limit entries. Exits remain manual. Installation does not start trading.",
+      "package_kind": "zip",
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/jack-ventura-0.3.0-dev.2/jack_ventura_plugin-0.3.0-dev.2.zip",
+      "sha256_hex": "66561f69eda544ab84f33ec1b2ae4500b3ac3f4e0fc8cf25d4e9a9841fe23323"
     }
   ],
   "signatures": [
     {
       "algorithm": "ed25519",
       "key_id": "f4757da54ecb6f16431bcfb4fcc947633d6f68c9b4576b69ddb61fc4fe2de7a3",
-      "signature_hex": "3b4a20fb635769cf6174cde3376fab9f8863536af3d6df6648777650bb6ad4980b8231097833cd01fc21ad60e2f4344006fbbf5b3d6fd227e7326a5d785f150a"
+      "signature_hex": "25cbae648dc7cc660f392655c9a9d42df40e59bcedc4e9fe9877a392aeff1cdf8d0da93bf41412ee24beda5abcecff57b13fc4667b764970464542f1b305a00b"
     }
   ]
 }
