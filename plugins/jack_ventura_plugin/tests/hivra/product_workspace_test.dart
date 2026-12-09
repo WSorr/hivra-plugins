@@ -22,7 +22,13 @@ void main() {
     () async {
       final path = Platform.environment['JACK_PRODUCT_ARTIFACTS']!;
       final repo = Platform.environment['JACK_PRODUCT_REPO']!;
-      final archive = File('$path/jack_ventura_plugin-0.3.0-dev.1.zip');
+      final manifest = jsonDecode(
+        await File('$repo/plugins/jack_ventura_plugin/manifest.json')
+            .readAsString(),
+      ) as Json;
+      final archive = File(
+        '$path/jack_ventura_plugin-${manifest['release_version']}.zip',
+      );
       final digest = sha256.convert(await archive.readAsBytes()).toString();
       final expectedModule = sha256
           .convert(await File('$path/module.wasm').readAsBytes())
@@ -81,6 +87,15 @@ void main() {
               }
               final input = jsonDecode(utf8.decode(inputJsonBytes)) as Json;
               input['observed_at_ms'] = now;
+              final execution = input['execution'] as Json;
+              if (execution['preparing_start'] == true) {
+                // In the real VPS workflow setup and scheduled cycles have
+                // different process generations.
+                final worker = execution['runner_generation'] as String;
+                execution['runner_generation'] = sha256
+                    .convert(utf8.encode('setup:$worker'))
+                    .toString();
+              }
               return HivraBindings.invokeInstalledWasmJson(
                 moduleBytes: moduleBytes,
                 entryExport: entryExport,

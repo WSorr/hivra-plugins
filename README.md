@@ -139,7 +139,7 @@ does not authorize Start. Use an isolated Capsule and synthetic exchange for
 acceptance, not a working BingX account.
 
 ```sh
-unzip -p dist/plugins/jack_ventura_plugin-0.3.0-dev.1.zip plugin/module.wasm > /tmp/jack-product.wasm
+unzip -p dist/plugins/jack_ventura_plugin-0.3.0-dev.2.zip plugin/module.wasm > /tmp/jack-product.wasm
 node plugins/jack_ventura_plugin/tests/mock/product.cjs /tmp/jack-product.wasm
 ```
 
