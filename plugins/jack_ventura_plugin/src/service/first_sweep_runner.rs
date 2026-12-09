@@ -3606,7 +3606,9 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         }
         c.observation = None;
         c.sweep_assignment = false;
-        let mut runner = Runner::new(&c, generation)?;
+        // VPS setup prepares Start before the serving process exists.
+        // Only the first authorized cycle binds a fresh product assignment.
+        let mut runner = Runner::new(&c, if PRODUCT { None } else { generation })?;
         runner.entry_journal = journal.unwrap_or_default();
         if let Some(review) = review.filter(|review| {
             // A Present/3 or different-timeframe snapshot cannot supply the

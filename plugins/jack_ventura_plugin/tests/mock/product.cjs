@@ -102,7 +102,8 @@ function workspace(venue) {
   const start = (symbol, generation = 'b') => {
     const settings = confirm(symbol);
     const next = {enabled:true,running:true,runner_generation:generation.repeat(64),scope:view.schedule};
-    advance('start_jack',{settings,execution:{...next,preparing_start:true}});
+    // VPS setup prepares the assignment in a separate process from the worker.
+    advance('start_jack',{settings,execution:{...next,runner_generation:'a'.repeat(64),preparing_start:true}});
     execution = next;
     return advance('open');
   };
