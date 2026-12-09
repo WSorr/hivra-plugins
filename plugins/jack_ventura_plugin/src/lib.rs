@@ -132,6 +132,18 @@ fn default_stop_percent() -> f64 {
     20.0
 }
 
+fn is_exchange_symbol(symbol: &str) -> bool {
+    symbol.len() <= 64
+        && symbol.split_once('-').is_some_and(|(base, quote)| {
+            [base, quote].into_iter().all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            })
+        })
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -183,16 +195,7 @@ impl Settings {
         if !ZONE_TIMEFRAMES.contains(&self.zone_timeframe.as_str()) {
             return Err("Choose a supported zone timeframe".into());
         }
-        let parts: Vec<_> = self.symbol.split('-').collect();
-        if self.symbol.len() > 64
-            || parts.len() != 2
-            || parts.iter().any(|p| {
-                p.is_empty()
-                    || !p
-                        .chars()
-                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-            })
-        {
+        if !is_exchange_symbol(&self.symbol) {
             return Err("Use an exchange symbol such as BTC-USDT".into());
         }
         if !(3..=13).contains(&self.detection_length)

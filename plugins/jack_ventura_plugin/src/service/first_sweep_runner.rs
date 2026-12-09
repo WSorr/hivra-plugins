@@ -280,6 +280,16 @@ fn io(path: &str, method: &str, fields: &[(&str, String)], signed: bool, now: i6
     request
 }
 
+fn open_orders_request(symbol: &str, now: i64) -> Value {
+    if ENTRY_ONLY {
+        // BingX can return other contracts even when a symbol is supplied.
+        // Request the full inventory before selecting this contract locally.
+        io(OPEN, "GET", &[], true, now)
+    } else {
+        io(OPEN, "GET", &[("symbol", symbol.into())], true, now)
+    }
+}
+
 fn response(result: &Value) -> R<Value> {
     let p = service_response(result)?;
     if p["code"] != 0 {
@@ -1375,7 +1385,7 @@ fn entry_only_position(
     }
     Ok(Some((
         Step::EntryOnlyOpen(now),
-        io(OPEN, "GET", &[("symbol", symbol.into())], true, now),
+        open_orders_request(symbol, now),
     )))
 }
 
@@ -1934,21 +1944,26 @@ fn manual_request(
     index: usize,
     now: i64,
 ) -> (Step, Value) {
-    let mut fields = vec![("symbol", symbol.into())];
-    let (step, path) = match handoff.unresolved.get(index) {
-        Some(unresolved) => {
-            let leg = &unresolved.leg;
-            fields.push(match &leg.exchange_id {
-                Some(exchange_id) => ("orderId", exchange_id.clone()),
-                None => ("clientOrderId", leg.id.clone()),
-            });
-            (ManualCheck::Exact(index), ORDER)
-        }
-        None => (ManualCheck::Orders, OPEN),
+    let Some(unresolved) = handoff.unresolved.get(index) else {
+        return (
+            Step::VerifyManual(started, ManualCheck::Orders),
+            open_orders_request(symbol, now),
+        );
+    };
+    let leg = &unresolved.leg;
+    let identity = match &leg.exchange_id {
+        Some(exchange_id) => ("orderId", exchange_id.clone()),
+        None => ("clientOrderId", leg.id.clone()),
     };
     (
-        Step::VerifyManual(started, step),
-        io(path, "GET", &fields, true, now),
+        Step::VerifyManual(started, ManualCheck::Exact(index)),
+        io(
+            ORDER,
+            "GET",
+            &[("symbol", symbol.into()), identity],
+            true,
+            now,
+        ),
     )
 }
 
@@ -2068,7 +2083,7 @@ fn verify_manual(
     }
 }
 
-fn scoped_open_orders<'a>(data: &'a Value, symbol: &str) -> R<&'a [Value]> {
+fn scoped_open_orders<'a>(data: &'a Value, symbol: &str) -> R<Vec<&'a Value>> {
     if data["includesConditional"] == false {
         return Err("The open-order response did not include conditional orders".into());
     }
@@ -2077,10 +2092,31 @@ fn scoped_open_orders<'a>(data: &'a Value, symbol: &str) -> R<&'a [Value]> {
         .unwrap_or(data)
         .as_array()
         .ok_or("Invalid open orders")?;
-    if rows.len() > 64 || rows.iter().any(|row| row["symbol"] != symbol) {
+    if ENTRY_ONLY
+        && (data["hasMore"] == true
+            || data
+                .get("total")
+                .is_some_and(|total| total.as_u64() != Some(rows.len() as u64)))
+    {
+        return Err("Incomplete open-order inventory".into());
+    }
+    let mut scoped = Vec::new();
+    for row in rows {
+        if row["symbol"] == symbol {
+            scoped.push(row);
+        } else if !ENTRY_ONLY
+            || !row["symbol"]
+                .as_str()
+                .is_some_and(crate::is_exchange_symbol)
+            || text(row.get("orderId").unwrap_or(&row["orderID"])).is_err()
+        {
+            return Err("Invalid open-order scope for this contract".into());
+        }
+    }
+    if scoped.len() > 64 {
         return Err("Invalid open-order scope for this contract".into());
     }
-    Ok(rows)
+    Ok(scoped)
 }
 
 fn scoped_positions(data: &Value, symbol: &str) -> R<Value> {
@@ -2102,7 +2138,14 @@ fn receive(
 ) -> R<Option<(Step, Value)>> {
     let symbol = c.engine.settings.symbol.as_str();
     let symbol_field = [("symbol", symbol.to_string())];
-    let read = |step, path| Some((step, io(path, "GET", &symbol_field, true, now)));
+    let read = |step, path| {
+        let request = if path == OPEN {
+            open_orders_request(symbol, now)
+        } else {
+            io(path, "GET", &symbol_field, true, now)
+        };
+        Some((step, request))
+    };
     match step {
         Step::VerifyManual(started, step) => verify_manual(runner, c, started, step, result, now),
         Step::PrepareInstrument(settings) => {
