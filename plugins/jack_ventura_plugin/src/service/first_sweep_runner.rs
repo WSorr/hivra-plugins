@@ -134,6 +134,8 @@ struct Candidate {
     outside: Option<Quote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     add_ons_checked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    flat_checked_at: Option<i64>,
     #[serde(default, skip_serializing_if = "PositionSide::is_both")]
     position_side: PositionSide,
 }
@@ -494,9 +496,10 @@ impl Runner {
         quote: Quote,
         clock: i64,
         now: i64,
-        settings: &Settings,
+        engine: &crate::State,
         revision: u64,
     ) -> R<Option<(EntryZone, Option<Quote>)>> {
+        let settings = &engine.settings;
         let now = now.max(clock);
         quote.validate(now)?;
         if self.last_quote.is_some_and(|last| quote.at <= last.at) {
@@ -522,17 +525,37 @@ impl Runner {
             .into_iter()
             .filter(|zone| !self.consumed.contains(&key(zone)) && quote.at >= zone.known_ms);
         if settings.entry_mode.rests_in_zone() {
-            let nearest = zones
-                .filter(|zone| quote.can_rest(zone, settings.entry_mode))
-                .min_by(|a, b| {
-                    (a.line - quote.price(a.buy))
-                        .abs()
-                        .total_cmp(&(b.line - quote.price(b.buy)).abs())
-                        .then_with(|| key(a).cmp(&key(b)))
+            let candidates = zones.filter(|zone| quote.can_rest(zone, settings.entry_mode));
+            #[cfg(feature = "live-first-sweep-v2-entry-only")]
+            let mut off_grid = 0;
+            #[cfg(feature = "live-first-sweep-v2-entry-only")]
+            let candidates = candidates.filter(|zone| {
+                let fits = engine.account.as_ref().is_none_or(|account| {
+                    super::first_sweep::passive_price(
+                        zone,
+                        settings.entry_mode,
+                        account.price_precision,
+                    )
+                    .is_some()
                 });
+                if !fits {
+                    off_grid += 1;
+                }
+                fits
+            });
+            let nearest = candidates.min_by(|a, b| {
+                (a.line - quote.price(a.buy))
+                    .abs()
+                    .total_cmp(&(b.line - quote.price(b.buy)).abs())
+                    .then_with(|| key(a).cmp(&key(b)))
+            });
             if nearest.is_none() {
                 self.note =
                     format!("Waiting for an unused {frame} zone with a fresh approach quote.");
+                #[cfg(feature = "live-first-sweep-v2-entry-only")]
+                if off_grid > 0 {
+                    self.note = format!("Waiting: none of {off_grid} eligible {frame} zones contains a tradable entry tick.");
+                }
             }
             return Ok(nearest.map(|zone| (zone, None)));
         }
@@ -2239,7 +2262,7 @@ fn receive(
                 return Ok(None);
             }
             if let Some((zone, outside)) =
-                runner.selected(quote, clock, now, &c.engine.settings, c.assignment_revision)?
+                runner.selected(quote, clock, now, &c.engine, c.assignment_revision)?
             {
                 let target = (!ENTRY_ONLY)
                     .then(|| {
@@ -2258,6 +2281,7 @@ fn receive(
                             quote,
                             outside,
                             add_ons_checked_at: None,
+                            flat_checked_at: None,
                             position_side: PositionSide::Both,
                         }),
                         POSITIONS,
@@ -2285,14 +2309,15 @@ fn receive(
             // yield again so the next quote never waits for candle transport.
             runner.history(clock, &c.engine.settings, now)
         }
-        Step::CheckPosition(quote) => {
+        Step::CheckPosition(mut candidate) => {
             let positions = scoped_positions(&response(result)?, symbol, None)?;
             if !positions.as_array().unwrap().is_empty() {
                 return Err(
                     "An existing position on this contract remains under manual management".into(),
                 );
             }
-            Ok(read(Step::CheckOrders(quote), OPEN))
+            candidate.flat_checked_at = Some(now);
+            Ok(read(Step::CheckOrders(candidate), OPEN))
         }
         Step::CheckOrders(quote) => {
             let raw = response(result)?;
@@ -2431,11 +2456,25 @@ fn receive(
             )))
         }
         Step::Recheck(candidate, account) => {
-            if !c.new_entries || !(candidate.quote.at..=candidate.quote.at + 15_000).contains(&now)
+            if !c.new_entries || c.blocked_symbols.contains(symbol) {
+                return Err("New entries were stopped".into());
+            }
+            let first_passive = ENTRY_ONLY
+                && c.engine.settings.entry_mode.rests_in_zone()
+                && candidate.add_ons_checked_at.is_none();
+            if first_passive {
+                // Resting entries require a fresh flat account and final book,
+                // not an intrabar crossing that is still less than 15 seconds old.
+                if !candidate.flat_checked_at.is_some_and(|at| {
+                    (at..=at.saturating_add(super::first_sweep::ENTRY_ACCOUNT_MAX_AGE_MS))
+                        .contains(&now)
+                }) {
+                    return Err("Passive entry requires a fresh flat-position check".into());
+                }
+            } else if !(candidate.quote.at..=candidate.quote.at.saturating_add(15_000))
+                .contains(&now)
             {
-                return Err(
-                    "Preflight outlived the observed crossing or new entries were stopped".into(),
-                );
+                return Err("Preflight outlived the observed crossing".into());
             }
             let new_quote = book_quote(result, symbol)?;
             new_quote.validate(now)?;
@@ -2444,6 +2483,13 @@ fn receive(
                 || (new_quote.at == candidate.quote.at && new_quote != candidate.quote)
             {
                 return Err("Quote is stale after account preflight".into());
+            }
+            if first_passive
+                && !runner
+                    .review
+                    .entry_snapshot_ready(&c.engine.settings.zone_timeframe, new_quote.at)
+            {
+                return Err("Refresh the confirmed zone snapshot before passive entry".into());
             }
             #[cfg(feature = "live-first-sweep-v2-entry-only")]
             if let Some(position_checked_at) = candidate.add_ons_checked_at {
@@ -2700,6 +2746,7 @@ fn receive(
                         quote,
                         outside: None,
                         add_ons_checked_at: Some(position_checked_at),
+                        flat_checked_at: None,
                         position_side: plan.position_side,
                     }),
                     OPEN,
