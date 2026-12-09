@@ -9,6 +9,38 @@ pub(super) mod hybrid;
 
 const MAX_QUOTE_GAP_MS: i64 = 15_000;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum PositionSide {
+    #[default]
+    Both,
+    Long,
+    Short,
+}
+
+impl PositionSide {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "BOTH",
+            Self::Long => "LONG",
+            Self::Short => "SHORT",
+        }
+    }
+
+    pub(super) fn is_both(&self) -> bool {
+        *self == Self::Both
+    }
+
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    pub(super) fn hedge_entry(buy: bool) -> Self {
+        if buy {
+            Self::Long
+        } else {
+            Self::Short
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Quote {
     pub(super) bid: f64,
@@ -289,6 +321,8 @@ pub(super) struct StageOnePlan {
     pub(super) orders: Vec<StageOneOrder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) entry_cap: Option<f64>,
+    #[serde(default, skip_serializing_if = "PositionSide::is_both")]
+    pub(super) position_side: PositionSide,
     #[cfg(feature = "live-first-sweep-v2-entry-only")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) hybrid: Option<hybrid::HybridEntry>,
@@ -409,6 +443,7 @@ impl StageOnePlan {
             stop_reference,
             orders,
             entry_cap,
+            position_side: PositionSide::Both,
             #[cfg(feature = "live-first-sweep-v2-entry-only")]
             hybrid,
             crossing: None,

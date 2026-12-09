@@ -4,7 +4,7 @@
 use super::first_sweep::hybrid::HybridEntry;
 #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
 use super::first_sweep::StageOnePlan;
-use super::first_sweep::{Crossing, Ladder, Leg, Managed, Quote, Status};
+use super::first_sweep::{Crossing, Ladder, Leg, Managed, PositionSide, Quote, Status};
 use super::{
     access, hash, number, runner_generation, service_response, text, uri, Checkpoint, Invocation,
     PackageOutput, CONTRACT, ENTRY_BOOK, OPEN, ORDER, POSITIONS, R,
@@ -100,6 +100,8 @@ struct UnresolvedOrder {
     leg: Leg,
     kind: String,
     side: String,
+    #[serde(default, skip_serializing_if = "PositionSide::is_both")]
+    position_side: PositionSide,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -132,6 +134,8 @@ struct Candidate {
     outside: Option<Quote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     add_ons_checked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "PositionSide::is_both")]
+    position_side: PositionSide,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -827,6 +831,12 @@ impl Runner {
                     "{frame} {} line {:.8} · far boundary {:.8}. Manage exits and any unfilled orders manually.",
                     if plan.zone.buy { "sellside" } else { "buyside" }, plan.zone.line, plan.zone.far
                 );
+                if !plan.position_side.is_both() {
+                    details.push_str(&format!(
+                        "\nHedge position side {}.",
+                        plan.position_side.as_str()
+                    ));
+                }
                 if let Some((outside, inside)) = plan.crossing {
                     details.push_str(&format!(
                         "\n{} crossed from {:.8} at {} ms UTC to {:.8} at {} ms UTC.",
@@ -1072,7 +1082,14 @@ impl Managed {
     fn observe_exact(&mut self, selector: Selector, symbol: &str, raw: &Value) -> R<()> {
         let kind = Self::order_kind(selector);
         let side = self.side(selector);
-        observe_order(self.leg_mut(selector), symbol, kind, side, raw)
+        observe_order(
+            self.leg_mut(selector),
+            symbol,
+            kind,
+            side,
+            PositionSide::Both,
+            raw,
+        )
     }
 
     fn order_fields(
@@ -1218,7 +1235,7 @@ fn stage_one_send(
     let mut fields = vec![
         ("symbol", symbol.to_owned()),
         ("side", if plan.zone.buy { "BUY" } else { "SELL" }.into()),
-        ("positionSide", "BOTH".into()),
+        ("positionSide", plan.position_side.as_str().into()),
         ("type", order.kind.clone()),
         (
             "quantity",
@@ -1308,12 +1325,12 @@ fn entry_only_position(
         return Err("Position evidence is stale".into());
     }
     let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
-    let positions = scoped_positions(raw, symbol)?;
+    let expected_side = (!plan.position_side.is_both()).then(|| plan.position_side.as_str());
+    let positions = scoped_positions(raw, symbol, expected_side)?;
+    let direction = if plan.zone.buy { "long" } else { "short" };
     let quantity = match positions.as_array().unwrap().as_slice() {
         [] => 0.0,
-        [row] if row["side"] == if plan.zone.buy { "long" } else { "short" } => {
-            number(&row["quantity"])?
-        }
+        [row] if row["side"] == direction => number(&row["quantity"])?,
         _ => return Err("Conflicting position on this contract".into()),
     };
     let filled: f64 = plan.orders.iter().map(|order| order.leg.filled).sum();
@@ -1792,7 +1809,14 @@ fn stage_one_exit_read(runner: &Runner, symbol: &str, index: usize, now: i64) ->
     ))
 }
 
-fn receipt_identity(leg: &Leg, symbol: &str, kind: &str, side: &str, row: &Value) -> R<String> {
+fn receipt_identity(
+    leg: &Leg,
+    symbol: &str,
+    kind: &str,
+    side: &str,
+    position_side: PositionSide,
+    row: &Value,
+) -> R<String> {
     let entry = matches!(kind, "LIMIT" | "MARKET");
     let exchange_id = text(row.get("orderID").unwrap_or(&row["orderId"]))?;
     let contradicts_reduce_only = row
@@ -1809,7 +1833,7 @@ fn receipt_identity(leg: &Leg, symbol: &str, kind: &str, side: &str, row: &Value
             .is_some_and(|id| id != &exchange_id)
         || row["symbol"] != symbol
         || row["type"] != kind
-        || row["positionSide"] != "BOTH"
+        || row["positionSide"] != position_side.as_str()
         || row["side"] != side
         || ((entry || (MOCK && leg.exchange_id.is_none())) && row["clientOrderId"] != leg.id)
         || !crate::same_price(number(&row["origQty"])?, leg.quantity)
@@ -1825,9 +1849,16 @@ fn receipt_identity(leg: &Leg, symbol: &str, kind: &str, side: &str, row: &Value
     Ok(exchange_id)
 }
 
-fn observe_order(leg: &mut Leg, symbol: &str, kind: &str, side: &str, raw: &Value) -> R<()> {
+fn observe_order(
+    leg: &mut Leg,
+    symbol: &str,
+    kind: &str,
+    side: &str,
+    position_side: PositionSide,
+    raw: &Value,
+) -> R<()> {
     let row = raw.get("order").unwrap_or(raw);
-    let exchange_id = receipt_identity(leg, symbol, kind, side, row)?;
+    let exchange_id = receipt_identity(leg, symbol, kind, side, position_side, row)?;
     let status = match row["status"].as_str() {
         Some("NEW" | "PENDING") => Status::Open,
         Some("PARTIALLYFILLED" | "PARTIALLY_FILLED") => Status::Partial,
@@ -1854,7 +1885,7 @@ fn next_for_position(
         return Ok(None);
     }
     let run = runner.managed.as_mut().ok_or("Missing managed ladder")?;
-    let positions = scoped_positions(raw, symbol)?;
+    let positions = scoped_positions(raw, symbol, None)?;
     let rows = positions.as_array().unwrap();
     let quantity = match rows.as_slice() {
         [] => 0.0,
@@ -2028,7 +2059,14 @@ fn verify_manual(
                 .get(index)
                 .ok_or("Missing exact delivery identity")?;
             let mut observed = order.leg.clone();
-            observe_order(&mut observed, symbol, &order.kind, &order.side, data)?;
+            observe_order(
+                &mut observed,
+                symbol,
+                &order.kind,
+                &order.side,
+                order.position_side,
+                data,
+            )?;
             if !observed.status.terminal() {
                 return Err("An earlier order still requires manual management".into());
             }
@@ -2065,7 +2103,7 @@ fn verify_manual(
             if MOCK && (raw["complete"] != true || raw["symbol"] != symbol) {
                 return Err("Incomplete position list for this contract".into());
             }
-            if !scoped_positions(data, symbol)?
+            if !scoped_positions(data, symbol, None)?
                 .as_array()
                 .unwrap()
                 .is_empty()
@@ -2119,14 +2157,14 @@ fn scoped_open_orders<'a>(data: &'a Value, symbol: &str) -> R<Vec<&'a Value>> {
     Ok(scoped)
 }
 
-fn scoped_positions(data: &Value, symbol: &str) -> R<Value> {
+fn scoped_positions(data: &Value, symbol: &str, expected_position_side: Option<&str>) -> R<Value> {
     if !data
         .as_array()
         .is_some_and(|rows| rows.iter().all(|row| row["symbol"] == symbol))
     {
         return Err("Invalid position scope for this contract".into());
     }
-    super::positions(data, &json!(symbol))
+    super::positions(data, &json!(symbol), expected_position_side)
 }
 
 fn receive(
@@ -2220,6 +2258,7 @@ fn receive(
                             quote,
                             outside,
                             add_ons_checked_at: None,
+                            position_side: PositionSide::Both,
                         }),
                         POSITIONS,
                     ));
@@ -2247,7 +2286,7 @@ fn receive(
             runner.history(clock, &c.engine.settings, now)
         }
         Step::CheckPosition(quote) => {
-            let positions = scoped_positions(&response(result)?, symbol)?;
+            let positions = scoped_positions(&response(result)?, symbol, None)?;
             if !positions.as_array().unwrap().is_empty() {
                 return Err(
                     "An existing position on this contract remains under manual management".into(),
@@ -2270,6 +2309,8 @@ fn receive(
                             plan.orders.iter().any(|order| {
                                 order.leg.exchange_id.as_ref() == Some(&id)
                                     && row["clientOrderId"] == order.leg.id
+                                    && (plan.position_side.is_both()
+                                        || row["positionSide"] == plan.position_side.as_str())
                             })
                         })
                     }));
@@ -2280,10 +2321,29 @@ fn receive(
             }
             Ok(read(Step::CheckMode(quote), super::MODE))
         }
-        Step::CheckMode(candidate) => {
+        Step::CheckMode(mut candidate) => {
             let mode = response(result)?;
-            if mode["dualSidePosition"] != false && mode["dualSidePosition"] != "false" {
-                return Err("Use BingX one-way position mode for this entry assignment".into());
+            candidate.position_side = match &mode["dualSidePosition"] {
+                flag if flag == false || flag == "false" => PositionSide::Both,
+                #[cfg(feature = "live-first-sweep-v2-entry-only")]
+                flag if (flag == true || flag == "true")
+                    && c.engine.settings.entry_mode == EntryMode::Hybrid =>
+                {
+                    PositionSide::hedge_entry(candidate.zone.buy)
+                }
+                flag if flag == true || flag == "true" => {
+                    return Err("Use BingX one-way position mode for this entry assignment".into());
+                }
+                _ => return Err("BingX did not confirm the position mode".into()),
+            };
+            #[cfg(feature = "live-first-sweep-v2-entry-only")]
+            if candidate.add_ons_checked_at.is_some()
+                && !runner
+                    .stage_one
+                    .as_ref()
+                    .is_some_and(|plan| plan.position_side == candidate.position_side)
+            {
+                return Err("BingX position mode changed after the first Hybrid limit".into());
             }
             Ok(Some((
                 Step::AccountUid(candidate),
@@ -2420,6 +2480,7 @@ fn receive(
                     now,
                 )?;
                 plan.crossing = candidate.outside.map(|outside| (outside, candidate.quote));
+                plan.position_side = candidate.position_side;
                 let single = plan.orders.len() == 1;
                 runner.stage_one = Some(plan);
                 c.engine.account = sizing.account;
@@ -2523,11 +2584,25 @@ fn receive(
                 if ENTRY_ONLY {
                     // A placement receipt may bind the ID, but exact reads
                     // establish the status and fill used for subsequent orders.
-                    if let Ok(id) = receipt_identity(&order.leg, symbol, &order.kind, side, row) {
+                    if let Ok(id) = receipt_identity(
+                        &order.leg,
+                        symbol,
+                        &order.kind,
+                        side,
+                        plan.position_side,
+                        row,
+                    ) {
                         order.leg.exchange_id = Some(id);
                     }
                 } else {
-                    let _ = observe_order(&mut order.leg, symbol, &order.kind, side, row);
+                    let _ = observe_order(
+                        &mut order.leg,
+                        symbol,
+                        &order.kind,
+                        side,
+                        plan.position_side,
+                        row,
+                    );
                 }
             }
             if ENTRY_ONLY && order.kind == "MARKET" {
@@ -2556,7 +2631,14 @@ fn receive(
             })?;
             let side = if plan.zone.buy { "BUY" } else { "SELL" };
             let mut observed = order.leg.clone();
-            observe_order(&mut observed, symbol, &order.kind, side, &raw)?;
+            observe_order(
+                &mut observed,
+                symbol,
+                &order.kind,
+                side,
+                plan.position_side,
+                &raw,
+            )?;
             if ENTRY_ONLY && observed.filled > 0.0 {
                 let row = raw.get("order").unwrap_or(&raw);
                 let price = number(&row["avgPrice"])?;
@@ -2618,6 +2700,7 @@ fn receive(
                         quote,
                         outside: None,
                         add_ons_checked_at: Some(position_checked_at),
+                        position_side: plan.position_side,
                     }),
                     OPEN,
                 ));
@@ -2688,7 +2771,7 @@ fn receive(
             if !(requested_at..=requested_at + 15_000).contains(&now) {
                 return Err("Final order and position evidence is stale".into());
             }
-            if !scoped_positions(&response(result)?, symbol)?
+            if !scoped_positions(&response(result)?, symbol, None)?
                 .as_array()
                 .unwrap()
                 .is_empty()
@@ -2721,7 +2804,7 @@ fn receive(
             any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2")
         ))]
         Step::StageOnePosition => {
-            let positions = scoped_positions(&response(result)?, symbol)?;
+            let positions = scoped_positions(&response(result)?, symbol, None)?;
             let rows = positions.as_array().unwrap();
             let buy = runner
                 .stage_one
@@ -2973,10 +3056,12 @@ fn receive(
             if let Ok(raw) = response(result) {
                 let row = raw.get("order").unwrap_or(&raw);
                 let side = if plan.zone.buy { "SELL" } else { "BUY" };
-                if let Ok(id) = receipt_identity(leg, symbol, "STOP_MARKET", side, row) {
+                if let Ok(id) =
+                    receipt_identity(leg, symbol, "STOP_MARKET", side, PositionSide::Both, row)
+                {
                     leg.exchange_id = Some(id);
                 }
-                let _ = observe_order(leg, symbol, "STOP_MARKET", side, row);
+                let _ = observe_order(leg, symbol, "STOP_MARKET", side, PositionSide::Both, row);
             }
             stage_one_stop_read(runner, symbol, index, now).map(Some)
         }
@@ -2985,7 +3070,14 @@ fn receive(
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
             let leg = plan.stops.get_mut(index).ok_or("Unknown staged stop")?;
             let side = if plan.zone.buy { "SELL" } else { "BUY" };
-            observe_order(leg, symbol, "STOP_MARKET", side, &response(result)?)?;
+            observe_order(
+                leg,
+                symbol,
+                "STOP_MARKET",
+                side,
+                PositionSide::Both,
+                &response(result)?,
+            )?;
             leg.terminal_confirmed = leg.status.terminal();
             if !matches!(leg.status, Status::Open | Status::Partial) && !leg.status.terminal() {
                 return Err("Stop is not confirmed open for the filled position".into());
@@ -3010,10 +3102,24 @@ fn receive(
             if let Ok(raw) = response(result) {
                 let row = raw.get("order").unwrap_or(&raw);
                 let side = if plan.zone.buy { "SELL" } else { "BUY" };
-                if let Ok(id) = receipt_identity(leg, symbol, "TAKE_PROFIT_MARKET", side, row) {
+                if let Ok(id) = receipt_identity(
+                    leg,
+                    symbol,
+                    "TAKE_PROFIT_MARKET",
+                    side,
+                    PositionSide::Both,
+                    row,
+                ) {
                     leg.exchange_id = Some(id);
                 }
-                let _ = observe_order(leg, symbol, "TAKE_PROFIT_MARKET", side, row);
+                let _ = observe_order(
+                    leg,
+                    symbol,
+                    "TAKE_PROFIT_MARKET",
+                    side,
+                    PositionSide::Both,
+                    row,
+                );
             }
             stage_one_take_read(runner, symbol, index, now).map(Some)
         }
@@ -3025,7 +3131,14 @@ fn receive(
                 .get_mut(index)
                 .ok_or("Unknown staged take-profit")?;
             let side = if plan.zone.buy { "SELL" } else { "BUY" };
-            observe_order(leg, symbol, "TAKE_PROFIT_MARKET", side, &response(result)?)?;
+            observe_order(
+                leg,
+                symbol,
+                "TAKE_PROFIT_MARKET",
+                side,
+                PositionSide::Both,
+                &response(result)?,
+            )?;
             leg.terminal_confirmed = leg.status.terminal();
             if !matches!(leg.status, Status::Open | Status::Partial) && !leg.status.terminal() {
                 return Err("Take-profit is not confirmed open for the filled position".into());
@@ -3041,7 +3154,14 @@ fn receive(
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
             let (leg, kind, side) =
                 stage_one_owned_mut(plan, index).ok_or("Unknown staged order")?;
-            observe_order(leg, symbol, &kind, &side, &response(result)?)?;
+            observe_order(
+                leg,
+                symbol,
+                &kind,
+                &side,
+                PositionSide::Both,
+                &response(result)?,
+            )?;
             leg.terminal_confirmed = leg.status.terminal();
             if plan.exiting && plan.exit_cursor == index {
                 plan.exit_cursor = index + 1;
@@ -3056,7 +3176,7 @@ fn receive(
             let (leg, kind, side) =
                 stage_one_owned_mut(plan, index).ok_or("Unknown staged order")?;
             if let Ok(raw) = response(result) {
-                observe_order(leg, symbol, &kind, &side, &raw)?;
+                observe_order(leg, symbol, &kind, &side, PositionSide::Both, &raw)?;
             }
             plan.exit_cursor = 0;
             Ok(read(Step::StageOnePosition, POSITIONS))
@@ -3131,6 +3251,7 @@ fn receive(
                 symbol,
                 Managed::order_kind(selector),
                 run.side(selector),
+                PositionSide::Both,
                 row,
             )?;
             run.leg_mut(selector).exchange_id = Some(id.clone());
@@ -3327,13 +3448,16 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         #[cfg(feature = "live-first-sweep-v2-entry-only")]
         {
             if c.engine.settings.entry_mode == EntryMode::Hybrid {
-                return plan.hybrid.is_none() || !(1..=3).contains(&plan.orders.len());
+                return plan.hybrid.is_none()
+                    || !(1..=3).contains(&plan.orders.len())
+                    || (!plan.position_side.is_both()
+                        && plan.position_side != PositionSide::hedge_entry(plan.zone.buy));
             }
             if plan.hybrid.is_some() {
                 return true;
             }
         }
-        plan.orders.len() != expected_legs
+        !plan.position_side.is_both() || plan.orders.len() != expected_legs
     }) {
         return Err("The saved entry count differs from the active entry mode".into());
     }
@@ -3756,6 +3880,7 @@ fn remember_manual_handoff(c: &mut Checkpoint, runner: &Runner) {
                         leg: order.leg.clone(),
                         kind: order.kind.clone(),
                         side: if plan.zone.buy { "BUY" } else { "SELL" }.into(),
+                        position_side: plan.position_side,
                     })
             })
             .collect();
@@ -3768,6 +3893,7 @@ fn remember_manual_handoff(c: &mut Checkpoint, runner: &Runner) {
                     leg: leg.clone(),
                     kind: kind.into(),
                     side: if plan.zone.buy { "SELL" } else { "BUY" }.into(),
+                    position_side: PositionSide::Both,
                 })
             }));
         }
@@ -3787,6 +3913,7 @@ fn remember_manual_handoff(c: &mut Checkpoint, runner: &Runner) {
                     leg: leg.clone(),
                     kind: Managed::order_kind(selector).into(),
                     side: managed.side(selector).into(),
+                    position_side: PositionSide::Both,
                 })
             })
             .collect();
