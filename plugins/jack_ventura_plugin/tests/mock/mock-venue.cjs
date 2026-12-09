@@ -32,8 +32,9 @@ function candle(frame, time, anchor, dailyEntry = false) {
 }
 
 class Venue {
-  constructor(marketAnchor = defaultAnchor) {
+  constructor(marketAnchor = defaultAnchor, instrument = symbol) {
     this.anchor = marketAnchor;
+    this.symbol = instrument;
     this.now = this.anchor + 60000;
     this.orders = new Map();
     this.batches = [];
@@ -50,14 +51,14 @@ class Venue {
     this.backgroundSlot = null;
     this.historyDelay = 0;
     this.dailyEntry = false;
-    this.contracts = [symbol];
+    this.contracts = [instrument];
   }
 
   order(fields) {
     assert(!fields.clientOrderId || !this.orders.has(fields.clientOrderId), 'An order ID was sent twice');
     assert.equal(fields.positionSide, 'BOTH');
     const order = {
-      symbol:fields.symbol ?? symbol, clientOrderId:fields.clientOrderId ?? '', positionSide:fields.positionSide, side:fields.side,
+      symbol:fields.symbol ?? this.symbol, clientOrderId:fields.clientOrderId ?? '', positionSide:fields.positionSide, side:fields.side,
       orderID:liveWire ? String(90071992547409930n + BigInt(this.orders.size)) : String(1000 + this.orders.size), type:fields.type, price:fields.price ?? '0',
       stopPrice:fields.stopPrice ?? '0', reduceOnly:fields.reduceOnly === 'true',
       origQty:fields.quantity, executedQty:'0', avgPrice:'0', status:'NEW',
@@ -131,7 +132,7 @@ class Venue {
         return success({serverTime:this.now});
       case '/openApi/swap/v2/quote/bookTicker':
         assert(!request.auth);
-        return success({book_ticker:{symbol:q.symbol ?? symbol,bid_price:this.bid,ask_price:this.ask,time:this.now}});
+        return success({book_ticker:{symbol:q.symbol ?? this.symbol,bid_price:this.bid,ask_price:this.ask,time:this.now}});
       case '/openApi/swap/v2/quote/contracts':
         assert(!request.auth);
         return success((q.symbol ? [q.symbol] : this.contracts).map(contract=>({symbol:contract,
@@ -161,7 +162,7 @@ class Venue {
         return success({dualSidePosition:false});
       case '/openApi/swap/v2/user/positions':
         assert(request.auth);
-        return success(this.openQuantity && (!q.symbol || q.symbol === symbol) ? [{symbol,positionAmt:String(this.openQuantity),
+        return success(this.openQuantity && (!q.symbol || q.symbol === this.symbol) ? [{symbol:this.symbol,positionAmt:String(this.openQuantity),
           positionSide:this.openSide,positionId:'888',avgPrice:'0.06'}] : []);
       case '/openApi/swap/v2/trade/openOrders':
         assert(request.auth);
@@ -240,7 +241,12 @@ class Venue {
 }
 
 function armedZone(runner, buy) {
-  const watches = runner.zone_watches ?? (runner.watched ? [runner.watched] : []);
+  const saved = runner.zone_watches ?? (runner.watched ? [runner.watched] : []);
+  const watches = Array.isArray(saved) ? saved : saved.watches.map(
+    ([buy, origin_ms, known_ms, line, far, index, entered]) => [
+      {buy, origin_ms, known_ms, line, far}, {previous:saved.quotes[index], entered},
+    ]
+  );
   const quote = runner.last_quote;
   const distance = zone => Math.abs(zone.line - (zone.buy ? quote?.ask : quote?.bid));
   return watches

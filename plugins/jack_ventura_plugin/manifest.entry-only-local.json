@@ -1,7 +1,7 @@
 {
   "schema": "hivra.plugin.manifest",
   "version": 1,
-  "release_version": "0.2.15-entry-only.journal.1",
+  "release_version": "0.2.15-entry-only.journal.2",
   "plugin_id": "hivra.contract.jack-ventura.v1",
   "display_name": "Jack Ventura Entry Only",
   "wasm_module": "hivra_jack_ventura_plugin.wasm",

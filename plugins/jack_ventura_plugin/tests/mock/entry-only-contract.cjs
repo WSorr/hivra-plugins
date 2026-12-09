@@ -12,13 +12,13 @@ assert.deepEqual(WebAssembly.Module.imports(moduleBytes), []);
 const sweep = 'First Sweep (Market + 2 limits)';
 const pluginId = 'hivra.contract.jack-ventura.v1';
 
-function session({mode = sweep, tf = '4h', savedSymbol = symbol, startGeometry = {}, fixture = () => {}, trace = false} = {}) {
+function session({mode = sweep, tf = '4h', instrument = symbol, savedSymbol = instrument, startGeometry = {}, fixture = () => {}, trace = false} = {}) {
   const wasm = new WebAssembly.Instance(moduleBytes).exports;
-  const venue = new Venue();
+  const venue = new Venue(undefined, instrument);
   venue.rejectFrame = '15m';
   venue.dailyEntry = true;
   fixture(venue);
-  const settings = {symbol, timeframes:'5m', zone_timeframe:tf, detection_length:7,
+  const settings = {symbol:instrument, timeframes:'5m', zone_timeframe:tf, detection_length:7,
     margin:6.9, entry_margin:1, entry_mode:mode};
   let state, context, view, execution = {};
 
@@ -160,6 +160,89 @@ function replayQuote(s, quote) {
 
 function lastEntry(s) { return s.state().entry_journal.decisions.at(-1); }
 
+test('ENA 5m Historical / 50 calculates the Dec 1 Buyside and sends a SELL MARKET at the Dec 8 crossing', () => {
+  const fixture = require('../fixtures/ENA-USDT-5m-20261208.json');
+  const span = 300_000;
+  const minute = fixture.crossing_minute;
+  const lastOpen = Math.floor(minute.time / span) * span - span;
+  const served = [];
+  const s = session({instrument:fixture.symbol, tf:'5m', trace:true, fixture:venue => {
+    venue.now = lastOpen + 265_000; // 22:34:25 Moscow time
+    venue.delay = 0;
+    venue.bid = 0.10600;
+    venue.ask = 0.10601;
+    const answer = venue.answer.bind(venue);
+    venue.answer = req => {
+      const url = new URL(req.url);
+      if (url.pathname !== fixture.source) return answer(req);
+      assert.equal(req.method, 'GET');
+      assert(!req.auth && req.background);
+      assert.equal(url.searchParams.get('symbol'), fixture.symbol);
+      assert.equal(url.searchParams.get('interval'), '5m');
+      const start = Number(url.searchParams.get('startTime'));
+      const end = Number(url.searchParams.get('endTime'));
+      const count = Number(url.searchParams.get('limit'));
+      const index = (start - fixture.first_open_ms) / span;
+      assert(Number.isInteger(index) && index >= 0);
+      assert.equal(end, start + count * span);
+      assert(end <= venue.now && end <= lastOpen + span);
+      assert(index + count <= fixture.candles.length);
+      const bars = fixture.candles.slice(index, index + count).map(
+        ([open, high, low, close, volume], i) => ({time:start + i * span, open, high, low, close, volume})
+      );
+      served.push({start, end, count});
+      const result = venueCode(req, bars.reverse());
+      assert(Buffer.byteLength(result.body) <= (req.max_response_bytes ?? 24 * 1024));
+      return result;
+    };
+  }});
+  while (s.frame().calculation.last_open !== lastOpen && s.venue.now + 5000 < minute.time) {
+    s.tick();
+  }
+  assert.equal(s.frame().calculation.last_open, lastOpen);
+  assert.equal(served[0].start, fixture.first_open_ms);
+  assert.equal(served.reduce((sum, page) => sum + page.count, 0), fixture.candles.length);
+  assert.equal(s.state().review.config.visible_levels, 50);
+  assert.equal(s.state().review.config.historical, true);
+  assert.equal(s.state().review.config.detection_length, 7);
+  assert.equal(s.state().review.config.margin, 6.9);
+  assert.equal(s.frame().formation_from_ms, null);
+  // The expected ordered lists were produced from the same BingX history by
+  // applying JackV's Pine pivot, ATR, cluster and breach rules independently.
+  for (const side of ['buyside', 'sellside']) {
+    const actual = s.frame()[side];
+    const expected = fixture.expected_zones[side];
+    assert.equal(actual.length, expected.length, side);
+    actual.forEach((zone, i) => {
+      const [origin, known, revised, line, top, bottom, breach] = expected[i];
+      assert.deepEqual([zone.origin_ms, zone.first_known_ms, zone.revised_ms, zone.line, zone.sweep],
+        [origin, known, revised, line, breach], `${side} zone ${i}`);
+      assert(Math.abs(zone.top - top) < 1e-12 && Math.abs(zone.bottom - bottom) < 1e-12);
+    });
+  }
+  const zone = s.frame().buyside.find(level => level.line === 0.10958 && level.sweep === null);
+  assert(zone && s.frame().buyside.indexOf(zone) >= 3);
+  assert(Number(fixture.previous_minute_high) < zone.line && Number(minute.high) > zone.top);
+
+  // The public minute confirms the crossing. These book samples reproduce a
+  // fresh observation inside the minute without claiming a historical bid/ask.
+  replayQuote(s, {at:minute.time, bid:Number(minute.open), ask:Number(minute.open) + 0.00001});
+  assert.deepEqual(types(s), [], 'No order before the crossing');
+  replayQuote(s, {at:minute.time + 5_000, bid:0.10959, ask:0.10960});
+  assert.deepEqual(types(s), ['MARKET', 'LIMIT', 'LIMIT']);
+  assert(orders(s).every(order => order.symbol === fixture.symbol && order.side === 'SELL'));
+  assert.deepEqual(orders(s).slice(1).map(order => Number(order.price)), [0.11068, 0.11178]);
+  assert.equal(orders(s)[0].status, 'FILLED');
+  assert.equal(lastEntry(s).market.status, 'exchange_confirmed');
+  assert.equal(lastEntry(s).zone.line, zone.line);
+  s.tick();
+  s.reload();
+  assert.deepEqual(types(s), ['MARKET', 'LIMIT', 'LIMIT'], 'Repeated inside samples create no duplicates');
+  assert.match(s.view().details, /MARKET order confirmed by BingX/);
+  console.log(JSON.stringify({symbol:fixture.symbol, timeframe:'5m', closedBars:fixture.candles.length,
+    zone, orders:orders(s), decision:lastEntry(s)}));
+});
+
 for (const episode of dogeSweeps) {
   test(`DOGE 5m ${episode.time} sends MARKET and two limits with the recorded crossing`, () => {
     const recheckAt = episode.inside.at + 1000;
@@ -294,6 +377,51 @@ test('entry diagnostics stay bounded and yield space to the workspace checkpoint
   s.reload();
   assert.equal(s.state().entry_journal, undefined);
   assert.equal(s.checkpoint().engine.settings.symbol, symbol);
+  assert.deepEqual(types(s), []);
+});
+
+test('a full Historical / 50 snapshot keeps both sides armed within the workspace bound', () => {
+  const s = session({trace:true});
+  s.ready();
+  const zone = (index, line, far) => ({
+    origin_ms:s.venue.now - (index + 2) * 4 * HOUR,
+    first_known_ms:s.venue.now - 4 * HOUR,
+    revised_ms:s.venue.now - 4 * HOUR,
+    line, top:Math.max(line, far), bottom:Math.min(line, far), touched:false, sweep:null,
+  });
+  s.frame().buyside = Array.from({length:50}, (_, i) => zone(i, 0.065 + i * 0.00015, 0.066 + i * 0.00015));
+  s.frame().sellside = Array.from({length:50}, (_, i) => zone(i, 0.056 - i * 0.00015, 0.055 - i * 0.00015));
+  s.tick();
+  s.reload();
+  const watches = s.state().zone_watches;
+  assert.equal(watches.watches.length, 100);
+  assert.equal(watches.quotes.length, 1);
+  assert.deepEqual(types(s), []);
+  sell(s, 0.065);
+  assert.deepEqual(types(s), ['MARKET', 'LIMIT', 'LIMIT']);
+  assert.equal(lastEntry(s).zone.line, 0.065);
+});
+
+test('Start replaces a saved Present / 3 snapshot on the same symbol and timeframe', () => {
+  const s = session();
+  s.ready();
+  const review = s.state().review;
+  delete review.entry_history;
+  review.config.visible_levels = 3;
+  review.config.historical = false;
+  s.frame().buyside = s.frame().buyside.slice(0, 3);
+  s.frame().sellside = s.frame().sellside.slice(0, 3);
+  const saved = s.state().zone_watches;
+  s.state().zone_watches = saved.watches.map(
+    ([buy, origin_ms, known_ms, line, far, index, entered]) => [
+      {buy, origin_ms, known_ms, line, far}, {previous:saved.quotes[index], entered},
+    ]
+  );
+  s.run('start_first_sweep', {execution:{preparing_start:true, runner_generation:'e'.repeat(64)}});
+  assert.equal(s.state().review.config.visible_levels, 50);
+  assert.equal(s.state().review.config.historical, true);
+  assert.equal(s.frame().calculation.last_open, null);
+  assert.equal(s.state().zone_watches, undefined);
   assert.deepEqual(types(s), []);
 });
 
