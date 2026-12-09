@@ -15,7 +15,7 @@ module.exports = ({session, venueCode, orders, types, test, hybrid}) => {
   function scenario({
     side = 'SELL', volumes = peaks25, width = 1, depth = width,
     fault, flat = false, missing = false, lost = false, positionLag = false,
-    trace = false,
+    trace = false, instrument, openInventory, blocked,
   } = {}) {
     const buy = side === 'BUY';
     const direction = buy ? -1 : 1;
@@ -35,13 +35,19 @@ module.exports = ({session, venueCode, orders, types, test, hybrid}) => {
     let available;
     let withholdAddOn = lost;
     const reads = [];
-    const s = session({mode:hybrid, tf:'1m', trace, fixture:venue => {
+    const s = session({mode:hybrid, tf:'1m', trace, instrument, fixture:venue => {
       venue.now = open;
       venue.delay = 0;
       if (lost) venue.mode = 'lost';
       const answer = venue.answer.bind(venue);
       venue.answer = req => {
         const url = new URL(req.url);
+        if (openInventory && url.pathname.endsWith('/trade/openOrders')) {
+          assert.equal(req.method, 'GET');
+          assert(!url.searchParams.has('symbol'));
+          const current = JSON.parse(answer(req).body).data;
+          return venueCode(req, {...openInventory, orders:[...openInventory.orders, ...current]});
+        }
         if (url.pathname.endsWith('/quote/contracts')) {
           return venueCode(req, [{symbol:venue.symbol, launchTime:listing, status:1, apiStateOpen:'true',
             pricePrecision:2, quantityPrecision:2, tradeMinQuantity:0.01, tradeMinUSDT:2}]);
@@ -90,6 +96,11 @@ module.exports = ({session, venueCode, orders, types, test, hybrid}) => {
       s.tick(0);
     }
     move(open + 5000, 0); // On the confirmed line, with a passive tick available.
+    if (blocked) {
+      assert.match(s.view().message, blocked);
+      assert.deepEqual(s.venue.sent, []);
+      return;
+    }
     assert.deepEqual(types(s), ['LIMIT']);
     const [initial] = orders(s);
     assert.equal(initial.price, bookPrice(0.01).toFixed(2));
@@ -170,6 +181,28 @@ module.exports = ({session, venueCode, orders, types, test, hybrid}) => {
         ({orderID, clientOrderId, price, executedQty, avgPrice})),
       executedMargin:executedNotional / 300, posts:sweep.s.venue.sent.length,
     }));
+  }
+
+  const otherOrders = ['BTC-USDT', 'ETH-USDT', 'LINK-USDT', 'FET-USDT', 'ENA-USDT'].map(
+    (symbol, index) => ({symbol, orderId:String(index + 1), status:'NEW', type:'STOP_MARKET'}),
+  );
+  test('Hybrid trades THETA with five confirmed open orders on other contracts', () => {
+    const name = 'theta-open-inventory';
+    const x = scenario({instrument:'THETA-USDT', openInventory:{orders:otherOrders}, trace:name});
+    x.freeze();
+    x.confirm();
+    evidence(name, x, fillResting(x, [100.01,100.30,100.90]));
+  });
+
+  for (const [name, openInventory, blocked] of [
+    ['a conditional order on THETA', {orders:[...otherOrders, {...otherOrders[0], symbol:'THETA-USDT', orderId:'6'}]}, /An existing order on this contract/],
+    ['an order without a symbol', {orders:[...otherOrders, {orderId:'6'}]}, /Invalid open-order scope/],
+    ['an incomplete inventory', {orders:otherOrders, total:6}, /Incomplete open-order inventory/],
+    ['an inventory without conditional orders', {orders:otherOrders, includesConditional:false}, /did not include conditional orders/],
+  ]) {
+    test('Hybrid does not enter with ' + name, () => {
+      scenario({instrument:'THETA-USDT', openInventory, blocked});
+    });
   }
 
   let firstShape, fullSell25;
