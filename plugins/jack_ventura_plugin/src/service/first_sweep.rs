@@ -348,6 +348,10 @@ impl StageOnePlan {
             } else {
                 price
             };
+            #[cfg(feature = "live-first-sweep-v2-entry-only")]
+            if hybrid.is_some() && price == zone.far {
+                return Err("No passive price tick is strictly inside this zone".into());
+            }
             if !quote.can_rest(&zone, state.settings.entry_mode)
                 || price <= 0.0
                 || if zone.buy {
@@ -420,18 +424,27 @@ impl StageOnePlan {
     }
 
     #[cfg(feature = "live-first-sweep-v2-entry-only")]
-    pub(super) fn plan_hybrid_add_ons(&mut self, prices: [f64; 2], quantities: [f64; 2]) {
-        let first = &self.orders[0].leg.id;
-        let add_ons = std::array::from_fn::<_, 2, _>(|index| {
-            let id = hash(&json!(["hybrid_add_on", first, index]));
-            StageOneOrder::new(
-                "LIMIT",
-                id[..40].to_owned(),
-                prices[index],
-                quantities[index],
-            )
-        });
-        self.orders.extend(add_ons);
+    pub(super) fn plan_hybrid_add_ons(&mut self, account: &crate::AccountSnapshot, available: f64) {
+        let Some(hybrid) = &mut self.hybrid else {
+            return;
+        };
+        let placements = hybrid.size_add_ons(account, available);
+        let first = self.orders[0].leg.id.clone();
+        self.orders.extend(
+            placements
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, placement)| {
+                    let (price, quantity) = placement?;
+                    let id = hash(&json!(["hybrid_add_on", first, index + 2]));
+                    Some(StageOneOrder::new(
+                        "LIMIT",
+                        id[..40].to_owned(),
+                        price,
+                        quantity,
+                    ))
+                }),
+        );
     }
 }
 
@@ -448,11 +461,49 @@ impl Crossing {
     }
 
     #[cfg(feature = "live-first-sweep")]
-    pub(super) fn outside_quote(&self, zone: &EntryZone, now: i64) -> Option<Quote> {
-        self.previous
-            .filter(|quote| quote.outside(zone) && quote.validate(now).is_ok())
+    pub(super) fn arm_quote(&self, zone: &EntryZone, now: i64) -> Option<Quote> {
+        self.previous.filter(|quote| {
+            quote.at >= zone.known_ms
+                && quote.validate(now).is_ok()
+                && if cfg!(feature = "live-first-sweep-v2-entry-only") {
+                    !self.entered && !quote.inside(zone)
+                } else {
+                    quote.outside(zone)
+                }
+        })
     }
 
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    pub(super) fn wait_for_outside() -> Self {
+        Self {
+            previous: None,
+            entered: true,
+        }
+    }
+
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    pub(super) fn observe(&mut self, zone: &EntryZone, quote: Quote, now: i64) -> R<bool> {
+        quote.validate(now)?;
+        if quote.at < zone.known_ms || self.previous.is_some_and(|p| quote.at <= p.at) {
+            return Ok(false);
+        }
+        let crossed = quote.inside(zone) && self.arm_quote(zone, now).is_some();
+        if quote.outside(zone) {
+            self.entered = false;
+        } else if quote.inside(zone) {
+            self.entered = true;
+        } else {
+            // An unbroken run of boundary ticks stays armed. A return from inside
+            // or an observation gap needs a new, genuine outside quote.
+            self.entered |= self
+                .previous
+                .is_some_and(|p| p.inside(zone) || p.validate(now).is_err());
+        }
+        self.previous = Some(quote);
+        Ok(crossed)
+    }
+
+    #[cfg(not(feature = "live-first-sweep-v2-entry-only"))]
     pub(super) fn observe(&mut self, zone: &EntryZone, quote: Quote, now: i64) -> R<bool> {
         if let Err(error) = quote.validate(now) {
             self.previous = None;
@@ -967,6 +1018,42 @@ mod tests {
             ask,
             at,
         }
+    }
+
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    #[test]
+    fn line_contact_uses_adjacent_fresh_samples_not_elapsed_time_since_first_touch() {
+        let zone = zone();
+        let mut gate = Crossing::default();
+        for offset in [0, 15_000, 30_000] {
+            let q = quote(NOW + offset, zone.line);
+            assert!(!gate.observe(&zone, q, q.at).unwrap());
+        }
+        let next = quote(NOW + 45_000, 0.05999);
+        assert!(gate.observe(&zone, next, next.at).unwrap());
+        let old_outside = quote(next.at - 1, 0.06001);
+        assert!(!gate.observe(&zone, old_outside, next.at).unwrap());
+        let equal = quote(next.at + 1, zone.line);
+        assert!(!gate.observe(&zone, equal, equal.at).unwrap());
+        let inside = quote(equal.at + 1, 0.05999);
+        assert!(!gate.observe(&zone, inside, inside.at).unwrap());
+    }
+
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    #[test]
+    fn an_interrupted_contact_cannot_rearm_until_outside() {
+        let zone = zone();
+        let mut gate = Crossing::default();
+        let q = quote(NOW, zone.line);
+        assert!(!gate.observe(&zone, q, NOW).unwrap());
+        for (dt, price) in [(15_001, zone.line), (16_001, 0.05999), (17_001, zone.line)] {
+            let q = quote(NOW + dt, price);
+            assert!(!gate.observe(&zone, q, q.at).unwrap());
+        }
+        let q = quote(NOW + 18_001, 0.06001);
+        assert!(!gate.observe(&zone, q, q.at).unwrap());
+        let q = quote(NOW + 18_002, 0.05999);
+        assert!(gate.observe(&zone, q, q.at).unwrap());
     }
 
     fn entered(at: i64) -> Ladder {
