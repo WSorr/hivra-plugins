@@ -869,7 +869,7 @@ fn receive_trade_result(
             }
         }
         "result_positions" => {
-            let positions = positions(raw, &t["symbol"])?;
+            let positions = positions(raw, &t["symbol"], None)?;
             if positions
                 .as_array()
                 .unwrap()
@@ -1413,7 +1413,7 @@ fn order(c: &Checkpoint, job: &Value, raw: &Value, now: i64, exit: bool) -> R<Va
         "filled_quantity":number(&r["executedQty"])?,"average_price":number(&r["avgPrice"])?,"observed_at_ms":now}),
     )
 }
-fn positions(raw: &Value, symbol: &Value) -> R<Value> {
+fn positions(raw: &Value, symbol: &Value, expected_position_side: Option<&str>) -> R<Value> {
     let rows = raw.as_array().ok_or("Invalid position list")?;
     if rows.len() > 64 {
         return Err("Too many position observations".into());
@@ -1432,6 +1432,9 @@ fn positions(raw: &Value, symbol: &Value) -> R<Value> {
         }
         if amount == 0.0 {
             continue;
+        }
+        if expected_position_side.is_some_and(|side| r["positionSide"] != side) {
+            return Err("Conflicting position on this contract".into());
         }
         let side = match r["positionSide"].as_str() {
             Some("LONG") => "long",
@@ -2340,7 +2343,7 @@ fn receive(c: &mut Checkpoint, w: &mut Work, result: &Value, now: i64) -> R<()> 
             }
         }
         "positions" => {
-            let p = positions(&raw, &symbol)?;
+            let p = positions(&raw, &symbol, None)?;
             j["positions_observed_at_ms"] = json!(now);
             if kind == "order.entry.place" {
                 if !p.as_array().unwrap().is_empty() {

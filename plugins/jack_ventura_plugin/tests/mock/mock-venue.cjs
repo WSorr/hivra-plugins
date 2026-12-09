@@ -44,6 +44,7 @@ class Venue {
     this.ask = 0.06053;
     this.openQuantity = 0;
     this.openSide = 'LONG';
+    this.dualSidePosition = false;
     this.mode = 'normal';
     this.calls = [];
     this.delay = 180;
@@ -56,7 +57,14 @@ class Venue {
 
   order(fields) {
     assert(!fields.clientOrderId || !this.orders.has(fields.clientOrderId), 'An order ID was sent twice');
-    assert.equal(fields.positionSide, 'BOTH');
+    if ([true, 'true'].includes(this.dualSidePosition)) {
+      assert.equal(fields.positionSide, fields.side === 'BUY' ? 'LONG' : 'SHORT');
+      assert.equal(fields.type, 'LIMIT');
+      assert.equal(fields.timeInForce, 'PostOnly');
+      assert.equal(fields.reduceOnly, undefined);
+    } else {
+      assert.equal(fields.positionSide, 'BOTH');
+    }
     const order = {
       symbol:fields.symbol ?? this.symbol, clientOrderId:fields.clientOrderId ?? '', positionSide:fields.positionSide, side:fields.side,
       orderID:liveWire ? String(90071992547409930n + BigInt(this.orders.size)) : String(1000 + this.orders.size), type:fields.type, price:fields.price ?? '0',
@@ -172,8 +180,8 @@ class Venue {
         assert(request.auth);
         return success({longLeverage:300,shortLeverage:300});
       case '/openApi/swap/v1/positionSide/dual':
-        assert(request.auth);
-        return success({dualSidePosition:false});
+        assert(request.auth && request.method === 'GET');
+        return success({dualSidePosition:this.dualSidePosition});
       case '/openApi/swap/v2/user/positions':
         assert(request.auth);
         return success(this.openQuantity && (!q.symbol || q.symbol === this.symbol) ? [{symbol:this.symbol,positionAmt:String(this.openQuantity),

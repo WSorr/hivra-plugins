@@ -74,7 +74,7 @@ function session({mode = sweep, tf = '4h', instrument = symbol, savedSymbol = in
   run('open');
   run('connect', {settings:{...settings, symbol:savedSymbol}});
   const beforeStart = view;
-  execution = {running:true, runner_generation:'b'.repeat(64), scope:view.schedule};
+  execution = {enabled:true, running:true, runner_generation:'b'.repeat(64), scope:view.schedule};
   const preparation = invoke('start_first_sweep', {
     execution:{runner_generation:execution.runner_generation, preparing_start:true},
     settings:{...settings, ...startGeometry}
@@ -712,6 +712,15 @@ test('First Sweep uses the selected 1D line and ignores a separate 4H crossing',
   assert.deepEqual(types(s), ['MARKET','LIMIT','LIMIT']);
   assert.equal(s.state().stage_one.zone.line, daily.line);
   assert(s.venue.calls.some(call => call.interval === '1d'));
+});
+
+test('Standalone First Sweep requires one-way mode even when Hybrid supports Hedge', () => {
+  const s = session({tf:'1d'});
+  const daily = s.ready().lower;
+  s.venue.dualSidePosition = 'true';
+  buy(s, daily.line);
+  assert.deepEqual(types(s), []);
+  assert.match(s.view().message, /Use BingX one-way position mode/);
 });
 
 test('One limit uses the selected 1D midpoint and keeps its exit manual', () => {

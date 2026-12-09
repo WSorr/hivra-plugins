@@ -15,7 +15,7 @@ module.exports = ({session, venueCode, orders, types, test, hybrid}) => {
   function scenario({
     side = 'SELL', volumes = peaks25, width = 1, depth = width,
     fault, flat = false, missing = false, lost = false, positionLag = false,
-    trace = false, instrument, openInventory, blocked,
+    trace = false, instrument, openInventory, blocked, dualSidePosition = false,
   } = {}) {
     const buy = side === 'BUY';
     const direction = buy ? -1 : 1;
@@ -38,6 +38,7 @@ module.exports = ({session, venueCode, orders, types, test, hybrid}) => {
     const s = session({mode:hybrid, tf:'1m', trace, instrument, fixture:venue => {
       venue.now = open;
       venue.delay = 0;
+      venue.dualSidePosition = dualSidePosition;
       if (lost) venue.mode = 'lost';
       const answer = venue.answer.bind(venue);
       venue.answer = req => {
@@ -106,6 +107,9 @@ module.exports = ({session, venueCode, orders, types, test, hybrid}) => {
     assert.equal(initial.price, bookPrice(0.01).toFixed(2));
     assert.equal(initial.timeInForce, 'PostOnly');
     assert.equal(initial.status, 'NEW');
+    const hedge = dualSidePosition === true || dualSidePosition === 'true';
+    assert.equal(s.state().stage_one.position_side,
+      hedge ? (buy ? 'LONG' : 'SHORT') : undefined);
     assert.deepEqual(reads, []);
 
     const returnAt = open + 4 * span + 45000;
@@ -177,8 +181,8 @@ module.exports = ({session, venueCode, orders, types, test, hybrid}) => {
       line, far:sweep.far, observedExtreme:result.observed_extreme,
       depth:Math.abs(result.observed_extreme - line),
       rows:result.rows, slots:result.selection.slots, reads:sweep.readings,
-      fills:placed.map(({orderID, clientOrderId, price, executedQty, avgPrice}) =>
-        ({orderID, clientOrderId, price, executedQty, avgPrice})),
+      fills:placed.map(({orderID, clientOrderId, positionSide, price, executedQty, avgPrice}) =>
+        ({orderID, clientOrderId, positionSide, price, executedQty, avgPrice})),
       executedMargin:executedNotional / 300, posts:sweep.s.venue.sent.length,
     }));
   }
@@ -194,6 +198,82 @@ module.exports = ({session, venueCode, orders, types, test, hybrid}) => {
     evidence(name, x, fillResting(x, [100.01,100.30,100.90]));
   });
 
+  for (const [side, dualSidePosition, positionSide, prices] of [
+    ['SELL', 'true', 'SHORT', [100.01,100.30,100.90]],
+    ['BUY', true, 'LONG', [99.99,99.70,99.10]],
+  ]) {
+    test(`Hedge Hybrid ${side} fills all three ${positionSide} limits on THETA`, () => {
+      const name = `theta-hedge-${side.toLowerCase()}`;
+      const x = scenario({side, dualSidePosition, instrument:'THETA-USDT',
+        openInventory:{orders:otherOrders}, trace:name});
+      x.s.reload();
+      x.freeze();
+      x.confirm();
+      const fills = fillResting(x, prices);
+      assert(fills.placed.every(order => order.positionSide === positionSide));
+      assert.equal(x.s.state().stage_one.position_side, positionSide);
+      assert.match(x.s.view().details, new RegExp(`Hedge position side ${positionSide}`));
+      evidence(name, x, fills);
+    });
+  }
+
+  test('Hybrid blocks Hedge add-ons if the confirmed position mode changes', () => {
+    const x = scenario({dualSidePosition:'true'});
+    x.freeze();
+    x.s.venue.dualSidePosition = false;
+    x.confirm();
+    assert.match(x.s.view().message, /position mode changed after the first Hybrid limit/);
+    assert.equal(x.s.venue.sent.length, 1);
+    assert.equal(x.s.state().stage_one.position_side, 'SHORT');
+  });
+
+  function changeEvidence(venue, path, change) {
+    const answer = venue.answer.bind(venue);
+    venue.answer = req => {
+      const response = answer(req);
+      if (req.method !== 'GET' || !new URL(req.url).pathname.endsWith(path)) return response;
+      const {code, data} = JSON.parse(response.body);
+      return code === 0 ? venueCode(req, change(data)) : response;
+    };
+  }
+
+  test('Hybrid does not use a contradictory exact order receipt for a Hedge fill', () => {
+    const x = scenario({dualSidePosition:true});
+    changeEvidence(x.s.venue, '/trade/order', data => {
+      data.order.positionSide = 'LONG';
+      return data;
+    });
+    x.move(open + 15_000, 0.1);
+    assert.equal(x.initial.status, 'FILLED');
+    assert.equal(x.s.state().stage_one.orders[0].leg.filled, 0);
+    assert.match(x.s.view().message, /receipt does not match the owned order and scope/);
+    assert.equal(x.s.venue.sent.length, 1);
+  });
+
+  test('Hybrid blocks Hedge add-ons when the position report has a different position side', () => {
+    const x = scenario({side:'BUY', dualSidePosition:true});
+    x.freeze();
+    changeEvidence(x.s.venue, '/user/positions', rows => rows.map(row => ({...row, positionSide:'BOTH'})));
+    x.confirm();
+    assert.match(x.s.view().message, /Conflicting position on this contract/);
+    assert.equal(x.s.venue.sent.length, 1);
+  });
+
+  test('Hybrid keeps exact Hedge order scope for manual verification after a restart', () => {
+    const x = scenario({dualSidePosition:true, instrument:'THETA-USDT'});
+    const s = x.s;
+    s.restart();
+    assert.match(s.view().message, /manual management/);
+    const [previous] = s.checkpoint().first_sweep_manual['THETA-USDT'].unresolved;
+    assert.equal(previous.position_side, 'SHORT');
+    s.run('check_manual_close');
+    assert.match(s.view().message, /earlier order still requires manual management/);
+    x.initial.status = 'CANCELLED'; // Operator action in the fixture.
+    s.run('check_manual_close');
+    assert.match(s.view().message, /Position is flat and all orders are closed/);
+    assert.equal(s.venue.sent.length, 1);
+  });
+
   for (const [name, openInventory, blocked] of [
     ['a conditional order on THETA', {orders:[...otherOrders, {...otherOrders[0], symbol:'THETA-USDT', orderId:'6'}]}, /An existing order on this contract/],
     ['an order without a symbol', {orders:[...otherOrders, {orderId:'6'}]}, /Invalid open-order scope/],
@@ -204,6 +284,10 @@ module.exports = ({session, venueCode, orders, types, test, hybrid}) => {
       scenario({instrument:'THETA-USDT', openInventory, blocked});
     });
   }
+
+  test('Hybrid blocks entry when BingX does not confirm the position mode', () => {
+    scenario({dualSidePosition:null, blocked:/BingX did not confirm the position mode/});
+  });
 
   let firstShape, fullSell25;
   for (const [name, side, volumes, prices, bands] of [
