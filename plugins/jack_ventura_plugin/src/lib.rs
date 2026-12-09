@@ -88,6 +88,28 @@ enum EntryMode {
         serde(rename = "First Sweep (3 limits)")
     )]
     FirstSweep,
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    #[serde(rename = "Hybrid (1 + 2 limits)")]
+    Hybrid,
+}
+
+#[cfg(feature = "live-first-sweep")]
+impl EntryMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::OneLimit => "One limit",
+            Self::FirstSweep if cfg!(feature = "live-first-sweep-v2") => {
+                "First Sweep (Market + 2 limits)"
+            }
+            Self::FirstSweep => "First Sweep (3 limits)",
+            #[cfg(feature = "live-first-sweep-v2-entry-only")]
+            Self::Hybrid => "Hybrid (1 + 2 limits)",
+        }
+    }
+
+    fn rests_in_zone(self) -> bool {
+        self != Self::FirstSweep
+    }
 }
 
 #[cfg(feature = "live-first-sweep")]

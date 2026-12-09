@@ -10,6 +10,7 @@ assert(modulePath, 'Usage: node entry-only-contract.cjs MODULE_WASM [NATIVE_TRAC
 const moduleBytes = new WebAssembly.Module(fs.readFileSync(modulePath));
 assert.deepEqual(WebAssembly.Module.imports(moduleBytes), []);
 const sweep = 'First Sweep (Market + 2 limits)';
+const hybrid = 'Hybrid (1 + 2 limits)';
 const pluginId = 'hivra.contract.jack-ventura.v1';
 
 function session({mode = sweep, tf = '4h', instrument = symbol, savedSymbol = instrument, startGeometry = {}, fixture = () => {}, trace = false} = {}) {
@@ -117,6 +118,258 @@ function sell(s, line) {
 function orders(s) { return [...s.venue.orders.values()]; }
 function types(s) { return orders(s).map(order => order.type); }
 function test(name, fn) { fn(); console.log('PASS', name); }
+
+function hybridEpisode({side = 'BUY', tf = '4h', missingVolume = false, lost = false, positionLag = false, trace = false} = {}) {
+  const buy = side === 'BUY';
+  const direction = buy ? -1 : 1;
+  const span = (tf === '1d' ? 24 : 4) * HOUR;
+  const tickSize = 0.00001;
+  const profileReads = [];
+  let bars, holdPosition = positionLag, holdFirstReceipt = lost, holdSecondReceipt = false, available;
+  const s = session({mode:hybrid, tf, trace, fixture:venue => {
+    venue.delay = 0;
+    if (!buy) venue.moveBook(0.06470, 0.06471);
+    if (lost) venue.mode = 'lost';
+    const answer = venue.answer.bind(venue);
+    venue.answer = req => {
+      const url = new URL(req.url);
+      if (url.pathname.endsWith('/klines') && !req.background) {
+        assert(!req.auth && url.searchParams.get('interval') === tf);
+        assert.equal(Number(url.searchParams.get('startTime')), bars[0].time);
+        assert.equal(Number(url.searchParams.get('endTime')), bars.at(-1).time + span);
+        assert.equal(Number(url.searchParams.get('limit')), bars.length);
+        assert(bars.at(-1).time + span <= venue.now);
+        profileReads.push(venue.now);
+        return venueCode(req, [...bars].reverse());
+      }
+      if (holdPosition && url.pathname.endsWith('/user/positions')) return venueCode(req, []);
+      if (available !== undefined && url.pathname.endsWith('/user/balance')) {
+        return venueCode(req, [{asset:'USDT', availableMargin:String(available)}]);
+      }
+      if (req.method === 'GET' && url.pathname.endsWith('/trade/order')) {
+        const clientId = url.searchParams.get('clientOrderId');
+        if ((holdFirstReceipt && clientId === venue.sent[0]) ||
+            (holdSecondReceipt && clientId === venue.sent[1])) return venueCode(req, {}, 109421);
+      }
+      return answer(req);
+    };
+  }});
+  assert(s.invoke('entry_modes').result.view.options.includes(hybrid));
+  for (let i = 0; i < 80 && !s.venue.sent.length; i++) s.tick();
+  assert.deepEqual(types(s), ['LIMIT']);
+  const plan = s.state().stage_one;
+  const [first] = orders(s);
+  assert.equal(first.status, 'NEW');
+  assert.equal(first.side, side);
+  assert.equal(first.timeInForce, 'PostOnly');
+  const {line, far, known_ms:known} = plan.zone;
+  assert.equal(plan.zone.buy, buy);
+  assert(plan.activated_at >= known);
+  assert(s.frame().calculation.last_open + span >= known);
+  if (tf === '1d') assert.equal(line, 0.0588);
+  assert.equal(Number(first.price), +(line + direction * tickSize).toFixed(5));
+  assert(Number(first.origQty) * Number(first.price) <= 100);
+  if (lost) {
+    s.reload(); s.tick(); s.tick();
+    assert.deepEqual(types(s), ['LIMIT']);
+    assert.equal(s.state().stage_one.orders[0].leg.status, 'DeliveryUnknown');
+    holdFirstReceipt = false;
+  }
+
+  const depth = Math.abs(far - line) * 0.75;
+  const close = Math.floor(s.venue.now / span) * span + span;
+  const executable = distance => +(line + direction * distance).toFixed(5);
+  function move(at, distance) {
+    const p = executable(distance);
+    s.venue.now = at;
+    s.venue.moveBook(buy ? +(p - tickSize).toFixed(5) : p, buy ? p : +(p + tickSize).toFixed(5));
+    s.tick(0);
+  }
+  const edge = executable(depth);
+  const observed = Math.abs(edge - line);
+  function candle(time, deepest, opening, closing, volume) {
+    const a = executable(-4 * tickSize), b = executable(deepest);
+    return {time, open:executable(opening), close:executable(closing),
+      high:Math.max(a, b), low:Math.min(a, b), volume};
+  }
+  bars = [
+    candle(close - span, observed * 0.39, -tickSize, depth * 0.25, 100000),
+    candle(close, observed * 1.15, depth * 0.25, -tickSize, missingVolume ? undefined : 1000),
+  ];
+  move(close - 10000, -3 * tickSize);
+  move(close - 5000, depth * 0.25);
+  assert.equal(first.status, 'FILLED');
+  assert.equal(s.state().stage_one.orders[0].leg.filled, Number(first.executedQty));
+  assert.deepEqual(types(s), ['LIMIT']);
+
+  return {
+    s, first, close, span, line, far, edge, depth, direction, move, profileReads,
+    holdPosition(value) { holdPosition = value; },
+    holdSecondReceipt(value) { holdSecondReceipt = value; },
+    balance(value) { available = value; },
+    freeze() {
+      move(close + 1000, depth);
+      move(close + 6000, -3 * tickSize);
+      assert.equal(s.state().stage_one.hybrid.WaitingForVolume.edge, edge);
+      assert.deepEqual(profileReads, []);
+      assert.deepEqual(types(s), ['LIMIT']);
+    },
+    confirm(confirmationDepth = -3 * tickSize) {
+      move(close + span - 1, -3 * tickSize);
+      assert.deepEqual(profileReads, [], 'An open candle cannot authorize add-ons');
+      move(close + span + 15000, confirmationDepth);
+      assert.equal(profileReads.length, 1);
+    },
+  };
+}
+
+for (const [side, tf] of [['BUY', '1d'], ['SELL', '4h']]) {
+  test(`Hybrid ${side} on ${tf} rests, confirms profile, fills three limits and reconciles each once`, () => {
+    const lost = side === 'SELL';
+    const episode = hybridEpisode({side, tf, lost, positionLag:!lost, trace:true});
+    const {s, first, close, span, line, far, edge, depth} = episode;
+    episode.freeze();
+    if (lost) episode.holdSecondReceipt(true);
+    episode.confirm();
+    assert.equal(orders(s).length, lost ? 2 : 1);
+    s.reload(); s.tick(); s.tick();
+    assert.equal(orders(s).length, lost ? 2 : 1);
+    episode.holdPosition(false);
+    episode.holdSecondReceipt(false);
+    s.tick(); s.tick();
+    assert.deepEqual(types(s), ['LIMIT','LIMIT','LIMIT']);
+    const placed = orders(s);
+    const profile = s.state().stage_one.hybrid.Confirmed;
+    const expectedRows = side === 'BUY' ? [4, 3] : [0, 1];
+    const rankedRows = profile.rows.map((v, i) => [v, i]).sort(([a],[b]) => b - a).slice(0, 2);
+    assert.deepEqual(rankedRows.map(([, i]) => i).sort(), [...expectedRows].sort());
+    assert.equal(profile.edge, edge);
+    assert.equal(profile.page.limit, 2);
+    const prices = placed.map(order => Number(order.price));
+    assert.deepEqual(prices.slice(1), profile.prices);
+    assert.equal(new Set(prices).size, 3);
+    assert.equal(new Set(s.venue.sent).size, 3);
+    assert(placed.every(order => order.side === side && order.timeInForce === 'PostOnly'));
+    const profileBottom = Math.min(line, edge);
+    const width = Math.abs(edge - line) / 5;
+    for (const [price, row] of prices.slice(1).map((price, i) => [price, expectedRows[i]])) {
+      assert(price >= profileBottom + row * width && price <= profileBottom + (row + 1) * width);
+      assert(side === 'BUY' ? far < price && price < prices[0] : prices[0] < price && price < far);
+    }
+    assert(placed.slice(1).every(order => order.status === 'NEW'));
+    assert.equal(s.venue.openQuantity, Number(first.executedQty));
+    episode.move(close + span + 35000, depth);
+    s.reload();
+    for (let i = 0; i < 10; i++) s.tick();
+    assert(placed.every(order => order.status === 'FILLED'));
+    const ledger = s.state().stage_one.orders;
+    for (const [index, order] of placed.entries()) {
+      assert.equal(ledger[index].leg.status, 'Filled');
+      assert.equal(ledger[index].leg.exchange_id, order.orderID);
+      assert.equal(ledger[index].leg.filled, Number(order.executedQty));
+      assert.equal(ledger[index].average_fill, Number(order.avgPrice));
+    }
+    const executedNotional = placed.reduce((sum, order) => sum + Number(order.executedQty) * Number(order.avgPrice), 0);
+    assert(executedNotional <= 300);
+    assert.equal(s.venue.openQuantity, placed.reduce((sum, order) => sum + Number(order.executedQty), 0));
+    assert.equal(s.venue.openSide, side === 'BUY' ? 'LONG' : 'SHORT');
+    assert.equal(s.venue.sent.length, 3);
+    assert.match(s.view().message, /Entry confirmed/);
+    console.log('HYBRID_FILL ' + JSON.stringify({source:'synthetic exchange mock', side, tf,
+      line, far, edge, executedNotional, margin:executedNotional / 300,
+      fills:placed.map(({orderID, clientOrderId, executedQty, avgPrice}) =>
+        ({orderID, clientOrderId, executedQty, avgPrice})), postCount:s.venue.sent.length}));
+  });
+}
+
+test('Hybrid LINK 5m rests at line contact and fills on the recorded inside bid', () => {
+  const source = require('../fixtures/LINK-USDT-5m-line-contact.json');
+  const begin = source.before[0];
+  const s = session({mode:hybrid, tf:'5m', instrument:source.symbol, trace:true, fixture:venue => {
+    venue.now = begin.at - 5000;
+    venue.delay = 0;
+    const answer = venue.answer.bind(venue);
+    venue.answer = req => {
+      if (new URL(req.url).pathname.endsWith('/quote/contracts')) {
+        return venueCode(req, [{symbol:source.symbol, launchTime:source.listing_ms,
+          status:1, apiStateOpen:'true', ...source.contract}]);
+      }
+      return answer(req);
+    };
+  }});
+  const span = 300_000;
+  s.state().review.listing_ms = source.listing_ms;
+  s.frame().calculation.last_open = Math.floor(begin.at / span) * span - span;
+  s.frame().buyside = [{...source.zone, touched:false, sweep:null}];
+  function replay(quote) {
+    s.venue.now = quote.at;
+    s.venue.moveBook(quote.bid, quote.ask);
+    s.tick(0);
+  }
+  for (const quote of source.before) {
+    assert.equal(quote.bid, source.zone.line);
+    replay(quote);
+    assert.deepEqual(types(s), ['LIMIT']);
+    assert.equal(orders(s)[0].status, 'NEW');
+  }
+  const [limit] = orders(s);
+  assert.equal(limit.price, '7.185');
+  assert.equal(limit.timeInForce, 'PostOnly');
+  replay(source.inside);
+  assert.equal(limit.status, 'FILLED');
+  assert.equal(s.state().stage_one.hybrid.Measuring.extreme, source.inside.bid);
+  s.reload(); s.tick(); s.tick();
+  assert.equal(s.venue.sent.length, 1);
+  assert(s.venue.openQuantity > 0);
+  assert.match(s.view().message, /Entry confirmed/);
+  console.log('HYBRID_LINK ' + JSON.stringify({source:'recorded public quotes, simulated execution',
+    symbol:source.symbol, tf:'5m', line:source.zone.line, startBid:begin.bid, fill:limit,
+    position:s.venue.openQuantity, postCount:s.venue.sent.length}));
+});
+
+test('Hybrid with missing closed volume keeps the first confirmed fill only', () => {
+  const episode = hybridEpisode({missingVolume:true});
+  episode.freeze(); episode.confirm();
+  episode.s.reload(); episode.s.tick(); episode.s.tick();
+  assert.deepEqual(types(episode.s), ['LIMIT']);
+  assert.match(episode.s.view().details, /closed sweep candle is missing volume/);
+  assert.equal(episode.s.venue.openQuantity, Number(episode.first.executedQty));
+});
+
+test('Hybrid refuses to profile an interrupted quote sequence', () => {
+  const {s, close, span, move} = hybridEpisode();
+  move(close + 20000, -0.00003);
+  move(close + span + 15000, -0.00003);
+  assert.deepEqual(types(s), ['LIMIT']);
+  assert.match(s.view().details, /Quote coverage was interrupted/);
+});
+
+test('Hybrid keeps only the first order if current available margin cannot fund two additions', () => {
+  const episode = hybridEpisode();
+  episode.freeze();
+  episode.balance(0.005);
+  episode.confirm();
+  assert.deepEqual(types(episode.s), ['LIMIT']);
+  assert.match(episode.s.view().details, /minimums for 2 leg\(s\) exceed/);
+});
+
+test('Hybrid skips profile prices that would cross the new book after confirmation', () => {
+  const episode = hybridEpisode();
+  episode.freeze(); episode.confirm(episode.depth);
+  episode.s.reload(); episode.s.tick();
+  assert.deepEqual(types(episode.s), ['LIMIT']);
+  assert.match(episode.s.view().details, /price reached the passive limit/);
+});
+
+test('Hybrid Stop blocks add-ons after a confirmed first fill', () => {
+  const {s, close, span, move, freeze, profileReads} = hybridEpisode();
+  freeze();
+  s.run('stop');
+  move(close + span + 15000, -0.00003);
+  assert.deepEqual(profileReads, []);
+  assert.deepEqual(types(s), ['LIMIT']);
+  assert(s.venue.openQuantity > 0);
+});
 
 // Dec 8, 2026 in Moscow. The confirmed line and far boundary come from the
 // VPS checkpoint. Fill IDs identify public BingX executions. The mock uses a

@@ -1,0 +1,41 @@
+{
+  "symbol": "LINK-USDT",
+  "zone": {
+    "origin_ms": 1796789400000,
+    "first_known_ms": 1796794800000,
+    "revised_ms": 1796795700000,
+    "line": 7.184,
+    "top": 7.195881431799974,
+    "bottom": 7.175118568200026
+  },
+  "before": [
+    {
+      "bid": 7.184,
+      "ask": 7.185,
+      "at": 1796796679906
+    },
+    {
+      "bid": 7.184,
+      "ask": 7.185,
+      "at": 1796796683907
+    },
+    {
+      "bid": 7.184,
+      "ask": 7.185,
+      "at": 1796796689906
+    }
+  ],
+  "inside": {
+    "bid": 7.186,
+    "ask": 7.187,
+    "at": 1796796694907
+  },
+  "outside": null,
+  "listing_ms": 1604851200000,
+  "contract": {
+    "pricePrecision": 3,
+    "quantityPrecision": 1,
+    "tradeMinQuantity": 0.3,
+    "tradeMinUSDT": 2.0
+  }
+}

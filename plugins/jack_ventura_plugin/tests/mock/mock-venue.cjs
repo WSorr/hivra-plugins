@@ -60,6 +60,7 @@ class Venue {
     const order = {
       symbol:fields.symbol ?? this.symbol, clientOrderId:fields.clientOrderId ?? '', positionSide:fields.positionSide, side:fields.side,
       orderID:liveWire ? String(90071992547409930n + BigInt(this.orders.size)) : String(1000 + this.orders.size), type:fields.type, price:fields.price ?? '0',
+      timeInForce:fields.timeInForce,
       stopPrice:fields.stopPrice ?? '0', reduceOnly:fields.reduceOnly === 'true',
       origQty:fields.quantity, executedQty:'0', avgPrice:'0', status:'NEW',
     };
@@ -86,6 +87,19 @@ class Venue {
       this.openSide = order.side === 'BUY' ? 'LONG' : 'SHORT';
     }
     assert(this.openQuantity >= 0);
+  }
+
+  moveBook(bid, ask) {
+    assert(bid > 0 && ask >= bid);
+    this.bid = bid;
+    this.ask = ask;
+    for (const order of this.orders.values()) {
+      if (order.timeInForce !== 'PostOnly' || !['NEW', 'PARTIALLYFILLED'].includes(order.status)) continue;
+      const price = Number(order.price);
+      if (order.side === 'BUY' ? ask <= price : bid >= price) {
+        this.fill(order.clientOrderId, Number(order.origQty) - Number(order.executedQty));
+      }
+    }
   }
 
   background(request) {
@@ -205,7 +219,11 @@ class Venue {
             return this.mode === 'lost' ? {id:request.id,outcome:'unknown'} : success({order});
           }
           if (q.type === 'LIMIT') {
-            assert.equal(q.timeInForce, 'GTC');
+            assert(['GTC', 'PostOnly'].includes(q.timeInForce));
+            if (q.timeInForce === 'PostOnly') {
+              const price = Number(q.price);
+              assert(q.side === 'BUY' ? price < this.ask : price > this.bid, 'Post-only limit must rest');
+            }
             const order = this.order(q);
             this.singleLimits.push(order.clientOrderId);
             return this.mode === 'lost' ? {id:request.id,outcome:'unknown'} : success({order});
