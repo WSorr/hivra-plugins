@@ -7,6 +7,10 @@ use std::collections::BTreeMap;
 
 const STRATEGY: &str = "pine-v6-rev46";
 const SEED_BARS: i64 = 720;
+// Match the history available on a Basic TradingView intraday chart. The
+// incremental snapshot continues from this seed without rolling zones away.
+const ENTRY_HISTORY_BARS: i64 = 5_000;
+const ENTRY_HISTORY_PAGE_BARS: i64 = 160;
 const PAGE_BARS: i64 = 240;
 const VOLUME_WINDOW: usize = 100 + 20;
 const QUOTE_MAX_AGE_MS: i64 = 60_000;
@@ -309,11 +313,18 @@ struct Sweep {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ZoneSweep {
+    Breach(i64),
+    Review(Sweep),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Zone {
     #[serde(flatten)]
     geometry: Geometry,
     touched: bool,
-    sweep: Option<Sweep>,
+    sweep: Option<ZoneSweep>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -373,7 +384,7 @@ impl ReviewFrame {
         config: &Configuration,
         timeframe: &str,
         span: i64,
-        settings_hash: &str,
+        settings_hash: Option<&str>,
     ) -> Vec<Signal> {
         let candle = &bar.0;
         let known = candle.0 + span;
@@ -415,7 +426,7 @@ impl ReviewFrame {
                 }
             },
         );
-        let is_signal_frame = timeframe == config.signal_timeframe;
+        let is_signal_frame = settings_hash.is_some() && timeframe == config.signal_timeframe;
         self.bars.push(bar);
         let capacity = if is_signal_frame { VOLUME_WINDOW } else { 1 };
         if self.bars.len() > capacity {
@@ -443,7 +454,15 @@ impl ReviewFrame {
                 // A newly confirmed zone first sees the full confirmation bar
                 // when it closes, just as the Pine series does.
                 zone.touched |= direction * (extreme - near) >= 0.0;
-                if let Some(sweep) = &mut zone.sweep {
+                if settings_hash.is_none() {
+                    // The entry executor only needs to know when the zone was
+                    // breached. Reclaim markers and volume are review data.
+                    if zone.sweep.is_none() && direction * (extreme - far) > 0.0 {
+                        zone.sweep = Some(ZoneSweep::Breach(candle.0));
+                    }
+                    continue;
+                }
+                if let Some(ZoneSweep::Review(sweep)) = &mut zone.sweep {
                     if !sweep.active {
                         continue;
                     }
@@ -455,10 +474,10 @@ impl ReviewFrame {
                     } else {
                         sweep.active = false;
                     }
-                } else if direction * (extreme - far) > 0.0 {
+                } else if zone.sweep.is_none() && direction * (extreme - far) > 0.0 {
                     sweep_start(zone, candle.0, extreme, range, direction);
                 }
-                if let Some(sweep) = &mut zone.sweep {
+                if let Some(ZoneSweep::Review(sweep)) = &mut zone.sweep {
                     if sweep.active
                         && !sweep.fired
                         && direction * (candle.4 - sweep.zone.line) < 0.0
@@ -469,7 +488,9 @@ impl ReviewFrame {
                     }
                 }
             }
-            if let Some(sweep) = selected.filter(|_| is_signal_frame) {
+            if let (Some(sweep), Some(settings_hash)) =
+                (selected.filter(|_| is_signal_frame), settings_hash)
+            {
                 let side = if direction == 1.0 { "SELL" } else { "BUY" };
                 let zone = &sweep.zone;
                 signals.push(Signal {
@@ -560,14 +581,14 @@ fn opposite_target(
 
 fn sweep_start(zone: &mut Zone, time: i64, extreme: f64, range: f64, direction: f64) {
     let delta = direction * (extreme - zone.geometry.line);
-    zone.sweep = Some(Sweep {
+    zone.sweep = Some(ZoneSweep::Review(Sweep {
         breach_open_ms: time,
         zone: zone.geometry.clone(),
         drawn_extreme: zone.geometry.line + direction * delta.min(range),
         actual_extreme: extreme,
         active: true,
         fired: false,
-    });
+    }));
 }
 
 fn sweep_volume(bars: &[Bar], sweep: &Sweep, multiplier: f64) -> Option<Volume> {
@@ -695,6 +716,8 @@ pub struct Review {
     last_venue_time_ms: Option<i64>,
     #[serde(default)]
     listing_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    entry_history: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -913,7 +936,36 @@ impl Review {
             frames,
             last_venue_time_ms: None,
             listing_ms: None,
+            entry_history: false,
         })
+    }
+
+    #[cfg(feature = "live-first-sweep")]
+    pub(super) fn for_entry(settings: &Settings) -> Result<Self> {
+        settings.validate()?;
+        frame_span(&settings.zone_timeframe)?;
+        let config = Configuration {
+            symbol: settings.symbol.clone(),
+            signal_timeframe: settings.zone_timeframe.clone(),
+            detection_length: settings.detection_length,
+            margin: settings.margin,
+            historical: true,
+            visible_levels: 50,
+            ..Configuration::default()
+        };
+        Ok(Self {
+            strategy: STRATEGY.into(),
+            frames: BTreeMap::from([(config.signal_timeframe.clone(), ReviewFrame::default())]),
+            config,
+            last_venue_time_ms: None,
+            listing_ms: None,
+            entry_history: true,
+        })
+    }
+
+    #[cfg(feature = "live-first-sweep")]
+    pub(super) fn entry_history_for(&self, timeframe: &str) -> bool {
+        self.entry_history && self.config.signal_timeframe == timeframe
     }
 
     pub fn restore(config: Configuration, checkpoint: Value) -> Result<Self> {
@@ -987,7 +1039,12 @@ impl Review {
                 .map_or(if span == WEEK_MS { MONDAY_MS } else { 0 }, |launch| {
                     first_full_open(launch, span)
                 });
-            let seed_from = (end - SEED_BARS * span).max(listed_from);
+            let seed_bars = if self.entry_history {
+                ENTRY_HISTORY_BARS
+            } else {
+                SEED_BARS
+            };
+            let seed_from = (end - seed_bars * span).max(listed_from);
             let mut from = frame
                 .calculation
                 .last_open
@@ -1052,6 +1109,7 @@ impl Review {
             frames: BTreeMap::from([(timeframe.into(), frame.clone())]),
             last_venue_time_ms: self.last_venue_time_ms,
             listing_ms: self.listing_ms,
+            entry_history: self.entry_history,
         })
     }
 
@@ -1059,6 +1117,7 @@ impl Review {
         self.plan(clock_ms)?;
         if lane.config != self.config
             || lane.strategy != self.strategy
+            || lane.entry_history != self.entry_history
             || lane.frames.len() != 1
             || self
                 .listing_ms
@@ -1187,13 +1246,13 @@ impl Review {
             return Ok(None);
         };
         let step = frame_span(&page.timeframe)?;
-        page.limit = page
-            .limit
-            .min(if page.timeframe == self.config.signal_timeframe {
-                48
-            } else {
-                96
-            });
+        page.limit = page.limit.min(if self.entry_history {
+            ENTRY_HISTORY_PAGE_BARS
+        } else if page.timeframe == self.config.signal_timeframe {
+            48
+        } else {
+            96
+        });
         page.end_ms = page.start_ms + page.limit * step;
         Ok(Some(page))
     }
@@ -1225,13 +1284,19 @@ impl Review {
             frame.formation_from_ms = (!self.config.historical).then_some(target - 500 * step);
         }
         let mut latest = Vec::with_capacity(2);
-        let settings_hash = self.settings_hash();
+        let settings_hash = (!self.entry_history).then(|| self.settings_hash());
         let frame = self
             .frames
             .get_mut(&page.timeframe)
             .ok_or("Missing signal frame")?;
         for bar in bars {
-            let signals = frame.advance(bar, &self.config, &page.timeframe, step, &settings_hash);
+            let signals = frame.advance(
+                bar,
+                &self.config,
+                &page.timeframe,
+                step,
+                settings_hash.as_deref(),
+            );
             if !signals.is_empty() {
                 latest = signals.iter().map(|signal| json!(signal)).collect();
             }
@@ -1263,7 +1328,7 @@ impl Review {
         touch_observations: Option<&Value>,
     ) -> Result<Cycle> {
         let requests = self.plan(venue_time_ms)?;
-        let settings_hash = self.settings_hash();
+        let settings_hash = (!self.entry_history).then(|| self.settings_hash());
         let mut frames = BTreeMap::new();
         let mut backfilled_signals = Vec::new();
         let mut new_observations = Vec::new();
@@ -1303,7 +1368,8 @@ impl Review {
                             (!self.config.historical).then_some(expected - 500 * span);
                     }
                     for bar in pages.into_iter().flatten() {
-                        let signals = frame.advance(bar, &self.config, tf, span, &settings_hash);
+                        let signals =
+                            frame.advance(bar, &self.config, tf, span, settings_hash.as_deref());
                         if *tf == self.config.signal_timeframe {
                             if on_time {
                                 new_observations.extend(signals);

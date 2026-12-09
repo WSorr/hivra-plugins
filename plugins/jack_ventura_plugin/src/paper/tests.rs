@@ -182,7 +182,7 @@ fn checkpoint_plus_incremental_candles_matches_full_processing_on_identical_hist
             &config,
             key,
             span,
-            "unused",
+            Some("unused"),
         );
     }
     assert_eq!(json!(full), json!(review.frames[key]));
@@ -429,7 +429,7 @@ fn a_confirmed_warm_reclaim_is_reported_once_and_recovery_does_not_reissue_it() 
             &config,
             "5m",
             span,
-            "unused",
+            Some("unused"),
         );
         prefix_count += 1;
     }
@@ -491,7 +491,7 @@ fn touches_and_exact_edges_do_not_signal_and_last_matching_zone_wins_each_side()
     let step = 900_000;
     let edge = Bar(Candle(0, 100.0, 105.0, 95.0, 100.0), Some(1.0));
     assert!(frame
-        .advance(edge, &config, "15m", step, "settings")
+        .advance(edge, &config, "15m", step, Some("settings"))
         .is_empty());
     assert!(frame.buyside[1].touched);
     assert!(frame.buyside[1].sweep.is_none());
@@ -499,7 +499,7 @@ fn touches_and_exact_edges_do_not_signal_and_last_matching_zone_wins_each_side()
     assert!(frame.sellside[0].sweep.is_none());
 
     let cross = Bar(Candle(step, 100.0, 108.0, 92.0, 100.0), Some(1.0));
-    let signals = frame.advance(cross, &config, "15m", step, "settings");
+    let signals = frame.advance(cross, &config, "15m", step, Some("settings"));
     assert_eq!(
         signals
             .iter()
@@ -511,10 +511,10 @@ fn touches_and_exact_edges_do_not_signal_and_last_matching_zone_wins_each_side()
         .buyside
         .iter()
         .chain(&frame.sellside)
-        .all(|z| z.sweep.as_ref().unwrap().fired));
+        .all(|z| matches!(&z.sweep, Some(ZoneSweep::Review(sweep)) if sweep.fired)));
     let another = Bar(Candle(2 * step, 100.0, 108.0, 92.0, 100.0), Some(1.0));
     assert!(frame
-        .advance(another, &config, "15m", step, "settings")
+        .advance(another, &config, "15m", step, Some("settings"))
         .is_empty());
 }
 
@@ -542,7 +542,7 @@ fn mnt_reclaim_moves_with_a_longer_warmup_while_later_anchor_stays_identical() {
                     service::candle(row).unwrap(),
                     service::number(&row["volume"]).ok(),
                 );
-                frame.advance(bar, &config, "5m", step, "settings")
+                frame.advance(bar, &config, "5m", step, Some("settings"))
             })
             .collect::<Vec<_>>()
     };
@@ -679,7 +679,7 @@ fn same_frame_target_must_be_unclaimed_at_reclaim_and_stays_fixed_in_the_event()
     };
     let span = duration("15m").unwrap();
     let candle = Bar(Candle(span, 102.0, 110.0, 101.0, 102.0), Some(1.0));
-    let signals = frame.advance(candle.clone(), &config, "15m", span, "settings");
+    let signals = frame.advance(candle.clone(), &config, "15m", span, Some("settings"));
     assert_eq!(signals.len(), 1);
     assert_eq!(signals[0].side, "SELL");
     let target = signals[0].paper_target.as_ref().unwrap();
@@ -688,7 +688,7 @@ fn same_frame_target_must_be_unclaimed_at_reclaim_and_stays_fixed_in_the_event()
     assert_eq!(target.near_boundary, 96.5);
 
     let next = Bar(Candle(2 * span, 102.0, 103.0, 95.0, 101.0), Some(1.0));
-    frame.advance(next, &config, "15m", span, "settings");
+    frame.advance(next, &config, "15m", span, Some("settings"));
     assert!(frame.sellside[2].touched);
     assert_eq!(signals[0].paper_target.as_ref(), Some(target));
 
@@ -701,10 +701,10 @@ fn same_frame_target_must_be_unclaimed_at_reclaim_and_stays_fixed_in_the_event()
         sellside: vec![zone(101.0, false), zone(98.0, true)],
         ..ReviewFrame::default()
     };
-    let signals = no_target.advance(candle.clone(), &config, "15m", span, "settings");
+    let signals = no_target.advance(candle.clone(), &config, "15m", span, Some("settings"));
     assert!(signals[0].paper_target.is_none());
     assert!(no_target
-        .advance(candle, &config, "1m", 60_000, "settings")
+        .advance(candle, &config, "1m", 60_000, Some("settings"))
         .is_empty());
 }
 

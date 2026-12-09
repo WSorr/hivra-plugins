@@ -58,6 +58,10 @@ pub(super) struct Runner {
     review: Review,
     generation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "live-first-sweep-v2-entry-only",
+        serde(with = "super::first_sweep::watch_checkpoint")
+    )]
     zone_watches: Vec<(EntryZone, Crossing)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_quote: Option<Quote>,
@@ -148,6 +152,9 @@ impl HistoryRead {
             }
         };
         let mut request = io(path, "GET", &fields, false, now);
+        if matches!(self, Self::Page(_, page) if page.limit > 96) {
+            request["max_response_bytes"] = json!(24 * 1024);
+        }
         request["background"] = json!(true);
         request
     }
@@ -319,17 +326,22 @@ pub(super) fn entry_fields(settings: &Settings, draft: bool) -> [Value; 2] {
 
 impl Runner {
     fn new(c: &Checkpoint, generation: Option<&str>) -> R<Self> {
-        let config = Configuration {
-            symbol: c.engine.settings.symbol.clone(),
-            detection_length: c.engine.settings.detection_length,
-            margin: c.engine.settings.margin,
-            ..Configuration::default()
+        let settings = &c.engine.settings;
+        let review = if ENTRY_ONLY {
+            Review::for_entry(settings)?
+        } else {
+            let mut review = Review::new(Configuration {
+                symbol: settings.symbol.clone(),
+                detection_length: settings.detection_length,
+                margin: settings.margin,
+                ..Configuration::default()
+            })?;
+            review.enable_ladder_target_frames();
+            review.enable_ladder_frame(&settings.zone_timeframe);
+            review
         };
-        let mut review = Review::new(config)?;
-        review.enable_ladder_target_frames();
-        review.enable_ladder_frame(&c.engine.settings.zone_timeframe);
-        let frame = timeframe_label(&c.engine.settings.zone_timeframe);
-        let note = match c.engine.settings.entry_mode {
+        let frame = timeframe_label(&settings.zone_timeframe);
+        let note = match settings.entry_mode {
             EntryMode::OneLimit => {
                 format!("Waiting for confirmed {frame} history and a zone for a resting limit.")
             }
@@ -382,7 +394,7 @@ impl Runner {
             } else {
                 let entry_frame = [settings.zone_timeframe.as_str()];
                 let entry_current = self.review.frame_is_current(entry_frame[0], clock);
-                let frames = if entry_current {
+                let frames = if entry_current && !self.review.entry_history_for(entry_frame[0]) {
                     LADDER_TARGET_FRAMES.as_slice()
                 } else {
                     &entry_frame
@@ -685,12 +697,14 @@ impl Runner {
                 (true, None) => "Venue clock has not been confirmed yet.".into(),
             };
             let mut frames = vec![settings.zone_timeframe.as_str()];
-            frames.extend(
-                LADDER_TARGET_FRAMES
-                    .iter()
-                    .copied()
-                    .filter(|timeframe| *timeframe != settings.zone_timeframe),
-            );
+            if !self.review.entry_history_for(&settings.zone_timeframe) {
+                frames.extend(
+                    LADDER_TARGET_FRAMES
+                        .iter()
+                        .copied()
+                        .filter(|timeframe| *timeframe != settings.zone_timeframe),
+                );
+            }
             let progress = frames
                 .into_iter()
                 .map(|timeframe| {
@@ -3023,7 +3037,11 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         c.sweep_assignment = false;
         let mut runner = Runner::new(&c, generation)?;
         runner.entry_journal = journal.unwrap_or_default();
-        if let Some(review) = review {
+        if let Some(review) = review.filter(|review| {
+            // A Present/3 or different-timeframe snapshot cannot supply the
+            // levels evicted before the new assignment started.
+            !ENTRY_ONLY || review.entry_history_for(&c.engine.settings.zone_timeframe)
+        }) {
             runner.review = review;
             runner
                 .review
@@ -3734,8 +3752,9 @@ mod status_tests {
     #[test]
     fn status_separates_frame_progress_from_entry_decision() {
         let checkpoint = Checkpoint::default();
+        let entry_frame = timeframe_label(&checkpoint.engine.settings.zone_timeframe);
         let mut runner = Runner::new(&checkpoint, Some(&"a".repeat(64))).unwrap();
-        runner.note = "Waiting for a new outside-to-inside crossing. No eligible opposite target in the ready snapshots.".into();
+        runner.note = "Waiting for a new outside-to-inside crossing.".into();
         let view = runner.status(
             &checkpoint.engine.settings,
             true,
@@ -3745,11 +3764,15 @@ mod status_tests {
             1_000_000,
         );
         let details = view["details"].as_str().unwrap();
+        assert!(details.contains(&format!("{entry_frame}: Listing boundary not confirmed")));
         for frame in ["15m", "30m", "1H", "4H", "1D"] {
-            assert!(details.contains(frame), "missing {frame} progress");
+            assert_eq!(
+                details.contains(&format!("{frame}: Listing boundary not confirmed")),
+                !ENTRY_ONLY || frame == entry_frame,
+                "unexpected progress for {frame}"
+            );
         }
-        assert!(details.contains("Listing boundary not confirmed"));
-        assert!(details.contains("No eligible opposite target"));
+        assert!(details.contains("Waiting for a new outside-to-inside crossing."));
         assert!(view["message"].as_str().unwrap().contains("crossing"));
         assert!(!details.contains("Warming target history"));
         let stopped = runner.status(

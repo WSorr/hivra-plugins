@@ -417,6 +417,94 @@ impl Crossing {
     }
 }
 
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
+pub(super) mod watch_checkpoint {
+    use super::{Crossing, EntryZone, Quote};
+    use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+
+    type Watch = (EntryZone, Crossing);
+    // Keep exact geometry and refer to shared quotes by index. Fifty levels
+    // on each side must fit together with the order and journal checkpoint.
+    type SavedWatch = (bool, i64, i64, f64, f64, Option<usize>, bool);
+
+    #[derive(Serialize, Deserialize)]
+    struct Compact {
+        quotes: Vec<Quote>,
+        watches: Vec<SavedWatch>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Compact(Compact),
+        Legacy(Vec<Watch>),
+    }
+
+    pub(in crate::service) fn serialize<S: Serializer>(
+        watches: &[Watch],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut quotes = Vec::new();
+        let watches = watches
+            .iter()
+            .map(|(zone, crossing)| {
+                let quote_index = crossing.previous.map(|quote| {
+                    quotes
+                        .iter()
+                        .position(|saved| *saved == quote)
+                        .unwrap_or_else(|| {
+                            quotes.push(quote);
+                            quotes.len() - 1
+                        })
+                });
+                (
+                    zone.buy,
+                    zone.origin_ms,
+                    zone.known_ms,
+                    zone.line,
+                    zone.far,
+                    quote_index,
+                    crossing.entered,
+                )
+            })
+            .collect();
+        Compact { quotes, watches }.serialize(serializer)
+    }
+
+    pub(in crate::service) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Watch>, D::Error> {
+        match Saved::deserialize(deserializer)? {
+            Saved::Legacy(watches) => Ok(watches),
+            Saved::Compact(Compact { quotes, watches }) => watches
+                .into_iter()
+                .map(
+                    |(buy, origin_ms, known_ms, line, far, quote_index, entered)| {
+                        let previous = quote_index
+                            .map(|index| {
+                                quotes
+                                    .get(index)
+                                    .copied()
+                                    .ok_or_else(|| D::Error::custom("Invalid saved quote index"))
+                            })
+                            .transpose()?;
+                        Ok((
+                            EntryZone {
+                                buy,
+                                origin_ms,
+                                known_ms,
+                                line,
+                                far,
+                            },
+                            Crossing { previous, entered },
+                        ))
+                    },
+                )
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Leg {
     pub(super) id: String,
