@@ -2613,8 +2613,21 @@ struct PackageEnvelope {
 fn choices(input: &Invocation) -> R<PackageOutput> {
     let mut requests = Vec::new();
     let mut view = if input.action == "entry_modes" && cfg!(feature = "live-first-sweep") {
-        json!({"title":"Choose entry mode","options":["One limit",if cfg!(feature = "live-first-sweep-v2") {"First Sweep (Market + 2 limits)"} else {"First Sweep (3 limits)"}],
-            "message":"One limit rests in a known zone. First Sweep waits for the first observed crossing into that zone."})
+        #[cfg(feature = "live-first-sweep")]
+        let options = [
+            crate::EntryMode::OneLimit.label(),
+            crate::EntryMode::FirstSweep.label(),
+            #[cfg(feature = "live-first-sweep-v2-entry-only")]
+            crate::EntryMode::Hybrid.label(),
+        ];
+        #[cfg(not(feature = "live-first-sweep"))]
+        let options: [&str; 0] = [];
+        let message = if cfg!(feature = "live-first-sweep-v2-entry-only") {
+            "One limit rests in a known zone. First Sweep waits for a crossing. Hybrid rests one limit and uses confirmed sweep volume for up to two add-ons."
+        } else {
+            "One limit rests in a known zone. First Sweep waits for the first observed crossing into that zone."
+        };
+        json!({"title":"Choose entry mode","options":options,"message":message})
     } else if input.action == "zone_timeframes" && cfg!(feature = "live-first-sweep") {
         #[cfg(feature = "live-first-sweep")]
         let frames = crate::ZONE_TIMEFRAMES.as_slice();

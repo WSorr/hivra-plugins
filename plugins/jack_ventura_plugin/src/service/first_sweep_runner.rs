@@ -2,6 +2,8 @@
 //! boundary apply to every generated exchange request.
 #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
 use super::first_sweep::StageOnePlan;
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
+use super::first_sweep::{entry_only_quantities, hybrid::HybridEntry};
 use super::first_sweep::{Crossing, Ladder, Leg, Managed, Quote, Status};
 use super::{
     access, hash, number, runner_generation, service_response, text, uri, Checkpoint, Invocation,
@@ -128,6 +130,8 @@ struct Candidate {
     quote: Quote,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outside: Option<Quote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    add_ons_checked_at: Option<i64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -138,26 +142,28 @@ enum HistoryRead {
 
 impl HistoryRead {
     fn request(&self, symbol: &str, now: i64) -> Value {
-        let mut fields = vec![("symbol", symbol.into())];
-        let path = match self {
-            Self::Listing(_) => CONTRACT,
-            Self::Page(_, page) => {
-                fields.extend([
-                    ("interval", page.timeframe.clone()),
-                    ("startTime", page.start_ms.to_string()),
-                    ("endTime", page.end_ms.to_string()),
-                    ("limit", page.limit.to_string()),
-                ]);
-                super::CANDLES
-            }
+        let mut request = match self {
+            Self::Listing(_) => io(CONTRACT, "GET", &[("symbol", symbol.into())], false, now),
+            Self::Page(_, page) => candle_request(page, symbol, now),
         };
-        let mut request = io(path, "GET", &fields, false, now);
-        if matches!(self, Self::Page(_, page) if page.limit > 96) {
-            request["max_response_bytes"] = json!(24 * 1024);
-        }
         request["background"] = json!(true);
         request
     }
+}
+
+fn candle_request(page: &CandlePage, symbol: &str, now: i64) -> Value {
+    let fields = [
+        ("symbol", symbol.into()),
+        ("interval", page.timeframe.clone()),
+        ("startTime", page.start_ms.to_string()),
+        ("endTime", page.end_ms.to_string()),
+        ("limit", page.limit.to_string()),
+    ];
+    let mut request = io(super::CANDLES, "GET", &fields, false, now);
+    if page.limit > 96 {
+        request["max_response_bytes"] = json!(24 * 1024);
+    }
+    request
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -190,6 +196,10 @@ enum Step {
     EntryOnlyOpen(i64),
     #[cfg(feature = "live-first-sweep-v2-entry-only")]
     EntryOnlyFlat(i64),
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    HybridBook,
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    HybridVolume,
     #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     StageOneStopPosted(usize),
     #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
@@ -302,23 +312,10 @@ fn timeframe_label(frame: &str) -> String {
     }
 }
 
-fn mode_label(mode: EntryMode) -> &'static str {
-    match mode {
-        EntryMode::OneLimit => "One limit",
-        EntryMode::FirstSweep => {
-            if cfg!(feature = "live-first-sweep-v2") {
-                "First Sweep (Market + 2 limits)"
-            } else {
-                "First Sweep (3 limits)"
-            }
-        }
-    }
-}
-
 pub(super) fn entry_fields(settings: &Settings, draft: bool) -> [Value; 2] {
     [
         json!({"id":"entry_mode", "label":if draft {"Draft entry mode"} else {"Entry mode"},
-            "type":"choice", "value":mode_label(settings.entry_mode), "source":{"action":"entry_modes"}}),
+            "type":"choice", "value":settings.entry_mode.label(), "source":{"action":"entry_modes"}}),
         json!({"id":"zone_timeframe", "label":if draft {"Draft zone timeframe"} else {"Zone timeframe"},
             "type":"choice", "value":settings.zone_timeframe, "source":{"action":"zone_timeframes"}}),
     ]
@@ -341,13 +338,10 @@ impl Runner {
             review
         };
         let frame = timeframe_label(&settings.zone_timeframe);
-        let note = match settings.entry_mode {
-            EntryMode::OneLimit => {
-                format!("Waiting for confirmed {frame} history and a zone for a resting limit.")
-            }
-            EntryMode::FirstSweep => {
-                format!("Waiting for confirmed {frame} history and a fresh outside quote.")
-            }
+        let note = if settings.entry_mode.rests_in_zone() {
+            format!("Waiting for confirmed {frame} history and a zone for a resting limit.")
+        } else {
+            format!("Waiting for confirmed {frame} history and a fresh outside quote.")
         };
         Ok(Self {
             review,
@@ -502,16 +496,18 @@ impl Runner {
             .entry_zones_for(&settings.zone_timeframe, clock)
             .into_iter()
             .filter(|zone| !self.consumed.contains(&key(zone)) && quote.at >= zone.known_ms);
-        if settings.entry_mode == EntryMode::OneLimit {
-            let nearest = zones.filter(|zone| quote.outside(zone)).min_by(|a, b| {
-                (a.line - quote.price(a.buy))
-                    .abs()
-                    .total_cmp(&(b.line - quote.price(b.buy)).abs())
-                    .then_with(|| key(a).cmp(&key(b)))
-            });
+        if settings.entry_mode.rests_in_zone() {
+            let nearest = zones
+                .filter(|zone| quote.can_rest(zone, settings.entry_mode))
+                .min_by(|a, b| {
+                    (a.line - quote.price(a.buy))
+                        .abs()
+                        .total_cmp(&(b.line - quote.price(b.buy)).abs())
+                        .then_with(|| key(a).cmp(&key(b)))
+                });
             if nearest.is_none() {
                 self.note =
-                    format!("Waiting for an unused {frame} zone with price outside its line.");
+                    format!("Waiting for an unused {frame} zone with a fresh approach quote.");
             }
             return Ok(nearest.map(|zone| (zone, None)));
         }
@@ -645,7 +641,7 @@ impl Runner {
         let frame = timeframe_label(&settings.zone_timeframe);
         let mut view = json!({"title":"Jack Ventura","summary":format!(
             "{} · {frame} {} · {}\nDetection length {} · Cluster margin {}",
-            settings.symbol, mode_label(settings.entry_mode),
+            settings.symbol, settings.entry_mode.label(),
             if MOCK || SANDBOX { "Offline exchange mock" } else { "BingX LIVE" },
             settings.detection_length, settings.margin),
             "message":message,"details":"","details_title":if ENTRY_ONLY { "Entry orders" } else { "Orders and protection" },"fields":[],"actions":[],
@@ -808,6 +804,11 @@ impl Runner {
                         inside.at
                     ));
                 }
+                #[cfg(feature = "live-first-sweep-v2-entry-only")]
+                if let Some(hybrid) = &plan.hybrid {
+                    details.push('\n');
+                    details.push_str(&hybrid.description(&plan.zone));
+                }
                 for order in &plan.orders {
                     if let Some(exchange) = &order.leg.exchange_id {
                         details.push_str(&format!(
@@ -915,7 +916,7 @@ impl Runner {
             view["message"] = json!(format!(
                 "{}\nNext assignment: {} · {} · {} · Detection length {} · Cluster margin {}. Confirming Restart ends Jack's current assignment for {}. Earlier limits, positions and exchange SL/TP remain under manual management.",
                 view["message"].as_str().unwrap(), next.settings.symbol, timeframe_label(&next.settings.zone_timeframe),
-                mode_label(next.settings.entry_mode), next.settings.detection_length, next.settings.margin, active.symbol,
+                next.settings.entry_mode.label(), next.settings.detection_length, next.settings.margin, active.symbol,
             ));
         }
     }
@@ -1196,12 +1197,20 @@ fn stage_one_send(
         ("clientOrderId", order.leg.id.clone()),
     ];
     if order.kind == "LIMIT" {
+        #[cfg(feature = "live-first-sweep-v2-entry-only")]
+        let time_in_force = if plan.hybrid.is_some() {
+            "PostOnly"
+        } else {
+            "GTC"
+        };
+        #[cfg(not(feature = "live-first-sweep-v2-entry-only"))]
+        let time_in_force = "GTC";
         fields.extend([
             (
                 "price",
                 format!("{:.*}", account.price_precision as usize, order.leg.price),
             ),
-            ("timeInForce", "GTC".into()),
+            ("timeInForce", time_in_force.into()),
         ]);
     }
     order.leg.begin_dispatch()?;
@@ -1235,6 +1244,25 @@ fn stage_one_read(runner: &Runner, symbol: &str, index: usize, now: i64) -> R<(S
 }
 
 #[cfg(feature = "live-first-sweep-v2-entry-only")]
+fn entry_only_reconcile(runner: &Runner, symbol: &str, now: i64) -> R<(Step, Value)> {
+    let plan = runner.stage_one.as_ref().ok_or("Missing staged entry")?;
+    let count = plan.orders.len();
+    let next = (0..count)
+        .map(|offset| (plan.reconcile_cursor + offset) % count)
+        .find(|&index| {
+            let leg = &plan.orders[index].leg;
+            leg.status != Status::Planned && (!leg.terminal_confirmed || !leg.status.terminal())
+        });
+    match next {
+        Some(index) => stage_one_read(runner, symbol, index, now),
+        None => Ok((
+            Step::EntryOnlyPosition(now),
+            io(POSITIONS, "GET", &[("symbol", symbol.into())], true, now),
+        )),
+    }
+}
+
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
 fn entry_only_position(
     runner: &mut Runner,
     c: &Checkpoint,
@@ -1263,11 +1291,14 @@ fn entry_only_position(
         }
         plan.position_confirmed = true;
         runner.note = format!("Entry confirmed · position {quantity}. Manage exits manually.");
+        let pending_hybrid =
+            plan.orders.len() == 1 && plan.hybrid.as_ref().and_then(HybridEntry::prices).is_some();
         if c.new_entries
-            && plan
-                .orders
-                .iter()
-                .any(|order| order.leg.status == Status::Planned)
+            && (pending_hybrid
+                || plan
+                    .orders
+                    .iter()
+                    .any(|order| order.leg.status == Status::Planned))
             && !plan
                 .orders
                 .iter()
@@ -1285,6 +1316,9 @@ fn entry_only_position(
         return Ok(None);
     }
     if plan.position_confirmed {
+        if plan.orders.len() == 1 {
+            skip_hybrid_add_ons(plan, "The confirmed position is now flat");
+        }
         for order in &mut plan.orders {
             if order.leg.status == Status::Planned {
                 skip_add_on(order, "The confirmed position is now flat");
@@ -1317,12 +1351,29 @@ fn skip_add_on(order: &mut super::first_sweep::StageOneOrder, reason: &str) {
 }
 
 #[cfg(feature = "live-first-sweep-v2-entry-only")]
+fn skip_hybrid_add_ons(plan: &mut StageOnePlan, reason: &str) {
+    if let Some(hybrid) = &mut plan.hybrid {
+        if plan.orders.len() == 1 && !matches!(hybrid, HybridEntry::FirstLimitOnly(_)) {
+            *hybrid = HybridEntry::FirstLimitOnly(reason.into());
+        }
+        for order in plan
+            .orders
+            .iter_mut()
+            .filter(|order| order.leg.status == Status::Planned)
+        {
+            skip_add_on(order, reason);
+        }
+    }
+}
+
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
 fn entry_only_add_on(
     runner: &mut Runner,
     c: &Checkpoint,
     symbol: &str,
     quote: Quote,
     position_checked_at: i64,
+    refreshed: Option<&crate::AccountSnapshot>,
     now: i64,
 ) -> R<Option<(Step, Value)>> {
     if !c.new_entries {
@@ -1365,8 +1416,47 @@ fn entry_only_add_on(
             reserved += (leg.quantity - leg.filled) * price;
         }
     }
-    let available = (cap - reserved).max(0.0);
-    let initial_market = plan.orders[0].leg.price;
+    let mut available = (cap - reserved).max(0.0);
+    if let Some(current) = refreshed {
+        let leverage = if plan.zone.buy {
+            account.long_leverage
+        } else {
+            account.short_leverage
+        };
+        let current_leverage = if plan.zone.buy {
+            current.long_leverage
+        } else {
+            current.short_leverage
+        };
+        if current_leverage != leverage
+            || current.price_precision != account.price_precision
+            || current.quantity_precision != account.quantity_precision
+        {
+            skip_hybrid_add_ons(
+                plan,
+                "Contract precision or leverage changed after the first limit",
+            );
+            return Ok(None);
+        }
+        available = available.min(current.available_margin * f64::from(leverage));
+        if plan.orders.len() == 1 {
+            let prices = plan
+                .hybrid
+                .as_ref()
+                .and_then(HybridEntry::prices)
+                .ok_or("No confirmed sweep volume profile for this entry")?;
+            let quantities = match entry_only_quantities(current, prices, available) {
+                Ok(quantities) => quantities,
+                Err(reason) => {
+                    skip_hybrid_add_ons(plan, &reason);
+                    return Ok(None);
+                }
+            };
+            plan.plan_hybrid_add_ons(prices, quantities);
+        }
+    }
+    let account = refreshed.unwrap_or(account);
+    let initial_price = plan.orders[0].leg.price;
     for order in plan
         .orders
         .iter_mut()
@@ -1374,9 +1464,9 @@ fn entry_only_add_on(
     {
         let price = order.leg.price;
         let passive = if plan.zone.buy {
-            price < market.min(initial_market)
+            price < market.min(initial_price)
         } else {
-            price > market.max(initial_market)
+            price > market.max(initial_price)
         };
         if !passive {
             skip_add_on(
@@ -1402,7 +1492,8 @@ fn entry_only_add_on(
         } else {
             (leg.quantity * (available / pending) * scale).floor() / scale
         };
-        if quantity < account.min_quantity
+        if quantity <= 0.0
+            || quantity < account.min_quantity
             || quantity * leg.price < account.min_notional
             || quantity * leg.price > available
         {
@@ -2063,6 +2154,7 @@ fn receive(
                             target,
                             quote,
                             outside,
+                            add_ons_checked_at: None,
                         }),
                         POSITIONS,
                     ));
@@ -2101,7 +2193,22 @@ fn receive(
         Step::CheckOrders(quote) => {
             let raw = response(result)?;
             let orders = scoped_open_orders(&raw, symbol)?;
-            if !orders.is_empty() {
+            let verified = orders.is_empty();
+            #[cfg(feature = "live-first-sweep-v2-entry-only")]
+            let verified = verified
+                || (quote.add_ons_checked_at.is_some()
+                    && runner.stage_one.as_ref().is_some_and(|plan| {
+                        orders.iter().all(|row| {
+                            let Ok(id) = text(row.get("orderID").unwrap_or(&row["orderId"])) else {
+                                return false;
+                            };
+                            plan.orders.iter().any(|order| {
+                                order.leg.exchange_id.as_ref() == Some(&id)
+                                    && row["clientOrderId"] == order.leg.id
+                            })
+                        })
+                    }));
+            if !verified {
                 return Err(
                     "An existing order on this contract remains under manual management".into(),
                 );
@@ -2178,6 +2285,10 @@ fn receive(
         Step::EntryContract(candidate, mut account) => {
             let raw = service_response(result)?;
             if runner.refresh_listing(&raw, candidate.quote.at)? {
+                #[cfg(feature = "live-first-sweep-v2-entry-only")]
+                if let Some(plan) = runner.stage_one.as_mut() {
+                    skip_hybrid_add_ons(plan, "The contract listing changed after the first limit");
+                }
                 return Err(
                     "The contract listing changed; reload its confirmed history before entry"
                         .into(),
@@ -2209,9 +2320,21 @@ fn receive(
             {
                 return Err("Quote is stale after account preflight".into());
             }
+            #[cfg(feature = "live-first-sweep-v2-entry-only")]
+            if let Some(position_checked_at) = candidate.add_ons_checked_at {
+                return entry_only_add_on(
+                    runner,
+                    c,
+                    symbol,
+                    new_quote,
+                    position_checked_at,
+                    Some(&account),
+                    now,
+                );
+            }
             if (candidate.outside.is_some() && !new_quote.inside(&candidate.zone))
-                || (c.engine.settings.entry_mode == EntryMode::OneLimit
-                    && !new_quote.outside(&candidate.zone))
+                || (c.engine.settings.entry_mode.rests_in_zone()
+                    && !new_quote.can_rest(&candidate.zone, c.engine.settings.entry_mode))
             {
                 return Err("The quote left the entry side during preflight".into());
             }
@@ -2235,6 +2358,12 @@ fn receive(
                 let single = plan.orders.len() == 1;
                 runner.stage_one = Some(plan);
                 c.engine.account = sizing.account;
+                #[cfg(feature = "live-first-sweep-v2-entry-only")]
+                if c.engine.settings.entry_mode == EntryMode::Hybrid {
+                    runner.last_quote = Some(new_quote);
+                    runner.note = "Sending the first hybrid post-only limit.".into();
+                    return stage_one_send(runner, c, symbol, 0, now).map(Some);
+                }
                 runner.note = if single {
                     "Sending one passive GTC limit · waiting for exchange confirmation."
                 } else {
@@ -2411,10 +2540,69 @@ fn receive(
         #[cfg(feature = "live-first-sweep-v2-entry-only")]
         Step::EntryOnlyAddQuote(position_checked_at) => {
             let quote = book_quote(result, symbol)?;
-            if quote.validate(now).is_ok() {
-                runner.entry_journal.observe(c.assignment_revision, quote);
+            quote.validate(now)?;
+            if let Some(plan) = runner
+                .stage_one
+                .as_ref()
+                .filter(|plan| plan.hybrid.is_some())
+            {
+                return Ok(read(
+                    Step::CheckOrders(Candidate {
+                        zone: plan.zone.clone(),
+                        target: None,
+                        quote,
+                        outside: None,
+                        add_ons_checked_at: Some(position_checked_at),
+                    }),
+                    OPEN,
+                ));
             }
-            entry_only_add_on(runner, c, symbol, quote, position_checked_at, now)
+            runner.entry_journal.observe(c.assignment_revision, quote);
+            entry_only_add_on(runner, c, symbol, quote, position_checked_at, None, now)
+        }
+        #[cfg(feature = "live-first-sweep-v2-entry-only")]
+        Step::HybridBook => {
+            if let Ok(quote) = book_quote(result, symbol) {
+                if quote.validate(now).is_ok()
+                    && runner.last_quote.is_none_or(|last| quote.at > last.at)
+                {
+                    let previous = runner.last_quote.replace(quote);
+                    let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
+                    let hybrid = plan.hybrid.as_mut().ok_or("Missing hybrid entry")?;
+                    hybrid.observe(
+                        &plan.zone,
+                        &c.engine.settings.zone_timeframe,
+                        previous,
+                        quote,
+                    )?;
+                    if let Some(page) = hybrid.volume_due(quote.at) {
+                        return Ok(Some((
+                            Step::HybridVolume,
+                            candle_request(page, symbol, now),
+                        )));
+                    }
+                }
+            }
+            entry_only_reconcile(runner, symbol, now).map(Some)
+        }
+        #[cfg(feature = "live-first-sweep-v2-entry-only")]
+        Step::HybridVolume => {
+            let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
+            let account = c
+                .engine
+                .account
+                .as_ref()
+                .ok_or("Account limits unavailable")?;
+            plan.hybrid
+                .as_mut()
+                .ok_or("Missing hybrid entry")?
+                .confirm_volume(
+                    service_response(result),
+                    &plan.zone,
+                    plan.orders[0].leg.price,
+                    account.price_precision,
+                )?;
+            entry_only_reconcile(runner, symbol, now).map(Some)
         }
         #[cfg(feature = "live-first-sweep-v2-entry-only")]
         Step::EntryOnlyOpen(requested_at) => {
@@ -3067,11 +3255,18 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         return Err("The saved order count differs from the active entry mode".into());
     }
     #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
-    if runner
-        .stage_one
-        .as_ref()
-        .is_some_and(|plan| plan.orders.len() != expected_legs)
-    {
+    if runner.stage_one.as_ref().is_some_and(|plan| {
+        #[cfg(feature = "live-first-sweep-v2-entry-only")]
+        {
+            if c.engine.settings.entry_mode == EntryMode::Hybrid {
+                return plan.hybrid.is_none() || !matches!(plan.orders.len(), 1 | 3);
+            }
+            if plan.hybrid.is_some() {
+                return true;
+            }
+        }
+        plan.orders.len() != expected_legs
+    }) {
         return Err("The saved entry count differs from the active entry mode".into());
     }
     let mut managed_book_at = None;
@@ -3210,32 +3405,16 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                     let plan = runner.stage_one.as_ref().unwrap();
                     #[cfg(feature = "live-first-sweep-v2-entry-only")]
                     {
-                        let count = plan.orders.len();
-                        let index = (0..count)
-                            .map(|offset| (plan.reconcile_cursor + offset) % count)
-                            .find(|&index| {
-                                let leg = &plan.orders[index].leg;
-                                leg.status != Status::Planned
-                                    && (!leg.terminal_confirmed || !leg.status.terminal())
-                            });
-                        if let Some(index) = index {
-                            Some(stage_one_read(
-                                &runner,
-                                &c.engine.settings.symbol,
-                                index,
-                                now,
-                            )?)
-                        } else {
+                        let symbol = &c.engine.settings.symbol;
+                        if c.new_entries
+                            && plan.hybrid.as_ref().is_some_and(HybridEntry::needs_book)
+                        {
                             Some((
-                                Step::EntryOnlyPosition(now),
-                                io(
-                                    POSITIONS,
-                                    "GET",
-                                    &[("symbol", c.engine.settings.symbol.clone())],
-                                    true,
-                                    now,
-                                ),
+                                Step::HybridBook,
+                                io(ENTRY_BOOK, "GET", &[("symbol", symbol.clone())], false, now),
                             ))
+                        } else {
+                            Some(entry_only_reconcile(&runner, symbol, now)?)
                         }
                     }
                     #[cfg(not(feature = "live-first-sweep-v2-entry-only"))]

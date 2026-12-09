@@ -4,6 +4,9 @@ use crate::State;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
+pub(super) mod hybrid;
+
 const MAX_QUOTE_GAP_MS: i64 = 15_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,6 +52,15 @@ impl Quote {
             self.ask < zone.line
         } else {
             self.bid > zone.line
+        }
+    }
+
+    #[cfg(feature = "live-first-sweep")]
+    pub(super) fn can_rest(self, zone: &EntryZone, mode: crate::EntryMode) -> bool {
+        match mode {
+            #[cfg(feature = "live-first-sweep-v2-entry-only")]
+            crate::EntryMode::Hybrid => !self.inside(zone),
+            _ => self.outside(zone),
         }
     }
 }
@@ -126,7 +138,7 @@ pub(super) fn stage_one_entry_budget(
     let quantities = if cfg!(feature = "live-first-sweep-v2-entry-only") {
         // Entry v2 is sized against one margin ceiling. Protection belongs to
         // a separate pass and must not veto an otherwise valid entry.
-        entry_only_quantities(state, zone.buy, prices, now)?
+        entry_only_quantities(account, prices, entry_only_cap(state, zone.buy, now)?)?
     } else {
         let side = if zone.buy { "long" } else { "short" };
         structural_quantities(state, side, prices, stop, now)?.0
@@ -165,26 +177,18 @@ fn entry_only_cap(state: &State, buy: bool, now: i64) -> R<f64> {
     feature = "live-first-sweep-mock",
     feature = "live-first-sweep-v2"
 ))]
-fn entry_only_quantities<const N: usize>(
-    state: &State,
-    buy: bool,
+pub(super) fn entry_only_quantities<const N: usize>(
+    account: &crate::AccountSnapshot,
     prices: [f64; N],
-    now: i64,
+    cap: f64,
 ) -> R<[f64; N]> {
-    let cap = entry_only_cap(state, buy, now)?;
-    let account = state.account.as_ref().unwrap();
     let scale = 10_f64.powi(account.quantity_precision as i32);
     let mut minimum_units = [0.0; N];
     for (i, price) in prices.iter().copied().enumerate() {
         if !price.is_finite() || price <= 0.0 {
             return Err("Invalid entry price".into());
         }
-        let required = account.min_quantity.max(account.min_notional / price);
-        let mut units = (required * scale).ceil().max(1.0);
-        if units / scale < account.min_quantity || units / scale * price < account.min_notional {
-            units += 1.0;
-        }
-        minimum_units[i] = units;
+        minimum_units[i] = minimum_entry_units(account, price, scale);
     }
     let notional = |units: &[f64; N]| {
         units
@@ -222,6 +226,21 @@ fn entry_only_quantities<const N: usize>(
     feature = "live-first-sweep-mock",
     feature = "live-first-sweep-v2"
 ))]
+fn minimum_entry_units(account: &crate::AccountSnapshot, price: f64, scale: f64) -> f64 {
+    let required = account.min_quantity.max(account.min_notional / price);
+    let units = (required * scale).ceil().max(1.0);
+    if units / scale < account.min_quantity || units / scale * price < account.min_notional {
+        units + 1.0
+    } else {
+        units
+    }
+}
+
+#[cfg(any(
+    test,
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2"
+))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct StageOneOrder {
     pub(super) kind: String,
@@ -237,6 +256,32 @@ pub(super) struct StageOneOrder {
     feature = "live-first-sweep-mock",
     feature = "live-first-sweep-v2"
 ))]
+impl StageOneOrder {
+    fn new(kind: &str, id: String, price: f64, quantity: f64) -> Self {
+        Self {
+            kind: kind.into(),
+            leg: Leg {
+                id,
+                #[cfg(feature = "live-first-sweep")]
+                exchange_id: None,
+                #[cfg(feature = "live-first-sweep")]
+                terminal_confirmed: false,
+                price,
+                quantity,
+                filled: 0.0,
+                status: Status::Planned,
+            },
+            average_fill: None,
+            note: None,
+        }
+    }
+}
+
+#[cfg(any(
+    test,
+    feature = "live-first-sweep-mock",
+    feature = "live-first-sweep-v2"
+))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct StageOnePlan {
     pub(super) zone: EntryZone,
@@ -244,6 +289,9 @@ pub(super) struct StageOnePlan {
     pub(super) orders: Vec<StageOneOrder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) entry_cap: Option<f64>,
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) hybrid: Option<hybrid::HybridEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) crossing: Option<(Quote, Quote)>,
     #[serde(default)]
@@ -282,7 +330,11 @@ impl StageOnePlan {
         }
         quote.validate(now)?;
         let entry_only = cfg!(feature = "live-first-sweep-v2-entry-only");
-        let single = entry_only && state.settings.entry_mode == crate::EntryMode::OneLimit;
+        #[cfg(feature = "live-first-sweep")]
+        let single = entry_only && state.settings.entry_mode.rests_in_zone();
+        #[cfg(feature = "live-first-sweep-v2-entry-only")]
+        let hybrid = (state.settings.entry_mode == crate::EntryMode::Hybrid)
+            .then_some(hybrid::HybridEntry::WaitingForCrossing { armed: true });
         let entry_cap = entry_only
             .then(|| entry_only_cap(state, zone.buy, now))
             .transpose()?;
@@ -290,7 +342,13 @@ impl StageOnePlan {
             let account = state.account.as_ref().ok_or("Account limits unavailable")?;
             let midpoint = zone.line + (zone.far - zone.line) / 2.0;
             let price = round_entry_price(midpoint, zone.buy, account.price_precision);
-            if !quote.outside(&zone)
+            #[cfg(feature = "live-first-sweep-v2-entry-only")]
+            let price = if hybrid.is_some() {
+                hybrid::initial_price(&zone, account.price_precision)
+            } else {
+                price
+            };
+            if !quote.can_rest(&zone, state.settings.entry_mode)
                 || price <= 0.0
                 || if zone.buy {
                     !(zone.far <= price && price < zone.line)
@@ -298,11 +356,18 @@ impl StageOnePlan {
                     !(zone.line < price && price <= zone.far)
                 }
             {
-                return Err(
-                    "No passive midpoint price fits this zone and the exchange tick".into(),
-                );
+                return Err("No passive limit price fits this zone and the exchange tick".into());
             }
-            let [quantity] = entry_only_quantities(state, zone.buy, [price], now)?;
+            let cap = entry_cap.unwrap();
+            #[cfg(feature = "live-first-sweep-v2-entry-only")]
+            let cap = if hybrid.is_some() {
+                let scale = 10_f64.powi(account.quantity_precision as i32);
+                let minimum = minimum_entry_units(account, price, scale) / scale * price;
+                (cap / 3.0).max(minimum).min(cap)
+            } else {
+                cap
+            };
+            let [quantity] = entry_only_quantities(account, [price], cap)?;
             (vec![(price, quantity)], zone.far)
         } else {
             let (prices, quantities, stop) = stage_one_entry_budget(state, &zone, quote, now)?;
@@ -311,37 +376,28 @@ impl StageOnePlan {
         let orders = legs
             .into_iter()
             .enumerate()
-            .map(|(index, (price, quantity))| StageOneOrder {
-                kind: if index == 0 && !single {
-                    "MARKET"
-                } else {
-                    "LIMIT"
-                }
-                .into(),
-                leg: Leg {
-                    id: hash(&json!([
-                        "entry_v2",
-                        generation,
-                        revision,
-                        state.settings.symbol,
-                        zone.origin_ms,
-                        zone.known_ms,
-                        zone.buy,
-                        quote.at,
-                        index
-                    ]))[..40]
-                        .to_owned(),
-                    #[cfg(feature = "live-first-sweep")]
-                    exchange_id: None,
-                    #[cfg(feature = "live-first-sweep")]
-                    terminal_confirmed: false,
+            .map(|(index, (price, quantity))| {
+                let id = hash(&json!([
+                    "entry_v2",
+                    generation,
+                    revision,
+                    state.settings.symbol,
+                    zone.origin_ms,
+                    zone.known_ms,
+                    zone.buy,
+                    quote.at,
+                    index
+                ]));
+                StageOneOrder::new(
+                    if index == 0 && !single {
+                        "MARKET"
+                    } else {
+                        "LIMIT"
+                    },
+                    id[..40].to_owned(),
                     price,
                     quantity,
-                    filled: 0.0,
-                    status: Status::Planned,
-                },
-                average_fill: None,
-                note: None,
+                )
             })
             .collect();
         Ok(Self {
@@ -349,6 +405,8 @@ impl StageOnePlan {
             stop_reference,
             orders,
             entry_cap,
+            #[cfg(feature = "live-first-sweep-v2-entry-only")]
+            hybrid,
             crossing: None,
             position_confirmed: false,
             stops: Vec::new(),
@@ -359,6 +417,21 @@ impl StageOnePlan {
             exiting: false,
             exit_cursor: 0,
         })
+    }
+
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    pub(super) fn plan_hybrid_add_ons(&mut self, prices: [f64; 2], quantities: [f64; 2]) {
+        let first = &self.orders[0].leg.id;
+        let add_ons = std::array::from_fn::<_, 2, _>(|index| {
+            let id = hash(&json!(["hybrid_add_on", first, index]));
+            StageOneOrder::new(
+                "LIMIT",
+                id[..40].to_owned(),
+                prices[index],
+                quantities[index],
+            )
+        });
+        self.orders.extend(add_ons);
     }
 }
 

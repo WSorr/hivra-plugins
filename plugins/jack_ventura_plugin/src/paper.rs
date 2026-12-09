@@ -96,7 +96,58 @@ pub struct CandlePage {
     pub limit: i64,
 }
 
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
+pub(super) const VOLUME_PROFILE_ROWS: usize = 5;
+
 impl CandlePage {
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    pub(super) fn covering(timeframe: &str, from: i64, through: i64) -> Result<Self> {
+        let span = frame_span(timeframe)?;
+        let start_ms = bar_open(from, span);
+        let end_ms = bar_open(through, span) + span;
+        Ok(Self {
+            timeframe: timeframe.into(),
+            start_ms,
+            end_ms,
+            limit: (end_ms - start_ms) / span,
+        })
+    }
+
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    pub(super) fn estimated_volume_rows(
+        &self,
+        raw: &Value,
+        bottom: f64,
+        top: f64,
+    ) -> Result<[f64; VOLUME_PROFILE_ROWS]> {
+        let width = (top - bottom) / VOLUME_PROFILE_ROWS as f64;
+        if !width.is_finite() || width <= 0.0 {
+            return Err("The observed sweep has no usable depth".into());
+        }
+        let mut rows = [0.0; VOLUME_PROFILE_ROWS];
+        for Bar(candle, volume) in normalize_page(self, raw)? {
+            let volume = volume.ok_or("A closed sweep candle is missing volume")?;
+            let (high, low) = (candle.2, candle.3);
+            if high == low {
+                if (bottom..=top).contains(&low) {
+                    let index = ((low - bottom) / width) as usize;
+                    rows[index.min(VOLUME_PROFILE_ROWS - 1)] += volume;
+                }
+                continue;
+            }
+            // Same uniform high-low estimate as the Pine sweep profile.
+            for (index, row) in rows.iter_mut().enumerate() {
+                let row_bottom = bottom + index as f64 * width;
+                let overlap = (high.min(row_bottom + width) - low.max(row_bottom)).max(0.0);
+                *row += volume * (overlap / (high - low));
+            }
+        }
+        if rows.iter().any(|value| !value.is_finite()) {
+            return Err("The estimated sweep volume is invalid".into());
+        }
+        Ok(rows)
+    }
+
     pub fn public_url(&self, symbol: &str) -> Result<String> {
         Settings {
             symbol: symbol.into(),
