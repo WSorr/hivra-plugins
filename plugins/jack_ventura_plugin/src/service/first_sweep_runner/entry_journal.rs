@@ -22,6 +22,8 @@ struct EntryDecision {
     zone: EntryZone,
     before: Vec<Quote>,
     outside: Option<Quote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line_contact: Option<Quote>,
     inside: Quote,
     recheck: Option<Quote>,
     after: Vec<Quote>,
@@ -79,7 +81,7 @@ impl EntryJournal {
         settings: &Settings,
         revision: u64,
         zone: EntryZone,
-        outside: Option<Quote>,
+        anchor: Option<Quote>,
         inside: Quote,
         market: Market,
     ) {
@@ -95,6 +97,8 @@ impl EntryJournal {
         if self.decisions.len() == RECENT_DECISIONS {
             self.decisions.pop_front();
         }
+        let line_contact = anchor.filter(|q| q.price(zone.buy) == zone.line);
+        let outside = anchor.filter(|q| q.outside(&zone));
         self.decisions.push_back(EntryDecision {
             symbol: settings.symbol.clone(),
             timeframe: settings.zone_timeframe.clone(),
@@ -102,6 +106,7 @@ impl EntryJournal {
             zone,
             before,
             outside,
+            line_contact,
             inside,
             recheck: None,
             after: Vec::new(),
@@ -179,8 +184,15 @@ impl EntryJournal {
             ));
             for (label, quote) in [
                 (
-                    "Before",
-                    decision.outside.or_else(|| decision.before.last().copied()),
+                    if decision.line_contact.is_some() {
+                        "On line"
+                    } else {
+                        "Before"
+                    },
+                    decision
+                        .outside
+                        .or(decision.line_contact)
+                        .or_else(|| decision.before.last().copied()),
                 ),
                 ("Inside", Some(decision.inside)),
                 ("Recheck", decision.recheck),

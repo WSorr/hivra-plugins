@@ -117,11 +117,11 @@ impl CandlePage {
     pub(super) fn estimated_volume_rows(
         &self,
         raw: &Value,
+        bands: &[(f64, f64); VOLUME_PROFILE_ROWS],
         bottom: f64,
         top: f64,
     ) -> Result<[f64; VOLUME_PROFILE_ROWS]> {
-        let width = (top - bottom) / VOLUME_PROFILE_ROWS as f64;
-        if !width.is_finite() || width <= 0.0 {
+        if top <= bottom {
             return Err("The observed sweep has no usable depth".into());
         }
         let mut rows = [0.0; VOLUME_PROFILE_ROWS];
@@ -130,15 +130,17 @@ impl CandlePage {
             let (high, low) = (candle.2, candle.3);
             if high == low {
                 if (bottom..=top).contains(&low) {
-                    let index = ((low - bottom) / width) as usize;
-                    rows[index.min(VOLUME_PROFILE_ROWS - 1)] += volume;
+                    // Attribute a point on a shared boundary to the deeper band.
+                    if let Some(index) = bands.iter().rposition(|&(a, b)| (a..=b).contains(&low)) {
+                        rows[index] += volume;
+                    }
                 }
                 continue;
             }
             // Same uniform high-low estimate as the Pine sweep profile.
-            for (index, row) in rows.iter_mut().enumerate() {
-                let row_bottom = bottom + index as f64 * width;
-                let overlap = (high.min(row_bottom + width) - low.max(row_bottom)).max(0.0);
+            for (row, &(band_bottom, band_top)) in rows.iter_mut().zip(bands) {
+                let overlap =
+                    (high.min(band_top).min(top) - low.max(band_bottom).max(bottom)).max(0.0);
                 *row += volume * (overlap / (high - low));
             }
         }
