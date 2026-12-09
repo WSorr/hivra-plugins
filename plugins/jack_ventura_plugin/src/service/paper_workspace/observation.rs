@@ -418,6 +418,7 @@ pub(in crate::service) fn run(input: &Invocation, mut checkpoint: Checkpoint) ->
 #[cfg(all(
     test,
     not(any(
+        feature = "jack-product",
         feature = "live-first-sweep-mock",
         feature = "live-first-sweep-v2-sandbox"
     ))

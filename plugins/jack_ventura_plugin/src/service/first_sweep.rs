@@ -90,6 +90,9 @@ impl Quote {
 
     #[cfg(feature = "live-first-sweep")]
     pub(super) fn can_rest(self, zone: &EntryZone, mode: crate::EntryMode) -> bool {
+        if cfg!(feature = "jack-product") {
+            return self.outside(zone);
+        }
         match mode {
             #[cfg(feature = "live-first-sweep-v2-entry-only")]
             crate::EntryMode::Hybrid => !self.inside(zone),
@@ -163,7 +166,13 @@ pub(super) fn passive_price(
         ),
         crate::EntryMode::FirstSweep => return None,
     };
-    let fits = if zone.buy {
+    let fits = if cfg!(feature = "jack-product") && mode == crate::EntryMode::Hybrid {
+        if zone.buy {
+            zone.far < price && price <= zone.line + price.abs() * 1e-14
+        } else {
+            zone.line - price.abs() * 1e-14 <= price && price < zone.far
+        }
+    } else if zone.buy {
         zone.far <= price && price < zone.line
     } else {
         zone.line < price && price <= zone.far
@@ -392,8 +401,12 @@ impl StageOnePlan {
         #[cfg(feature = "live-first-sweep")]
         let single = entry_only && state.settings.entry_mode.rests_in_zone();
         #[cfg(feature = "live-first-sweep-v2-entry-only")]
-        let hybrid = (state.settings.entry_mode == crate::EntryMode::Hybrid)
-            .then_some(hybrid::HybridEntry::WaitingForCrossing { armed: true });
+        let hybrid = (state.settings.entry_mode == crate::EntryMode::Hybrid).then(|| {
+            #[cfg(feature = "jack-product")]
+            return hybrid::HybridEntry::WaitingForClosedSweep;
+            #[cfg(not(feature = "jack-product"))]
+            return hybrid::HybridEntry::WaitingForCrossing { armed: true };
+        });
         let entry_cap = entry_only
             .then(|| entry_only_cap(state, zone.buy, now))
             .transpose()?;

@@ -1,6 +1,6 @@
 # Jack Ventura staged trading contract
 
-Status: agreed product behavior; implementation and isolated acceptance pending. This document does not authorize deployment or changes to a running assignment.
+Historical reference for the retired experimental packages. The current supported Jack has one passive entry workflow; see the Jack Ventura section of [README.md](README.md). Nothing in this document authorizes deployment or trading.
 
 ## Stage 1: entry
 

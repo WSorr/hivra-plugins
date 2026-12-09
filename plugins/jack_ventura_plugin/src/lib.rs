@@ -1,3 +1,15 @@
+#[cfg(all(
+    feature = "jack-product",
+    any(
+        feature = "paper-workspace",
+        feature = "live-first-sweep-mock",
+        feature = "live-first-sweep-v2-sandbox"
+    )
+))]
+compile_error!(
+    "Jack Ventura has one product package; legacy fixtures must opt out of the default feature"
+);
+
 pub mod paper;
 mod service;
 use serde::{Deserialize, Serialize};

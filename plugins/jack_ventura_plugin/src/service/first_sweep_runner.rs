@@ -27,6 +27,7 @@ const STAGED_ENTRY: bool = cfg!(any(
     feature = "live-first-sweep-mock",
     feature = "live-first-sweep-v2"
 ));
+pub(super) const PRODUCT: bool = cfg!(feature = "jack-product");
 pub(super) const START_LABEL: &str = if MOCK {
     "Start Jack mock"
 } else if SANDBOX {
@@ -34,13 +35,25 @@ pub(super) const START_LABEL: &str = if MOCK {
 } else {
     "Start Jack LIVE"
 };
-pub(super) const START: &str = "start_first_sweep";
+pub(super) const START: &str = if PRODUCT {
+    "start_jack"
+} else {
+    "start_first_sweep"
+};
 const CHECK_MANUAL: &str = "check_manual_close";
 const PREPARE_SWITCH: &str = "prepare_first_sweep_instrument";
 const START_SWITCH_PREFIX: &str = "switch_first_sweep_";
 const CANCEL_SWITCH: &str = "cancel_first_sweep_instrument";
-const CYCLE: &str = "first_sweep_cycle";
-const RESULT: &str = "first_sweep_result";
+const CYCLE: &str = if PRODUCT {
+    "jack_limit_cycle"
+} else {
+    "first_sweep_cycle"
+};
+const RESULT: &str = if PRODUCT {
+    "jack_limit_result"
+} else {
+    "first_sweep_result"
+};
 const BATCH: &str = "/openApi/swap/v2/trade/batchOrders";
 const CONTEXT_RETRY_MS: i64 = 60_000;
 const MANUAL_CHECK_MS: i64 = 15_000;
@@ -54,6 +67,7 @@ const ASSIGNMENT_FIELDS: [&str; 6] = [
 ];
 const MANUAL_MANAGEMENT: &str =
     "Earlier orders, position, and SL/TP remain under manual management. New entries are blocked.";
+const PRODUCT_MANUAL: &str = "Earlier orders and positions remain manual. You can start another instrument now. On this instrument, a new Start checks for a flat position and no working orders before any entry.";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Runner {
@@ -138,6 +152,8 @@ struct Candidate {
     flat_checked_at: Option<i64>,
     #[serde(default, skip_serializing_if = "PositionSide::is_both")]
     position_side: PositionSide,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_account_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -258,7 +274,9 @@ struct Pending {
 
 pub(super) fn schedule() -> Value {
     json!({"version":2,"action":CYCLE,"interval_seconds":5,"cadence":"fixed","access":access(true),
-    "description":if MOCK || SANDBOX {
+    "description":if PRODUCT {
+        "Jack places a passive limit at the liquidity line and up to two after a confirmed sweep volume profile. Working orders may still fill after Stop. Exits are manual."
+    } else if MOCK || SANDBOX {
         "Jack uses the selected confirmed zone timeframe and submits orders to the offline exchange mock."
     } else if ENTRY_ONLY {
         "Jack opens positions on the connected BingX Futures account. Manage exits and any unfilled limits manually."
@@ -515,8 +533,14 @@ impl Runner {
             .entry_snapshot_ready(&settings.zone_timeframe, clock)
         {
             self.interrupt_observation();
-            self.note =
-                format!("Blocked · no usable confirmed {frame} zone snapshot is available.");
+            self.note = if PRODUCT {
+                format!(
+                    "Loading confirmed {frame} candles for {}. Waiting for the zone snapshot.",
+                    settings.symbol
+                )
+            } else {
+                format!("Blocked · no usable confirmed {frame} zone snapshot is available.")
+            };
             return Ok(None);
         }
         let zones = self
@@ -550,8 +574,11 @@ impl Runner {
                     .then_with(|| key(a).cmp(&key(b)))
             });
             if nearest.is_none() {
-                self.note =
-                    format!("Waiting for an unused {frame} zone with a fresh approach quote.");
+                self.note = if PRODUCT {
+                    format!("Waiting for an unused {frame} line where a passive limit can rest.")
+                } else {
+                    format!("Waiting for an unused {frame} zone with a fresh approach quote.")
+                };
                 #[cfg(feature = "live-first-sweep-v2-entry-only")]
                 if off_grid > 0 {
                     self.note = format!("Waiting: none of {off_grid} eligible {frame} zones contains a tradable entry tick.");
@@ -691,8 +718,13 @@ impl Runner {
         accepting_entries: bool,
         now: i64,
     ) -> Value {
-        let message = if manual_management {
+        let manual_message = if PRODUCT {
+            PRODUCT_MANUAL
+        } else {
             MANUAL_MANAGEMENT
+        };
+        let message = if manual_management {
+            manual_message
         } else {
             &self.note
         };
@@ -701,39 +733,56 @@ impl Runner {
         let frame = timeframe_label(&settings.zone_timeframe);
         let mut view = json!({"title":"Jack Ventura","summary":format!(
             "{} · {frame} {} · {}\nDetection length {} · Cluster margin {}",
-            settings.symbol, settings.entry_mode.label(),
+            settings.symbol, if PRODUCT { "Line limit + volume add-ons" } else { settings.entry_mode.label() },
             if MOCK || SANDBOX { "Offline exchange mock" } else { "BingX LIVE" },
             settings.detection_length, settings.margin),
             "message":message,"details":"","details_title":if ENTRY_ONLY { "Entry orders" } else { "Orders and protection" },"fields":[],"actions":[],
             "rows":[],"columns":["Client order ID","Price","Quantity","Filled","Status"],"schedule":schedule()});
-        if manual_management {
-            view["access"] = access(false);
-            view["actions"] = json!([{"id":CHECK_MANUAL,"label":"Check manual close","host":"workspace.authorize","settings":false}]);
-            if self.note.starts_with("Manual check:") {
-                view["message"] = json!(format!("{MANUAL_MANAGEMENT} {}", self.note));
-            }
-            self.entry_journal.append_to_view(&mut view);
-            return view;
-        }
-        view["actions"] = if running
-            && (accepting_entries || self.managed.is_some() || {
-                #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
-                {
-                    self.stage_one.is_some()
-                }
-                #[cfg(not(any(
-                    feature = "live-first-sweep-mock",
-                    feature = "live-first-sweep-v2"
-                )))]
-                {
-                    false
-                }
-            }) {
-            json!([{"id":"stop","label":"Stop new entries","settings":false}])
-        } else {
+        if PRODUCT {
             view["fields"] = json!(assignment_fields(settings));
-            json!([{"id":START,"label":START_LABEL,"host":"workspace.start"}])
-        };
+            view["actions"] = json!([{
+                "id":START, "label":if running { "Restart Jack" } else { "Start Jack" }, "host":"workspace.start"
+            }]);
+            if running {
+                view["actions"].as_array_mut().unwrap().push(json!({
+                    "id":"stop_automation", "label":"Stop automation", "host":"workspace.stop", "settings":false
+                }));
+            }
+        }
+        if manual_management {
+            if !PRODUCT {
+                view["access"] = access(false);
+                view["actions"] = json!([{"id":CHECK_MANUAL,"label":"Check manual close","host":"workspace.authorize","settings":false}]);
+            }
+            if self.note.starts_with("Manual check:") {
+                view["message"] = json!(format!("{manual_message}\n{}", self.note));
+            }
+            if !PRODUCT {
+                self.entry_journal.append_to_view(&mut view);
+                return view;
+            }
+        }
+        if !PRODUCT {
+            view["actions"] = if running
+                && (accepting_entries || self.managed.is_some() || {
+                    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
+                    {
+                        self.stage_one.is_some()
+                    }
+                    #[cfg(not(any(
+                        feature = "live-first-sweep-mock",
+                        feature = "live-first-sweep-v2"
+                    )))]
+                    {
+                        false
+                    }
+                }) {
+                json!([{"id":"stop","label":"Stop new entries","settings":false}])
+            } else {
+                view["fields"] = json!(assignment_fields(settings));
+                json!([{"id":START,"label":START_LABEL,"host":"workspace.start"}])
+            };
+        }
         if let Some(last) = &self.last_closed {
             view["details"] = json!(last);
         }
@@ -990,14 +1039,21 @@ impl Runner {
 
 fn assignment_fields(settings: &Settings) -> Vec<Value> {
     let mut fields = vec![json!({
-        "id":"symbol", "label":"Draft instrument", "type":"choice",
+        "id":"symbol", "label":if PRODUCT { "Instrument" } else { "Draft instrument" }, "type":"choice",
         "value":settings.symbol,
         "source":{"action":"instruments", "access":super::market_access()}
     })];
-    fields.extend(entry_fields(settings, true));
+    if PRODUCT {
+        fields.push(
+            json!({"id":"zone_timeframe", "label":"Zone timeframe", "type":"choice",
+            "value":settings.zone_timeframe, "source":{"action":"zone_timeframes"}}),
+        );
+    } else {
+        fields.extend(entry_fields(settings, true));
+    }
     fields.push(json!({"id":"entry_margin", "label":"Entry margin (USDT)",
         "type":"number", "value":settings.entry_margin}));
-    fields.extend(settings.zone_fields(false));
+    fields.extend(settings.zone_fields(PRODUCT));
     if !cfg!(feature = "live-first-sweep-v2-entry-only") {
         fields.push(
             json!({"id":"stop_percent", "label":"Stop budget (% of margin)",
@@ -1367,6 +1423,25 @@ fn entry_only_position(
         if !c.new_entries {
             return Ok(None);
         }
+        #[cfg(feature = "jack-product")]
+        if let (Some(hybrid), Some(profile), Some(account)) = (
+            plan.hybrid.as_mut(),
+            runner.review.entry_sweep(&c.engine.settings.zone_timeframe),
+            c.engine.account.as_ref(),
+        ) {
+            hybrid.use_closed_sweep(
+                profile,
+                &plan.zone,
+                plan.orders[0].leg.price,
+                account.price_precision,
+            );
+        }
+        if let (true, Some(hybrid)) = (PRODUCT, &plan.hybrid) {
+            if let Some(next_step) = hybrid.description(&plan.zone).lines().next() {
+                runner.note.push('\n');
+                runner.note.push_str(next_step);
+            }
+        }
         let volume_page = runner
             .last_quote
             .filter(|quote| quote.validate(now).is_ok())
@@ -1418,7 +1493,11 @@ fn entry_only_position(
         runner.note = if plan.position_confirmed {
             "Position flat · manage remaining entry orders manually before the next setup."
         } else {
-            "Entry submitted · waiting for an exchange fill."
+            if PRODUCT && plan.orders[0].leg.exchange_id.is_some() {
+                "Limit accepted by BingX · waiting for a fill."
+            } else {
+                "Entry submitted · waiting for an exchange fill."
+            }
         }
         .into();
         return Ok(None);
@@ -2135,10 +2214,14 @@ fn verify_manual(
             }
             c.first_sweep_manual.remove(symbol);
             c.blocked_symbols.remove(symbol);
-            c.new_entries = false;
+            c.new_entries = PRODUCT;
             runner.zone_watches.clear();
-            runner.note =
-                "Position is flat and all orders are closed. Start to arm a new ladder.".into();
+            runner.note = if PRODUCT {
+                "Previous position and orders are clear. Waiting for a new liquidity line."
+            } else {
+                "Position is flat and all orders are closed. Start to arm a new ladder."
+            }
+            .into();
             Ok(None)
         }
     }
@@ -2283,6 +2366,7 @@ fn receive(
                             add_ons_checked_at: None,
                             flat_checked_at: None,
                             position_side: PositionSide::Both,
+                            verified_account_id: None,
                         }),
                         POSITIONS,
                     ));
@@ -2375,16 +2459,20 @@ fn receive(
                 io(super::UID, "GET", &[], true, now),
             )))
         }
-        Step::AccountUid(candidate) => {
+        Step::AccountUid(mut candidate) => {
             let raw = response(result)?;
-            let account = c
-                .engine
+            let account_id = super::account_id(&text(&raw["uid"])?);
+            if c.engine
                 .account
                 .as_ref()
-                .ok_or("Account binding is unavailable")?;
-            if super::account_id(&text(&raw["uid"])?) != account.account_id {
+                .is_some_and(|account| account.account_id != account_id)
+            {
                 return Err("The connected account differs from the authorized account".into());
             }
+            if !PRODUCT && c.engine.account.is_none() {
+                return Err("Account binding is unavailable".into());
+            }
+            candidate.verified_account_id = Some(account_id);
             Ok(Some((
                 Step::Balance(candidate),
                 io(super::BALANCE, "GET", &[], true, now),
@@ -2405,17 +2493,33 @@ fn receive(
         }
         Step::Leverage(candidate, available) => {
             let raw = response(result)?;
-            let mut account = c
-                .engine
-                .account
-                .clone()
-                .ok_or("Account limits unavailable")?;
             let leverage = |key| -> R<u32> {
                 let v = number(&raw[key])?;
                 if !(1.0..=10000.0).contains(&v) || v.fract() != 0.0 {
                     return Err("Invalid account leverage".into());
                 }
                 Ok(v as u32)
+            };
+            let mut account = match c.engine.account.clone() {
+                Some(account) => account,
+                None if PRODUCT => crate::AccountSnapshot {
+                    symbol: symbol.into(),
+                    endpoint: crate::ENVIRONMENT.into(),
+                    account_id: candidate
+                        .verified_account_id
+                        .clone()
+                        .ok_or("Account identity was not verified")?,
+                    account_label: "BingX Futures".into(),
+                    available_margin: available,
+                    long_leverage: leverage("longLeverage")?,
+                    short_leverage: leverage("shortLeverage")?,
+                    price_precision: 0,
+                    quantity_precision: 0,
+                    min_quantity: 0.0,
+                    min_notional: 0.0,
+                    observed_at_ms: now,
+                },
+                None => return Err("Account limits unavailable".into()),
             };
             account.available_margin = available;
             account.long_leverage = leverage("longLeverage")?;
@@ -2530,10 +2634,17 @@ fn receive(
                 let single = plan.orders.len() == 1;
                 runner.stage_one = Some(plan);
                 c.engine.account = sizing.account;
+                #[cfg(feature = "jack-product")]
+                runner.review.track_entry_sweep(
+                    &c.engine.settings.zone_timeframe,
+                    runner.stage_one.as_ref().unwrap().zone.clone(),
+                    new_quote.at,
+                )?;
                 #[cfg(feature = "live-first-sweep-v2-entry-only")]
                 if c.engine.settings.entry_mode == EntryMode::Hybrid {
                     runner.last_quote = Some(new_quote);
-                    runner.note = "Sending the first hybrid post-only limit.".into();
+                    runner.note =
+                        "Submitting the first passive limit at the liquidity line.".into();
                     return stage_one_send(runner, c, symbol, 0, now).map(Some);
                 }
                 runner.note = if single {
@@ -2748,6 +2859,7 @@ fn receive(
                         add_ons_checked_at: Some(position_checked_at),
                         flat_checked_at: None,
                         position_side: plan.position_side,
+                        verified_account_id: None,
                     }),
                     OPEN,
                 ));
@@ -3354,6 +3466,9 @@ fn receive(
 }
 
 pub(super) fn handles(action: &str, c: &Checkpoint) -> bool {
+    if PRODUCT {
+        return matches!(action, "open" | START | CYCLE | RESULT);
+    }
     action == START
         || action.starts_with(START_SWITCH_PREFIX)
         || (c.first_sweep.is_some()
@@ -3372,16 +3487,21 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     let action = input.action.as_str();
     let switching = action.starts_with(START_SWITCH_PREFIX);
     let now = input.observed_at_ms;
+    if PRODUCT && action == "open" && c.first_sweep.is_none() {
+        let mut runner = Runner::new(&c, None)?;
+        runner.note = "Choose an instrument, timeframe and margin, then Start Jack.".into();
+        c.first_sweep = Some(runner);
+    }
     if action == START || switching {
         if execution["preparing_start"] != true {
-            return Err("Owner-authorized Start for First Sweep is required".into());
+            return Err("Owner-authorized Start is required".into());
         }
-        let account = c
-            .engine
-            .account
-            .as_ref()
-            .ok_or("Connect the Futures account first")?;
-        if action == START
+        let account = c.engine.account.as_ref();
+        if !PRODUCT && account.is_none() {
+            return Err("Connect the Futures account first".into());
+        }
+        if !PRODUCT
+            && action == START
             && c.first_sweep
                 .as_ref()
                 .is_some_and(Runner::has_open_authority)
@@ -3398,7 +3518,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 .and_then(|runner| runner.next_assignment.as_ref())
                 .filter(|target| {
                     target.settings.symbol == target.account.symbol
-                        && target.account.account_id == account.account_id
+                        && account.is_some_and(|id| target.account.account_id == id.account_id)
                 })
                 .ok_or("Review the next assignment before restarting Jack")?;
             if ENTRY_ONLY {
@@ -3433,11 +3553,31 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         } else {
             None
         };
+        #[cfg(feature = "jack-product")]
+        {
+            let confirmed = input
+                .settings
+                .as_ref()
+                .and_then(Value::as_object)
+                .ok_or("Choose the assignment settings before Start")?;
+            if !ASSIGNMENT_FIELDS
+                .iter()
+                .filter(|&&key| key != "entry_mode")
+                .all(|&key| confirmed.contains_key(key))
+            {
+                return Err("Confirm the instrument, timeframe, margin and zone settings".into());
+            }
+            next.entry_mode = EntryMode::Hybrid;
+            if !next.symbol.ends_with("-USDT") {
+                return Err("Choose a BingX USDT perpetual contract".into());
+            }
+        }
         next.validate()?;
-        if action == START && c.blocked_symbols.contains(&next.symbol) {
+        if !PRODUCT && action == START && c.blocked_symbols.contains(&next.symbol) {
             return Err("Check manual close before starting this contract".into());
         }
-        let review = (previous_settings.symbol == next.symbol
+        let review = (!PRODUCT
+            && previous_settings.symbol == next.symbol
             && previous_settings.margin == next.margin
             && previous_settings.detection_length == next.detection_length)
             .then(|| {
@@ -3451,6 +3591,13 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             std::mem::take(&mut previous.entry_journal)
         });
         c.retire_assignment()?;
+        if PRODUCT
+            && c.manual_orders
+                .iter()
+                .any(|order| order.symbol == next.symbol && order.delivery_unknown)
+        {
+            return Err(format!("An older {} order has unknown delivery. Verify it at BingX or choose another instrument.", next.symbol));
+        }
         if let Some(account) = target_account {
             c.engine = crate::State::new(next);
             c.engine.account = Some(account);
@@ -3472,7 +3619,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 .enable_ladder_frame(&c.engine.settings.zone_timeframe);
         }
         c.first_sweep = Some(runner);
-        c.new_entries = !c.blocked_symbols.contains(&c.engine.settings.symbol);
+        c.new_entries = PRODUCT || !c.blocked_symbols.contains(&c.engine.settings.symbol);
     }
     let mut runner = c
         .first_sweep
@@ -3612,6 +3759,16 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 })
             {
                 None
+            } else if PRODUCT && c.blocked_symbols.contains(&c.engine.settings.symbol) {
+                if c.first_sweep_manual.contains_key(&c.engine.settings.symbol) {
+                    Some((
+                        Step::VerifyManual(now, ManualCheck::Account),
+                        io(super::UID, "GET", &[], true, now),
+                    ))
+                } else {
+                    runner.note = "Manual check: exact evidence for the earlier assignment is unavailable. Select another instrument.".into();
+                    None
+                }
             } else if runner.managed.is_some() {
                 Some((
                     Step::ManagedBook,
@@ -3734,7 +3891,11 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             if if settling_switch {
                 !can_prepare
             } else if checking_manual {
-                execution["enabled"] != true
+                if PRODUCT {
+                    !active
+                } else {
+                    execution["enabled"] != true
+                }
             } else {
                 !active
             } {
@@ -3774,6 +3935,11 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                         crate::paper::quote_observed_at(&raw, &c.engine.settings.symbol)
                     })
                     .filter(|&at| (at..=at + 15_000).contains(&now)),
+                #[cfg(feature = "jack-product")]
+                Step::HybridBook => book_quote(result, &c.engine.settings.symbol)
+                    .ok()
+                    .filter(|quote| quote.validate(now).is_ok())
+                    .map(|quote| quote.at),
                 _ => context.managed_book_at,
             };
             let preflight_stage = context.step.entry_preflight_stage();
@@ -3817,6 +3983,16 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             && !(request["method"] == "POST" && matches!(step, Step::StageOnePosted(_)))
     }) {
         return Err("Entry Only permits only new entry orders".into());
+    }
+    if PRODUCT
+        && request.as_ref().is_some_and(|(step, request)| {
+            request["method"] == "POST"
+                && !matches!(step, Step::StageOnePosted(index)
+            if runner.stage_one.as_ref().is_some_and(|plan| plan.hybrid.is_some()
+                && plan.orders.get(*index).is_some_and(|order| order.kind == "LIMIT")))
+        })
+    {
+        return Err("Jack only submits passive LIMIT orders".into());
     }
     #[cfg(feature = "live-first-sweep-v2-entry-only")]
     if request.as_ref().is_some_and(|(step, request)| {
@@ -3870,7 +4046,9 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         .zip(runner.generation.as_deref())
         .is_some_and(|(current, previous)| current != previous);
     let manual_management = c.blocked_symbols.contains(symbol)
-        || (action == "open" && previous_runner && runner.has_open_authority());
+        || (action == "open"
+            && (previous_runner || PRODUCT && !active)
+            && runner.has_open_authority());
     let mut view = runner.status(
         &c.engine.settings,
         active,
@@ -3882,7 +4060,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         c.new_entries,
         now,
     );
-    if can_prepare {
+    if can_prepare && !PRODUCT {
         runner.assignment_controls(&mut view, &c.engine.settings);
     }
     if !c.first_sweep_manual.is_empty()
@@ -3979,6 +4157,9 @@ fn bind_generation(c: &mut Checkpoint, runner: &mut Runner, generation: &str) ->
         return Ok(false);
     }
     runner.entry_journal.end_assignment();
+    if PRODUCT {
+        c.new_entries = false;
+    }
     remember_manual_handoff(c, runner);
     if runner.has_open_authority() {
         runner.note = MANUAL_MANAGEMENT.into();
@@ -4068,6 +4249,7 @@ mod status_tests {
             .contains("does not match the confirmed quantity"));
     }
 
+    #[cfg(not(feature = "jack-product"))]
     #[test]
     fn assignment_shows_and_applies_zone_settings_and_entry_budget() {
         let current = Settings::default();
