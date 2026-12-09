@@ -122,6 +122,7 @@ function test(name, fn) { fn(); console.log('PASS', name); }
 
 require('./link-line-contact.cjs')({session, venueCode, test});
 require('./hybrid-volume.cjs')({session, venueCode, orders, types, test, hybrid});
+require('./theta-passive.cjs').tests({session, hybrid, test});
 
 // Dec 8, 2026 in Moscow. The confirmed line and far boundary come from the
 // VPS checkpoint. Fill IDs identify public BingX executions. The mock uses a

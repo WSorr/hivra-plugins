@@ -13,6 +13,8 @@ Status: agreed product behavior; implementation and isolated acceptance pending.
 
 ### Hybrid entry candidate
 
+For Entry Only resting orders, rank zones after checking that the contract's price grid can express the intended entry inside each zone. Never widen a zone or submit across the line just to get a fill. A slow preflight can still place the passive order if the flat-position check is recent, the confirmed zone snapshot is usable, and a fresh final book still allows the intended resting price. First Sweep MARKET keeps its crossing deadline.
+
 - Place one post-only order at the first valid price tick inside the nearest eligible zone on the selected timeframe while the quote is outside or on its line. Use up to one third of the original notional cap unless the exchange minimum requires more. Freeze the zone when the order is submitted.
 - Measure the deepest fresh bid (SELL) or ask (BUY) after the first observed crossing. Freeze on the first observed return outside the line and clip the profiled price range to the far boundary. Wait for the contiguous selected-timeframe candles from the crossing through the return to close.
 - Divide the frozen line-to-far range into five equal bands, numbered from the line on both sides. Estimate each band's OHLCV volume from candle overlap within the observed depth. Order 2 uses the higher-volume band of 2–3 and order 3 uses the higher-volume band of 4–5. Break numerical ties nearer the line. Use the eligible tick closest to the fixed band midpoint within the band and observed range. Skip a pair with zero volume or no eligible tick. A flat or empty profile, missing volume, or an interrupted observation leaves the first limit on its own.

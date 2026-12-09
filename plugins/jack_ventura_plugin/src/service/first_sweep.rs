@@ -8,6 +8,7 @@ use serde_json::json;
 pub(super) mod hybrid;
 
 const MAX_QUOTE_GAP_MS: i64 = 15_000;
+pub(super) const ENTRY_ACCOUNT_MAX_AGE_MS: i64 = 60_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -147,6 +148,30 @@ fn round_entry_price(price: f64, buy: bool, precision: u32) -> f64 {
     }
 }
 
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
+pub(super) fn passive_price(
+    zone: &EntryZone,
+    mode: crate::EntryMode,
+    precision: u32,
+) -> Option<f64> {
+    let price = match mode {
+        crate::EntryMode::Hybrid => hybrid::initial_price(zone, precision),
+        crate::EntryMode::OneLimit => round_entry_price(
+            zone.line + (zone.far - zone.line) / 2.0,
+            zone.buy,
+            precision,
+        ),
+        crate::EntryMode::FirstSweep => return None,
+    };
+    let fits = if zone.buy {
+        zone.far <= price && price < zone.line
+    } else {
+        zone.line < price && price <= zone.far
+    };
+    (price > 0.0 && fits && (mode != crate::EntryMode::Hybrid || price != zone.far))
+        .then_some(price)
+}
+
 #[cfg(any(
     test,
     feature = "live-first-sweep-mock",
@@ -188,7 +213,7 @@ fn entry_only_cap(state: &State, buy: bool, now: i64) -> R<f64> {
     let account = state.account.as_ref().ok_or("Account limits unavailable")?;
     account.validate()?;
     if account.symbol != state.settings.symbol
-        || !(now.saturating_sub(60_000)..=now).contains(&account.observed_at_ms)
+        || !(now.saturating_sub(ENTRY_ACCOUNT_MAX_AGE_MS)..=now).contains(&account.observed_at_ms)
     {
         return Err("Fresh account limits for this contract are required".into());
     }
@@ -374,20 +399,17 @@ impl StageOnePlan {
             .transpose()?;
         let (legs, stop_reference) = if single {
             let account = state.account.as_ref().ok_or("Account limits unavailable")?;
-            let midpoint = zone.line + (zone.far - zone.line) / 2.0;
-            let price = round_entry_price(midpoint, zone.buy, account.price_precision);
             #[cfg(feature = "live-first-sweep-v2-entry-only")]
-            let price = if hybrid.is_some() {
-                hybrid::initial_price(&zone, account.price_precision)
-            } else {
-                price
-            };
-            #[cfg(feature = "live-first-sweep-v2-entry-only")]
-            if hybrid.is_some() && price == zone.far {
-                return Err("No passive price tick is strictly inside this zone".into());
-            }
-            if !quote.can_rest(&zone, state.settings.entry_mode)
-                || price <= 0.0
+            let price = passive_price(&zone, state.settings.entry_mode, account.price_precision)
+                .ok_or("No passive limit price fits this zone and the exchange tick")?;
+            #[cfg(not(feature = "live-first-sweep-v2-entry-only"))]
+            let price = round_entry_price(
+                zone.line + (zone.far - zone.line) / 2.0,
+                zone.buy,
+                account.price_precision,
+            );
+            #[cfg(not(feature = "live-first-sweep-v2-entry-only"))]
+            if price <= 0.0
                 || if zone.buy {
                     !(zone.far <= price && price < zone.line)
                 } else {
@@ -395,6 +417,9 @@ impl StageOnePlan {
                 }
             {
                 return Err("No passive limit price fits this zone and the exchange tick".into());
+            }
+            if !quote.can_rest(&zone, state.settings.entry_mode) {
+                return Err("The quote left the entry side during preflight".into());
             }
             let cap = entry_cap.unwrap();
             #[cfg(feature = "live-first-sweep-v2-entry-only")]
