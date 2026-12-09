@@ -2774,6 +2774,14 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
         } else {
             input.action.as_str()
         };
+        #[cfg(feature = "jack-product")]
+        if !matches!(
+            action,
+            "instruments" | "instruments_capabilities" | "instruments_result" | "zone_timeframes"
+        ) && !first_sweep_runner::handles(action, &Checkpoint::default())
+        {
+            return Err("Jack has one passive entry workflow. Open Jack and use Start.".into());
+        }
         if matches!(
             action,
             "timeframes"
@@ -3147,7 +3155,7 @@ pub(super) fn evaluate_json(raw: &[u8]) -> Vec<u8> {
     serde_json::to_vec(&out).unwrap_or_default()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "jack-product")))]
 mod tests {
     use super::*;
     fn e(c: &Checkpoint) -> Value {

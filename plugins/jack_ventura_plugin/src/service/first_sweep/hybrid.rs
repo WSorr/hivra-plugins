@@ -43,6 +43,8 @@ impl AddOn {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(in crate::service) enum HybridEntry {
+    #[cfg(feature = "jack-product")]
+    WaitingForClosedSweep,
     WaitingForCrossing {
         armed: bool,
     },
@@ -69,12 +71,18 @@ pub(in crate::service) enum HybridEntry {
         // Checkpoints from hybrid.1 have a different grid and no selection.
         #[serde(default)]
         selection: Option<AddOnSelection>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grade: Option<(f64, f64)>,
     },
     FirstLimitOnly(String),
 }
 
 impl HybridEntry {
     pub(in crate::service) fn needs_book(&self) -> bool {
+        #[cfg(feature = "jack-product")]
+        if matches!(self, Self::WaitingForClosedSweep) {
+            return true;
+        }
         matches!(
             self,
             Self::WaitingForCrossing { .. }
@@ -240,10 +248,70 @@ impl HybridEntry {
                     slots,
                     sized: false,
                 }),
+                grade: None,
             })
         });
         *self = profile.unwrap_or_else(Self::FirstLimitOnly);
         Ok(())
+    }
+
+    #[cfg(feature = "jack-product")]
+    pub(in crate::service) fn use_closed_sweep(
+        &mut self,
+        profile: crate::paper::ClosedSweep,
+        zone: &EntryZone,
+        first_price: f64,
+        precision: u32,
+    ) {
+        if !matches!(self, Self::WaitingForClosedSweep) {
+            return;
+        }
+        let (page, edge, rows, grade) = match profile {
+            crate::paper::ClosedSweep::Confirmed {
+                page,
+                edge,
+                rows,
+                relative_peak,
+                sweep_share,
+            } => (page, edge, rows, (relative_peak, sweep_share)),
+            crate::paper::ClosedSweep::Skipped(reason) => {
+                *self = Self::FirstLimitOnly(reason);
+                return;
+            }
+        };
+        let visited = (zone.line.min(edge), zone.line.max(edge));
+        let bands = price_bands(&EntryZone {
+            far: edge,
+            ..zone.clone()
+        });
+        let highest = rows.into_iter().fold(0.0, f64::max);
+        let lowest = rows.into_iter().fold(f64::INFINITY, f64::min);
+        let slots = if highest == 0.0 || tied_volume(highest, lowest) {
+            [AddOn::FlatProfile, AddOn::FlatProfile]
+        } else {
+            [1, 3].map(|start| {
+                pick_add_on(
+                    start,
+                    &rows,
+                    &bands,
+                    visited,
+                    zone.buy,
+                    first_price,
+                    precision,
+                )
+            })
+        };
+        *self = Self::Confirmed {
+            page,
+            edge,
+            observed_extreme: None,
+            rows,
+            selection: Some(AddOnSelection {
+                slots,
+                sized: false,
+            }),
+            grade: Some(grade),
+        };
     }
 
     pub(in crate::service) fn may_add(&self, has_planned_orders: bool) -> bool {
@@ -285,6 +353,10 @@ impl HybridEntry {
 
     pub(in crate::service) fn description(&self, zone: &EntryZone) -> String {
         match self {
+            #[cfg(feature = "jack-product")]
+            Self::WaitingForClosedSweep => {
+                "Waiting for a breach and a closed reclaim on the selected timeframe.".into()
+            }
             Self::WaitingForCrossing { .. } => {
                 "Waiting for a fresh crossing of the selected line.".into()
             }
@@ -315,9 +387,16 @@ impl HybridEntry {
                 observed_extreme,
                 rows,
                 selection,
+                grade,
             } => {
                 let depth = (zone.line - observed_extreme.unwrap_or(*edge)).abs();
                 let mut status = format!("Frozen sweep depth {depth:.8}. Estimated volume profile from {} closed {} candle(s).", page.limit, page.timeframe);
+                if let Some((peak, share)) = grade {
+                    status.push_str(&format!(
+                        " Peak {peak:.2}x; {:.0}% estimated inside.",
+                        share * 100.0
+                    ));
+                }
                 if let Some(selection) = selection {
                     status.push_str(&format!(
                         "\nBand volumes from line to far boundary {rows:.4?}."
@@ -341,6 +420,9 @@ impl HybridEntry {
 
 pub(super) fn initial_price(zone: &EntryZone, precision: u32) -> f64 {
     let rounded = round_entry_price(zone.line, zone.buy, precision);
+    if cfg!(feature = "jack-product") {
+        return rounded;
+    }
     if if zone.buy {
         rounded < zone.line
     } else {

@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+#[cfg(feature = "jack-product")]
+mod closed_sweep;
+#[cfg(feature = "jack-product")]
+pub(super) use closed_sweep::ClosedSweep;
+
 const STRATEGY: &str = "pine-v6-rev46";
 const SEED_BARS: i64 = 720;
 // Match the history available on a Basic TradingView intraday chart. The
@@ -428,6 +433,9 @@ struct ReviewFrame {
     buyside: Vec<Zone>,
     sellside: Vec<Zone>,
     interrupted: bool,
+    #[cfg(feature = "jack-product")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_sweep: Option<closed_sweep::EntrySweep>,
 }
 
 impl ReviewFrame {
@@ -481,7 +489,13 @@ impl ReviewFrame {
         );
         let is_signal_frame = settings_hash.is_some() && timeframe == config.signal_timeframe;
         self.bars.push(bar);
-        let capacity = if is_signal_frame { VOLUME_WINDOW } else { 1 };
+        let capacity = if is_signal_frame
+            || (cfg!(feature = "jack-product") && timeframe == config.signal_timeframe)
+        {
+            VOLUME_WINDOW
+        } else {
+            1
+        };
         if self.bars.len() > capacity {
             self.bars.remove(0);
         }
@@ -489,6 +503,10 @@ impl ReviewFrame {
             return Vec::new();
         };
         let candle = &self.bars.last().unwrap().0;
+        #[cfg(feature = "jack-product")]
+        if let Some(tracked) = &mut self.entry_sweep {
+            tracked.advance(&self.bars, config, atr, span);
+        }
         let mut signals = Vec::with_capacity(2);
         for (direction, sweep_atr, zones) in [
             (1.0, config.buyside_sweep_atr, &mut self.buyside),
@@ -519,14 +537,7 @@ impl ReviewFrame {
                     if !sweep.active {
                         continue;
                     }
-                    if candle.3 > geometry.line - range && candle.2 < geometry.line + range {
-                        sweep.drawn_extreme =
-                            direction * (direction * sweep.drawn_extreme).max(direction * extreme);
-                        sweep.actual_extreme =
-                            direction * (direction * sweep.actual_extreme).max(direction * extreme);
-                    } else {
-                        sweep.active = false;
-                    }
+                    sweep.extend(candle, geometry.line, range, direction);
                 } else if zone.sweep.is_none() && direction * (extreme - far) > 0.0 {
                     sweep_start(zone, candle.0, extreme, range, direction);
                 }
@@ -632,16 +643,40 @@ fn opposite_target(
         })
 }
 
+impl Sweep {
+    fn new(zone: Geometry, time: i64, extreme: f64, range: f64, direction: f64) -> Self {
+        let delta = direction * (extreme - zone.line);
+        Self {
+            breach_open_ms: time,
+            drawn_extreme: zone.line + direction * delta.min(range),
+            actual_extreme: extreme,
+            zone,
+            active: true,
+            fired: false,
+        }
+    }
+
+    fn extend(&mut self, candle: &Candle, line: f64, range: f64, direction: f64) {
+        if candle.3 > line - range && candle.2 < line + range {
+            let extreme = if direction > 0.0 { candle.2 } else { candle.3 };
+            self.drawn_extreme =
+                direction * (direction * self.drawn_extreme).max(direction * extreme);
+            self.actual_extreme =
+                direction * (direction * self.actual_extreme).max(direction * extreme);
+        } else {
+            self.active = false;
+        }
+    }
+}
+
 fn sweep_start(zone: &mut Zone, time: i64, extreme: f64, range: f64, direction: f64) {
-    let delta = direction * (extreme - zone.geometry.line);
-    zone.sweep = Some(ZoneSweep::Review(Sweep {
-        breach_open_ms: time,
-        zone: zone.geometry.clone(),
-        drawn_extreme: zone.geometry.line + direction * delta.min(range),
-        actual_extreme: extreme,
-        active: true,
-        fired: false,
-    }));
+    zone.sweep = Some(ZoneSweep::Review(Sweep::new(
+        zone.geometry.clone(),
+        time,
+        extreme,
+        range,
+        direction,
+    )));
 }
 
 fn sweep_volume(bars: &[Bar], sweep: &Sweep, multiplier: f64) -> Option<Volume> {
@@ -969,6 +1004,9 @@ impl Review {
         all(feature = "paper-workspace", target_arch = "wasm32")
     ))]
     pub(crate) fn compact_ladder_observations(&mut self) {
+        if cfg!(feature = "jack-product") {
+            return;
+        }
         // The ladder reads the last candle and zone geometry. Signal volume
         // windows are unused, and the swing and ATR state live separately.
         if let Some(frame) = self.frames.get_mut(&self.config.signal_timeframe) {
@@ -1002,8 +1040,12 @@ impl Review {
             signal_timeframe: settings.zone_timeframe.clone(),
             detection_length: settings.detection_length,
             margin: settings.margin,
-            historical: true,
-            visible_levels: 50,
+            historical: !cfg!(feature = "jack-product"),
+            visible_levels: if cfg!(feature = "jack-product") {
+                3
+            } else {
+                50
+            },
             ..Configuration::default()
         };
         Ok(Self {
@@ -1235,8 +1277,11 @@ impl Review {
             && self.frames.get(timeframe).is_some_and(|frame| {
                 let span = frame_span(timeframe).expect("validated timeframe");
                 frame.calculation.last_open.is_some_and(|open| {
-                    open >= expected_open(clock_ms, span) - span
-                        && open <= expected_open(clock_ms, span)
+                    open >= if cfg!(feature = "jack-product") {
+                        expected_open(clock_ms.saturating_sub(15_000), span)
+                    } else {
+                        expected_open(clock_ms, span) - span
+                    } && open <= expected_open(clock_ms, span)
                 }) && !frame.interrupted
             })
     }
