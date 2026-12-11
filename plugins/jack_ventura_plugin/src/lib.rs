@@ -2978,7 +2978,9 @@ pub unsafe extern "C" fn hivra_evaluate_v1(ptr: u32, len: u32) -> u64 {
         return 0;
     }
     let input = std::slice::from_raw_parts(ptr as *const u8, len as usize);
-    #[cfg(feature = "paper-workspace")]
+    #[cfg(feature = "paper-early-depth")]
+    let bytes = service::paper_workspace::early_depth::evaluate(input);
+    #[cfg(all(feature = "paper-workspace", not(feature = "paper-early-depth")))]
     let bytes = service::paper_workspace::ladder::evaluate(input);
     #[cfg(not(feature = "paper-workspace"))]
     let bytes = evaluate_json(input);
