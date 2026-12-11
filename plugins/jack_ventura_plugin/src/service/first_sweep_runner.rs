@@ -12,6 +12,8 @@ use super::{
 use crate::paper::{
     CandlePage, Configuration, EntryZone, Review, LADDER_TARGET_FRAMES, VENUE_CLOCK_URL,
 };
+#[cfg(feature = "jack-product")]
+use crate::paper::early_depth::EntryProfile;
 use crate::{EntryMode, Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::to_raw_value, Value};
@@ -57,6 +59,8 @@ const RESULT: &str = if PRODUCT {
 const BATCH: &str = "/openApi/swap/v2/trade/batchOrders";
 const CONTEXT_RETRY_MS: i64 = 60_000;
 const MANUAL_CHECK_MS: i64 = 15_000;
+#[cfg(feature = "jack-product")]
+const PROFILE_PREFLIGHT_MS: i64 = 5_000;
 const ASSIGNMENT_FIELDS: [&str; 6] = [
     "symbol",
     "entry_mode",
@@ -97,6 +101,12 @@ pub(super) struct Runner {
     pending_id: Option<String>,
     #[serde(default)]
     history_read: Option<HistoryRead>,
+    #[cfg(feature = "jack-product")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_entry_profile: Option<PreEntryProfile>,
+    #[cfg(feature = "jack-product")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    add_on_preflight_quote: Option<Quote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     next_assignment: Option<AssignmentDraft>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +166,30 @@ struct Candidate {
     verified_account_id: Option<String>,
 }
 
+#[cfg(feature = "jack-product")]
+#[derive(Serialize, Deserialize)]
+struct PreEntryProfile {
+    zone: EntryZone,
+    result: R<EntryProfile>,
+}
+
+#[cfg(feature = "jack-product")]
+#[derive(Clone, Serialize, Deserialize)]
+struct ProfileRead {
+    candidate: Candidate,
+    profile: EntryProfile,
+    page: CandlePage,
+    started_at: i64,
+}
+
+#[cfg(feature = "jack-product")]
+impl ProfileRead {
+    fn request(self, symbol: &str, now: i64) -> (Step, Value) {
+        let request = candle_request(&self.page, symbol, now);
+        (Step::PreEntryProfile(self), request)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 enum HistoryRead {
     Listing(i64),
@@ -195,6 +229,8 @@ enum Step {
     ManagedBook,
     History(i64),
     CheckPosition(Candidate),
+    #[cfg(feature = "jack-product")]
+    PreEntryProfile(ProfileRead),
     CheckOrders(Candidate),
     CheckMode(Candidate),
     AccountUid(Candidate),
@@ -275,7 +311,7 @@ struct Pending {
 pub(super) fn schedule() -> Value {
     json!({"version":2,"action":CYCLE,"interval_seconds":5,"cadence":"fixed","access":access(true),
     "description":if PRODUCT {
-        "Jack places a passive limit at the liquidity line and up to two after a confirmed sweep volume profile. Working orders may still fill after Stop. Exits are manual."
+        "Jack rests one limit at the liquidity line. After it fully fills, Jack can place up to two passive limits from the profile frozen before entry. Working orders may still fill after Stop. Exits are manual."
     } else if MOCK || SANDBOX {
         "Jack uses the selected confirmed zone timeframe and submits orders to the offline exchange mock."
     } else if ENTRY_ONLY {
@@ -395,6 +431,10 @@ impl Runner {
             context_retry_at: BTreeMap::new(),
             pending_id: None,
             history_read: None,
+            #[cfg(feature = "jack-product")]
+            pre_entry_profile: None,
+            #[cfg(feature = "jack-product")]
+            add_on_preflight_quote: None,
             next_assignment: None,
             switch_request_id: None,
         })
@@ -461,8 +501,34 @@ impl Runner {
             self.consumed.clear();
             self.context_errors.clear();
             self.context_retry_at.clear();
+            #[cfg(feature = "jack-product")]
+            {
+                self.pre_entry_profile = None;
+                self.add_on_preflight_quote = None;
+            }
         }
         Ok(changed)
+    }
+
+    #[cfg(feature = "jack-product")]
+    fn pre_entry(&mut self, candidate: Candidate, settings: &Settings, now: i64) -> (Step, Value) {
+        if !self.pre_entry_profile.as_ref().is_some_and(|saved| saved.zone == candidate.zone) {
+            let frame = &settings.zone_timeframe;
+            if let Some((profile, page)) = EntryProfile::new(&candidate.zone, frame)
+                .and_then(|profile| {
+                    let page = profile.next_page(&candidate.zone, frame)?;
+                    Some((profile, page))
+                })
+            {
+                self.note = "Freezing add-on prices from closed candles before placing the first limit.".into();
+                return ProfileRead { candidate, profile, page, started_at: now }.request(&settings.symbol, now);
+            }
+            self.pre_entry_profile = Some(PreEntryProfile {
+                zone: candidate.zone.clone(),
+                result: Err("No bounded closed profile is available for this zone".into()),
+            });
+        }
+        (Step::CheckPosition(candidate), io(POSITIONS, "GET", &[("symbol", settings.symbol.clone())], true, now))
     }
 
     fn receive_history(&mut self, result: &Value, clock: i64, entry_frame: &str) -> R<()> {
@@ -1399,6 +1465,20 @@ fn entry_only_reconcile(runner: &Runner, symbol: &str, now: i64) -> R<(Step, Val
 }
 
 #[cfg(feature = "live-first-sweep-v2-entry-only")]
+fn add_on_candidate(plan: &StageOnePlan, quote: Quote, position_checked_at: i64) -> Candidate {
+    Candidate {
+        zone: plan.zone.clone(),
+        target: None,
+        quote,
+        outside: None,
+        add_ons_checked_at: Some(position_checked_at),
+        flat_checked_at: None,
+        position_side: plan.position_side,
+        verified_account_id: None,
+    }
+}
+
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
 fn entry_only_position(
     runner: &mut Runner,
     c: &Checkpoint,
@@ -1431,17 +1511,20 @@ fn entry_only_position(
             return Ok(None);
         }
         #[cfg(feature = "jack-product")]
-        if let (Some(hybrid), Some(profile), Some(account)) = (
-            plan.hybrid.as_mut(),
-            runner.review.entry_sweep(&c.engine.settings.zone_timeframe),
-            c.engine.account.as_ref(),
-        ) {
-            hybrid.use_closed_sweep(
-                profile,
-                &plan.zone,
-                plan.orders[0].leg.price,
-                account.price_precision,
-            );
+        {
+            let first = &plan.orders[0].leg;
+            if !first.terminal_confirmed || first.status != Status::Filled {
+                if first.terminal_confirmed {
+                    skip_hybrid_add_ons(plan, "The first limit ended without a full fill");
+                } else {
+                    runner.note = "First limit partially filled · add-ons wait for its full fill.".into();
+                }
+                return Ok(None);
+            }
+            if !matches!(plan.hybrid, Some(HybridEntry::FrozenDepth { .. })) {
+                skip_hybrid_add_ons(plan, "This first limit has no pre-entry volume profile");
+                return Ok(None);
+            }
         }
         let volume_page = runner
             .last_quote
@@ -1466,6 +1549,18 @@ fn entry_only_position(
                 .iter()
                 .any(|order| order.leg.status == Status::DeliveryUnknown)
         {
+            #[cfg(feature = "jack-product")]
+            {
+                if let Some(quote) = runner.add_on_preflight_quote.take().filter(|q| q.validate(now).is_ok()) {
+                    return entry_only_add_on(runner, c, symbol, quote, now, None, now);
+                }
+                let quote = runner.last_quote.ok_or("Missing first-limit quote")?;
+                return Ok(Some((
+                    Step::CheckOrders(add_on_candidate(plan, quote, now)),
+                    open_orders_request(symbol, now),
+                )));
+            }
+            #[cfg(not(feature = "jack-product"))]
             return Ok(Some((
                 Step::EntryOnlyAddQuote(now),
                 io(ENTRY_BOOK, "GET", &[("symbol", symbol.into())], false, now),
@@ -1553,6 +1648,12 @@ fn entry_only_add_on(
     if !plan.position_confirmed || plan.orders[0].leg.filled <= 0.0 {
         return Err("A confirmed entry fill and position are required before add-ons".into());
     }
+    #[cfg(feature = "jack-product")]
+    if plan.orders[0].leg.status != Status::Filled || !plan.orders[0].leg.terminal_confirmed
+        || !matches!(plan.hybrid, Some(HybridEntry::FrozenDepth { .. }))
+    {
+        return Err("Add-ons require the exact full first fill and a frozen entry profile".into());
+    }
     let account = c
         .engine
         .account
@@ -1606,6 +1707,11 @@ fn entry_only_add_on(
         }
         available = available.min(current.available_margin * f64::from(leverage));
         plan.plan_hybrid_add_ons(current, available);
+        #[cfg(feature = "jack-product")]
+        {
+            // Share the checked budget and quote with the sibling only in this cycle.
+            runner.add_on_preflight_quote = Some(quote);
+        }
     }
     let account = refreshed.unwrap_or(account);
     let initial_price = plan.orders[0].leg.price;
@@ -2358,8 +2464,7 @@ fn receive(
                 if target.is_none() && !(ENTRY_ONLY || (STAGED_ENTRY && outside.is_some())) {
                     runner.note = "Blocked · no eligible target in the ready 15m, 30m, 1H, 4H or 1D snapshots.".into();
                 } else {
-                    return Ok(read(
-                        Step::CheckPosition(Candidate {
+                    let candidate = Candidate {
                             zone,
                             target,
                             quote,
@@ -2368,9 +2473,11 @@ fn receive(
                             flat_checked_at: None,
                             position_side: PositionSide::Both,
                             verified_account_id: None,
-                        }),
-                        POSITIONS,
-                    ));
+                    };
+                    #[cfg(feature = "jack-product")]
+                    return Ok(Some(runner.pre_entry(candidate, &c.engine.settings, now)));
+                    #[cfg(not(feature = "jack-product"))]
+                    return Ok(read(Step::CheckPosition(candidate), POSITIONS));
                 }
             }
             // The host schedules or polls this request without awaiting the
@@ -2393,6 +2500,32 @@ fn receive(
             // One completed page frees the slot. Start the next read now and
             // yield again so the next quote never waits for candle transport.
             runner.history(clock, &c.engine.settings, now)
+        }
+        #[cfg(feature = "jack-product")]
+        Step::PreEntryProfile(mut profile_read) => {
+            if !c.new_entries || c.blocked_symbols.contains(symbol) {
+                return Ok(None);
+            }
+            let candidate = &profile_read.candidate;
+            let timeframe = &c.engine.settings.zone_timeframe;
+            let report = if !(profile_read.started_at..=profile_read.started_at.saturating_add(PROFILE_PREFLIGHT_MS)).contains(&now) {
+                Err("Pre-entry volume read exceeded its time budget".into())
+            } else {
+                service_response(result).and_then(|raw| {
+                    profile_read.profile.ingest(&candidate.zone, timeframe, &profile_read.page, &raw)
+                }).map_err(|reason| format!("Pre-entry volume unavailable: {reason}"))
+            };
+            if report.is_ok() {
+                if let Some(page) = profile_read.profile.next_page(&candidate.zone, timeframe) {
+                    profile_read.page = page;
+                    return Ok(Some(profile_read.request(symbol, now)));
+                }
+            }
+            runner.pre_entry_profile = Some(PreEntryProfile {
+                zone: candidate.zone.clone(),
+                result: report.map(|()| profile_read.profile),
+            });
+            Ok(read(Step::CheckPosition(profile_read.candidate), POSITIONS))
         }
         Step::CheckPosition(mut candidate) => {
             let positions = scoped_positions(&response(result)?, symbol, None)?;
@@ -2539,7 +2672,12 @@ fn receive(
         }
         Step::EntryContract(candidate, mut account) => {
             let raw = service_response(result)?;
-            if runner.refresh_listing(&raw, candidate.quote.at)? {
+            let clock = if PRODUCT && candidate.add_ons_checked_at.is_some() {
+                now
+            } else {
+                candidate.quote.at
+            };
+            if runner.refresh_listing(&raw, clock)? {
                 #[cfg(feature = "live-first-sweep-v2-entry-only")]
                 if let Some(plan) = runner.stage_one.as_mut() {
                     skip_hybrid_add_ons(plan, "The contract listing changed after the first limit");
@@ -2576,10 +2714,15 @@ fn receive(
                 }) {
                     return Err("Passive entry requires a fresh flat-position check".into());
                 }
-            } else if !(candidate.quote.at..=candidate.quote.at.saturating_add(15_000))
-                .contains(&now)
-            {
-                return Err("Preflight outlived the observed crossing".into());
+            } else {
+                let checked_at = if PRODUCT {
+                    candidate.add_ons_checked_at.unwrap_or(candidate.quote.at)
+                } else {
+                    candidate.quote.at
+                };
+                if !(checked_at..=checked_at.saturating_add(15_000)).contains(&now) {
+                    return Err("The entry evidence expired during preflight".into());
+                }
             }
             let new_quote = book_quote(result, symbol)?;
             new_quote.validate(now)?;
@@ -2632,15 +2775,17 @@ fn receive(
                 )?;
                 plan.crossing = candidate.outside.map(|outside| (outside, candidate.quote));
                 plan.position_side = candidate.position_side;
+                #[cfg(feature = "jack-product")]
+                if let Some(saved) = runner.pre_entry_profile.as_ref().filter(|saved| saved.zone == plan.zone) {
+                    plan.hybrid = Some(match &saved.result {
+                        Ok(profile) => HybridEntry::frozen_depth(profile, &plan.zone, plan.orders[0].leg.price,
+                            sizing.account.as_ref().expect("preflight account").price_precision),
+                        Err(reason) => HybridEntry::FirstLimitOnly(reason.clone()),
+                    });
+                }
                 let single = plan.orders.len() == 1;
                 runner.stage_one = Some(plan);
                 c.engine.account = sizing.account;
-                #[cfg(feature = "jack-product")]
-                runner.review.track_entry_sweep(
-                    &c.engine.settings.zone_timeframe,
-                    runner.stage_one.as_ref().unwrap().zone.clone(),
-                    new_quote.at,
-                )?;
                 #[cfg(feature = "live-first-sweep-v2-entry-only")]
                 if c.engine.settings.entry_mode == EntryMode::Hybrid {
                     runner.last_quote = Some(new_quote);
@@ -2851,19 +2996,7 @@ fn receive(
                 .as_ref()
                 .filter(|plan| plan.hybrid.is_some())
             {
-                return Ok(read(
-                    Step::CheckOrders(Candidate {
-                        zone: plan.zone.clone(),
-                        target: None,
-                        quote,
-                        outside: None,
-                        add_ons_checked_at: Some(position_checked_at),
-                        flat_checked_at: None,
-                        position_side: plan.position_side,
-                        verified_account_id: None,
-                    }),
-                    OPEN,
-                ));
+                return Ok(read(Step::CheckOrders(add_on_candidate(plan, quote, position_checked_at)), OPEN));
             }
             runner.entry_journal.observe(c.assignment_revision, quote);
             entry_only_add_on(runner, c, symbol, quote, position_checked_at, None, now)
@@ -3741,6 +3874,8 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             None
         }
         CYCLE => {
+            #[cfg(feature = "jack-product")]
+            { runner.add_on_preflight_quote = None; }
             if runner.pending_id.is_some() {
                 runner
                     .entry_journal
@@ -3805,7 +3940,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                     #[cfg(feature = "live-first-sweep-v2-entry-only")]
                     {
                         let symbol = &c.engine.settings.symbol;
-                        if c.new_entries
+                        if !PRODUCT && c.new_entries
                             && plan.hybrid.as_ref().is_some_and(HybridEntry::needs_book)
                         {
                             Some((
@@ -3938,11 +4073,6 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                         crate::paper::quote_observed_at(&raw, &c.engine.settings.symbol)
                     })
                     .filter(|&at| (at..=at + 15_000).contains(&now)),
-                #[cfg(feature = "jack-product")]
-                Step::HybridBook => book_quote(result, &c.engine.settings.symbol)
-                    .ok()
-                    .filter(|quote| quote.validate(now).is_ok())
-                    .map(|quote| quote.at),
                 _ => context.managed_book_at,
             };
             let preflight_stage = context.step.entry_preflight_stage();
@@ -4175,6 +4305,11 @@ fn bind_generation(c: &mut Checkpoint, runner: &mut Runner, generation: &str) ->
     runner.zone_watches.clear();
     runner.last_quote = None;
     runner.history_read = None;
+    #[cfg(feature = "jack-product")]
+    {
+        runner.pre_entry_profile = None;
+        runner.add_on_preflight_quote = None;
+    }
     runner.next_assignment = None;
     runner.switch_request_id = None;
     c.assignment_revision = c

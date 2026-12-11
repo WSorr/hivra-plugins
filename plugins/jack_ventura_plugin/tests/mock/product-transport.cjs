@@ -3,7 +3,7 @@
 (async () => {
   const assert = require('node:assert/strict');
   const readline = require('node:readline');
-  const {ProductVenue,ANCHOR,STEP} = require('./product.cjs');
+  const {ProductVenue} = require('./product.cjs');
   const venue = new ProductVenue(true,true);
 
   for await (const line of readline.createInterface({input:process.stdin})) {
@@ -12,20 +12,15 @@
       let value;
       switch (input.op) {
         case 'status':
-          value = {now:venue.now,orders:[...venue.orders.values()],sent:venue.sent,quantity:venue.openQuantity};
+          value = {now:venue.now,orders:[...venue.orders.values()],sent:venue.sent,quantity:venue.openQuantity,
+            historyReads:venue.calls.filter(call=>call.path.endsWith('/quote/klines')).length};
           break;
         case 'advance':
           venue.now += 5000;
           value = venue.now;
           break;
-        case 'breach':
-          venue.moveBook(0.05895,0.05897);
-          venue.now = ANCHOR + STEP + 20_000;
-          value = venue.now;
-          break;
-        case 'reclaim':
-          venue.moveBook(0.06029,0.06031);
-          venue.now = ANCHOR + 2 * STEP + 20_000;
+        case 'fill-first':
+          venue.moveBook(0.05988,0.05990);
           value = venue.now;
           break;
         case 'request': {

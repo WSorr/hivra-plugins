@@ -7,10 +7,17 @@ const PROFILE_PAGE_BARS: i64 = 120;
 const TIE_TOLERANCE: f64 = 1e-9;
 type Rows = [f64; VOLUME_PROFILE_ROWS];
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct EntryProfile {
     next_open: i64,
     rows: Rows,
+}
+
+pub(crate) enum BandLimit {
+    NoVolume,
+    Flat,
+    NoTick(usize),
+    Limit { band: usize, price: f64 },
 }
 
 impl EntryProfile {
@@ -63,16 +70,23 @@ impl EntryProfile {
         Ok(())
     }
 
-    pub(crate) fn levels(&self, zone: &EntryZone, first: f64, price_dp: u32) -> [Option<f64>; 2] {
+    #[cfg(feature = "jack-product")]
+    pub(crate) fn rows(&self) -> Rows {
+        self.rows
+    }
+
+    pub(crate) fn selection(&self, zone: &EntryZone, first: f64, price_dp: u32) -> [BandLimit; 2] {
         if self.next_open != zone.known_ms {
-            return [None; 2];
+            return [BandLimit::NoVolume, BandLimit::NoVolume];
         }
         let ranges = bands(zone);
         let scale = 10_f64.powi(price_dp as i32);
         let min = self.rows.into_iter().fold(f64::INFINITY, f64::min);
         let max = self.rows.into_iter().fold(0.0, f64::max);
-        if max - min <= max * TIE_TOLERANCE {
-            return [None; 2];
+        if max <= 0.0 {
+            return [BandLimit::NoVolume, BandLimit::NoVolume];
+        } else if max - min <= max * TIE_TOLERANCE {
+            return [BandLimit::Flat, BandLimit::Flat];
         }
         [1, 3].map(|i| {
             let j = i + 1;
@@ -82,21 +96,36 @@ impl EntryProfile {
                 i
             };
             if self.rows[r] <= 0.0 {
-                return None;
+                return BandLimit::NoVolume;
             }
             let (low, high) = ranges[r];
             let midpoint = (low + high) / 2.0;
             let ticks = midpoint * scale;
             let (down, up) = (ticks.floor(), ticks.ceil());
-            (if zone.buy { [down, up] } else { [up, down] })
+            let price = (if zone.buy { [down, up] } else { [up, down] })
                 .map(|tick| tick / scale)
                 .into_iter()
                 .filter(|&p| low < p && p < high && if zone.buy { p < first } else { p > first })
-                .min_by(|a, b| (a - midpoint).abs().total_cmp(&(b - midpoint).abs()))
+                .min_by(|a, b| (a - midpoint).abs().total_cmp(&(b - midpoint).abs()));
+            let band = r + 1;
+            price.map_or(BandLimit::NoTick(band), |price| BandLimit::Limit {
+                band,
+                price,
+            })
         })
+    }
+
+    #[cfg(any(test, feature = "paper-early-depth"))]
+    pub(crate) fn levels(&self, zone: &EntryZone, first: f64, price_dp: u32) -> [Option<f64>; 2] {
+        self.selection(zone, first, price_dp)
+            .map(|limit| match limit {
+                BandLimit::Limit { price, .. } => Some(price),
+                _ => None,
+            })
     }
 }
 
+#[cfg(feature = "paper-early-depth")]
 pub(crate) fn line_limit(zone: &EntryZone, price_dp: u32) -> Option<f64> {
     let scale = 10_f64.powi(price_dp as i32);
     let mut ticks = zone.line * scale;
