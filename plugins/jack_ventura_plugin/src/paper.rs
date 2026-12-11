@@ -5,11 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-#[cfg(feature = "jack-product")]
-mod closed_sweep;
-#[cfg(feature = "jack-product")]
-pub(super) use closed_sweep::ClosedSweep;
-#[cfg(all(feature = "paper-early-depth", any(test, target_arch = "wasm32")))]
+#[cfg(any(feature = "jack-product", all(feature = "paper-early-depth", any(test, target_arch = "wasm32"))))]
 pub(crate) mod early_depth;
 
 const STRATEGY: &str = "pine-v6-rev46";
@@ -435,9 +431,6 @@ struct ReviewFrame {
     buyside: Vec<Zone>,
     sellside: Vec<Zone>,
     interrupted: bool,
-    #[cfg(feature = "jack-product")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    entry_sweep: Option<closed_sweep::EntrySweep>,
 }
 
 impl ReviewFrame {
@@ -491,13 +484,7 @@ impl ReviewFrame {
         );
         let is_signal_frame = settings_hash.is_some() && timeframe == config.signal_timeframe;
         self.bars.push(bar);
-        let capacity = if is_signal_frame
-            || (cfg!(feature = "jack-product") && timeframe == config.signal_timeframe)
-        {
-            VOLUME_WINDOW
-        } else {
-            1
-        };
+        let capacity = if is_signal_frame { VOLUME_WINDOW } else { 1 };
         if self.bars.len() > capacity {
             self.bars.remove(0);
         }
@@ -505,10 +492,6 @@ impl ReviewFrame {
             return Vec::new();
         };
         let candle = &self.bars.last().unwrap().0;
-        #[cfg(feature = "jack-product")]
-        if let Some(tracked) = &mut self.entry_sweep {
-            tracked.advance(&self.bars, config, atr, span);
-        }
         let mut signals = Vec::with_capacity(2);
         for (direction, sweep_atr, zones) in [
             (1.0, config.buyside_sweep_atr, &mut self.buyside),
@@ -1006,9 +989,6 @@ impl Review {
         all(feature = "paper-workspace", target_arch = "wasm32")
     ))]
     pub(crate) fn compact_ladder_observations(&mut self) {
-        if cfg!(feature = "jack-product") {
-            return;
-        }
         // The ladder reads the last candle and zone geometry. Signal volume
         // windows are unused, and the swing and ATR state live separately.
         if let Some(frame) = self.frames.get_mut(&self.config.signal_timeframe) {

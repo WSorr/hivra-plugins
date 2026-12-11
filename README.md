@@ -125,8 +125,12 @@ when its version becomes the default.
   Capsule. The signed catalog above binds its canonical 0.8.6 package.
 - `hivra.contract.jack-ventura.v1`: Jack Ventura for BingX USDT perpetuals.
   Select an instrument, timeframe and total margin in Hivra and confirm Start.
-  Jack rests one post-only limit at the confirmed liquidity line. A complete,
-  elevated closed-candle sweep profile can place two deeper post-only limits.
+  Jack rests one post-only limit at the confirmed liquidity line. Before
+  sending it, Jack fixes up to two deeper prices from the estimated OHLCV
+  profile ending at zone confirmation. A fully filled L1 with a matching
+  position activates the passive add-ons in the same cycle, without waiting
+  for a reclaim or further candles. Missing pre-entry volume leaves L1 on its
+  own; a price already crossed is not chased.
   Existing positions and unfilled orders stay manual after Stop or a change
   of instrument. Jack does not place stops, targets or market orders.
 
@@ -139,9 +143,15 @@ does not authorize Start. Use an isolated Capsule and synthetic exchange for
 acceptance, not a working BingX account.
 
 ```sh
-unzip -p dist/plugins/jack_ventura_plugin-0.3.0-dev.2.zip plugin/module.wasm > /tmp/jack-product.wasm
+unzip -p dist/plugins/jack_ventura_plugin-0.3.0-dev.4.zip plugin/module.wasm > /tmp/jack-product.wasm
 node plugins/jack_ventura_plugin/tests/mock/product.cjs /tmp/jack-product.wasm
 ```
 
 The previous Research, Paper, First Sweep and Hybrid packages are historical.
 Their signed catalog entries are not updated by this source change.
+
+Run `product-early-depth-replay.cjs <zip> <recording-dir> <result-json>` in
+the same mock directory to compare the candidate against the S-USDT 15m
+Paper replay. The recording directory contains the archived
+`15m-warmup.json`, `1m.json`, and `contract.json`; the replay has no network
+transport. Actual fills and delivery require separate exchange acceptance.

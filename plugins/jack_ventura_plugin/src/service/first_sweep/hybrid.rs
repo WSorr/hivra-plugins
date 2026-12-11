@@ -1,4 +1,6 @@
 use super::{entry_only_quantities, round_entry_price, Quote, MAX_QUOTE_GAP_MS};
+#[cfg(feature = "jack-product")]
+use crate::paper::early_depth::{BandLimit, EntryProfile};
 use crate::paper::{CandlePage, EntryZone, Review, VOLUME_PROFILE_ROWS};
 use crate::service::service_response;
 use serde::{Deserialize, Serialize};
@@ -45,6 +47,11 @@ impl AddOn {
 pub(in crate::service) enum HybridEntry {
     #[cfg(feature = "jack-product")]
     WaitingForClosedSweep,
+    #[cfg(feature = "jack-product")]
+    FrozenDepth {
+        rows: [f64; VOLUME_PROFILE_ROWS],
+        selection: AddOnSelection,
+    },
     WaitingForCrossing {
         armed: bool,
     },
@@ -79,10 +86,6 @@ pub(in crate::service) enum HybridEntry {
 
 impl HybridEntry {
     pub(in crate::service) fn needs_book(&self) -> bool {
-        #[cfg(feature = "jack-product")]
-        if matches!(self, Self::WaitingForClosedSweep) {
-            return true;
-        }
         matches!(
             self,
             Self::WaitingForCrossing { .. }
@@ -256,67 +259,33 @@ impl HybridEntry {
     }
 
     #[cfg(feature = "jack-product")]
-    pub(in crate::service) fn use_closed_sweep(
-        &mut self,
-        profile: crate::paper::ClosedSweep,
+    pub(in crate::service) fn frozen_depth(
+        profile: &EntryProfile,
         zone: &EntryZone,
         first_price: f64,
         precision: u32,
-    ) {
-        if !matches!(self, Self::WaitingForClosedSweep) {
-            return;
-        }
-        let (page, edge, rows, grade) = match profile {
-            crate::paper::ClosedSweep::Confirmed {
-                page,
-                edge,
-                rows,
-                relative_peak,
-                sweep_share,
-            } => (page, edge, rows, (relative_peak, sweep_share)),
-            crate::paper::ClosedSweep::Skipped(reason) => {
-                *self = Self::FirstLimitOnly(reason);
-                return;
-            }
-        };
-        let visited = (zone.line.min(edge), zone.line.max(edge));
-        let bands = price_bands(&EntryZone {
-            far: edge,
-            ..zone.clone()
+    ) -> Self {
+        let slots = profile.selection(zone, first_price, precision).map(|limit| match limit {
+            BandLimit::NoVolume => AddOn::NoVolume,
+            BandLimit::Flat => AddOn::FlatProfile,
+            BandLimit::NoTick(band) => AddOn::NoTick { band },
+            BandLimit::Limit { band, price } => AddOn::Limit { band, price },
         });
-        let highest = rows.into_iter().fold(0.0, f64::max);
-        let lowest = rows.into_iter().fold(f64::INFINITY, f64::min);
-        let slots = if highest == 0.0 || tied_volume(highest, lowest) {
-            [AddOn::FlatProfile, AddOn::FlatProfile]
-        } else {
-            [1, 3].map(|start| {
-                pick_add_on(
-                    start,
-                    &rows,
-                    &bands,
-                    visited,
-                    zone.buy,
-                    first_price,
-                    precision,
-                )
-            })
-        };
-        *self = Self::Confirmed {
-            page,
-            edge,
-            observed_extreme: None,
-            rows,
-            selection: Some(AddOnSelection {
-                slots,
-                sized: false,
-            }),
-            grade: Some(grade),
-        };
+        Self::FrozenDepth {
+            rows: profile.rows(),
+            selection: AddOnSelection { slots, sized: false },
+        }
     }
 
     pub(in crate::service) fn may_add(&self, has_planned_orders: bool) -> bool {
-        matches!(self, Self::Confirmed { selection: Some(selection), .. }
-            if has_planned_orders || (!selection.sized && selection.slots.iter().any(|slot| matches!(slot, AddOn::Limit { .. }))))
+        let selection = match self {
+            #[cfg(feature = "jack-product")]
+            Self::FrozenDepth { selection, .. } => selection,
+            Self::Confirmed { selection: Some(selection), .. } => selection,
+            _ => return false,
+        };
+        has_planned_orders || (!selection.sized
+            && selection.slots.iter().any(|slot| matches!(slot, AddOn::Limit { .. })))
     }
 
     pub(super) fn size_add_ons(
@@ -324,12 +293,11 @@ impl HybridEntry {
         account: &crate::AccountSnapshot,
         available: f64,
     ) -> [Option<(f64, f64)>; 2] {
-        let Self::Confirmed {
-            selection: Some(selection),
-            ..
-        } = self
-        else {
-            return [None; 2];
+        let selection = match self {
+            #[cfg(feature = "jack-product")]
+            Self::FrozenDepth { selection, .. } => selection,
+            Self::Confirmed { selection: Some(selection), .. } => selection,
+            _ => return [None; 2],
         };
         if selection.sized {
             return [None; 2];
@@ -355,7 +323,15 @@ impl HybridEntry {
         match self {
             #[cfg(feature = "jack-product")]
             Self::WaitingForClosedSweep => {
-                "Waiting for a breach and a closed reclaim on the selected timeframe.".into()
+                "Earlier first limit has no frozen entry profile.".into()
+            }
+            #[cfg(feature = "jack-product")]
+            Self::FrozenDepth { rows, selection } => {
+                let mut status = format!("Volume profile frozen at zone confirmation from closed candles. Band volumes {rows:.4?}.");
+                for (index, slot) in selection.slots.iter().enumerate() {
+                    status.push_str(&format!("\nAdd-on {} · {}.", index + 2, slot.description()));
+                }
+                status
             }
             Self::WaitingForCrossing { .. } => {
                 "Waiting for a fresh crossing of the selected line.".into()

@@ -8,14 +8,13 @@ const {Venue, venueCode} = require('./mock-venue.cjs');
 let wasmModule;
 const STEP = 300_000;
 const ANCHOR = Math.floor(1796190300000 / STEP) * STEP;
-const sellTrade = [0.0604, 0.06075, 0.05755, 0.05980];
-const reclaimTrade = [0.0598, 0.06055, 0.05898, 0.06030];
 
 class ProductVenue extends Venue {
-  constructor(buy, elevated) {
+  constructor(buy, depthVolume) {
     super(ANCHOR, 'DOGE-USDT');
     this.buy = buy;
-    this.elevated = elevated;
+    this.depthVolume = depthVolume;
+    this.profileFailure = false;
     this.contracts = ['DOGE-USDT', 'ETH-USDT'];
     this.bid = buy ? 0.06058 : 0.06420;
     this.ask = this.bid + 0.00002;
@@ -35,26 +34,31 @@ class ProductVenue extends Venue {
     const end = Number(url.searchParams.get('endTime'));
     assert.equal(end, start + step * limit);
     assert(end <= this.now);
-    this.calls.push({method:'GET',path:url.pathname,interval:frame});
+    this.calls.push({method:'GET',path:url.pathname,interval:frame,background:!!request.background});
+    if (!request.background && this.profileFailure) {
+      return {id:request.id,outcome:'response',status:429,body:'{}'};
+    }
     return venueCode(request, Array.from({length:limit}, (_,i) => {
       const time = start + i * step;
       const offset = (time - anchor) / step;
       let [open,high,low,close] = [0.063,0.0636,0.0624,0.063];
-      let volume = 10000;
       if ([-58,-38,-18].includes(offset)) low = 0.06;
-      if ([-48,-28,-8].includes(offset)) high = 0.0648;
-      if (instrument === 'DOGE-USDT' && [0,1].includes(offset)) {
-        [open,high,low,close] = offset === 0 ? sellTrade : reclaimTrade;
-        if (!this.buy) [open,high,low,close] = [0.1248-open,0.1248-low,0.1248-high,0.1248-close];
-        volume = this.elevated ? (offset === 0 ? 42000 : 18000) : 10000;
+      if (instrument === 'DOGE-USDT' && this.depthVolume) {
+        if (offset === -38) low = 0.0596;
+        if (offset === -18) low = 0.05898;
       }
-      return {time,open,high,low,close,volume};
+      if ([-48,-28,-8].includes(offset)) high = 0.0648;
+      if (!this.buy && instrument === 'DOGE-USDT') {
+        [open,high,low,close] = [0.1248-open,0.1248-low,0.1248-high,0.1248-close];
+      }
+      return {time,open,high,low,close,volume:10000};
     }));
   }
 }
 
-function workspace(venue) {
+function workspace(venue, preferences = {}) {
   const wasm = new WebAssembly.Instance(wasmModule).exports;
+  assert.equal(wasm.hivra_plugin_abi_version(), 2);
   let state = null, context = null, view, execution = {};
   function call(action, more = {}) {
     const input = {
@@ -95,9 +99,9 @@ function workspace(venue) {
       output = call(request.continuation, {result});
     }
   }
-  const confirm = (symbol = 'DOGE-USDT') => ({
+  const confirm = (symbol = venue.symbol) => ({
     ...Object.fromEntries(view.fields.map(field => [field.id,field.value])),
-    symbol,zone_timeframe:'5m',entry_margin:1,
+    zone_timeframe:'5m',entry_margin:1,...preferences,symbol,
   });
   const start = (symbol, generation = 'b') => {
     const settings = confirm(symbol);
@@ -123,8 +127,10 @@ function waitForCycles(s, predicate, limit) {
   assert(predicate(), JSON.stringify({message:s.view().message,details:s.view().details}));
 }
 
-function proveSweep(buy, elevated = true) {
-  const venue = new ProductVenue(buy,elevated);
+function proveSweep(buy, depthVolume = true, profileFailure = false) {
+  const venue = new ProductVenue(buy,depthVolume);
+  venue.dualSidePosition = !buy;
+  venue.profileFailure = profileFailure;
   const s = workspace(venue);
   let view = s.advance('open');
   assert.deepEqual(view.fields.map(f=>f.id),['symbol','zone_timeframe','entry_margin','detection_length','margin']);
@@ -150,34 +156,42 @@ function proveSweep(buy, elevated = true) {
   for(let i=0;i<5;i++) { s.advance('open'); s.run(); }
   assert.equal(venue.sent.length,1);
   assert(s.view().details.includes(initial.orderID), 'Recovered exact exchange identity');
-  if (buy) venue.moveBook(0.05895,0.05897);
-  else venue.moveBook(0.06583,0.06585);
+  const prepriced = s.state().first_sweep.stage_one.hybrid.FrozenDepth?.selection.slots;
+  if (depthVolume && !profileFailure) {
+    assert(prepriced?.every(slot => slot.Limit?.price), JSON.stringify(prepriced));
+  }
+  venue.fill(id, Math.floor(Number(initial.origQty) / 2));
+  s.run();
+  assert.equal(initial.status,'PARTIALLYFILLED');
+  assert.equal(venue.sent.length,1,'Partial L1 fill must not activate either add-on');
+  assert.match(s.view().message,/partially filled/);
+  if (buy) venue.moveBook(0.05988,0.05990);
+  else venue.moveBook(0.06490,0.06492);
   assert.equal(initial.status,'FILLED');
-  venue.now = ANCHOR + STEP + 20_000;
-  for(let i=0;i<10;i++) s.run();
-  assert.equal(venue.sent.length,1,'One closed breach with no reclaim must not send an add-on');
-  assert.match(s.view().details,/closed reclaim/);
-  if (buy) venue.moveBook(0.06029,0.06031);
-  else venue.moveBook(0.06449,0.06451);
-  venue.now = ANCHOR + 2 * STEP + 20_000;
-  if (elevated) {
-    waitForCycles(s, () => venue.sent.length===3,30);
+  const calls = venue.calls.length;
+  venue.mode = 'lost';
+  s.run();
+  venue.mode = 'normal';
+  assert(!venue.calls.slice(calls).some(call=>call.path.endsWith('/quote/klines')));
+  if (depthVolume && !profileFailure) {
+    assert.equal(venue.sent.length,3,'Both add-ons must post on the cycle that observes full L1 fill');
+    assert.equal(venue.calls.slice(calls).filter(call=>call.path.endsWith('/quote/bookTicker')).length,1);
     const [l1,l2,l3] = [...venue.orders.values()];
     assert([l2,l3].every(o=>o.side===l1.side && o.status==='NEW'));
+    assert([l1,l2,l3].every(o=>o.positionSide===(buy?'BOTH':'SHORT')));
     assert(buy ? +l1.price>+l2.price && +l2.price>+l3.price : +l1.price<+l2.price && +l2.price<+l3.price);
-    assert([l2,l3].every(o=> buy ? +o.price>0.05755 : +o.price<0.1248-0.05755));
+    assert.deepEqual([l2,l3].map(o=>+o.price),prepriced.map(slot=>slot.Limit.price));
     assert([...venue.orders.values()].reduce((sum,o)=>sum+o.price*o.origQty/300,0)<=1+1e-10);
     if (buy) venue.moveBook(0.05760,0.05762);
     else venue.moveBook(0.06715,0.06717);
     assert([...venue.orders.values()].every(o=>o.status==='FILLED'));
     for(let i=0;i<6;i++) s.run();
+    assert.equal(venue.sent.length,3,'Lost placement receipts must not duplicate either add-on');
     console.log(JSON.stringify({direction:l1.side,prices:[l1,l2,l3].map(o=>+o.price),exchangeIds:[l1,l2,l3].map(o=>o.orderID)}));
   } else {
-    waitForCycles(s,()=>s.view().details.includes('Sweep volume did not qualify'),30);
     assert.equal(venue.sent.length,1);
     assert.match(s.view().details_title,/^Entry orders/);
-    assert.match(s.view().details,/Hybrid add-ons skipped/);
-    assert.doesNotMatch(s.view().message,/Hybrid add-ons skipped/);
+    assert.match(s.view().details,profileFailure ? /Pre-entry volume unavailable/ : /No estimated volume/);
   }
   const sent = venue.sent.length;
   const before = JSON.stringify([...venue.orders]);
@@ -194,7 +208,25 @@ function proveSweep(buy, elevated = true) {
   assert.doesNotMatch(s.view().message,/DOGE-USDT|Earlier assignments/);
   assert.equal(venue.sent.length,sent);
   assert.equal(JSON.stringify([...venue.orders]),before);
-  console.log('PASS',buy?'BUY':'SELL',elevated?'three passive orders and switch':'L1 only without elevated volume');
+  console.log('PASS',buy?'BUY':'SELL',depthVolume && !profileFailure
+    ? 'full fill posts both frozen limits on one quote; no duplicates; switch leaves orders untouched'
+    : 'L1 only with no usable pre-entry profile');
+}
+
+function proveAlreadyPassed() {
+  const venue = new ProductVenue(true,true);
+  const s = workspace(venue);
+  s.advance('open');
+  s.start();
+  waitForCycles(s,()=>venue.sent.length===1,150);
+  const [shallow,deep] = s.state().first_sweep.stage_one.hybrid.FrozenDepth.selection.slots
+    .map(slot=>slot.Limit.price);
+  const ask = (shallow + deep)/2;
+  venue.moveBook(ask-0.00002,ask);
+  s.run();
+  assert.deepEqual([...venue.orders.values()].map(order=>+order.price),[0.06,deep]);
+  assert.match(s.view().details,/price reached the passive limit/);
+  console.log('PASS already crossed add-on is skipped without repricing; sibling remains passive');
 }
 
 function proveRestartAndSameContractClear() {
@@ -224,15 +256,21 @@ function proveRestartAndSameContractClear() {
   console.log('PASS process restart preserves the old order; a fresh Start can trade the same contract after clearance');
 }
 
-module.exports = {ProductVenue, ANCHOR, STEP};
+function loadWasm(modulePath) {
+  wasmModule = new WebAssembly.Module(fs.readFileSync(modulePath));
+  assert.deepEqual(WebAssembly.Module.imports(wasmModule), []);
+}
+
+module.exports = {ProductVenue, ANCHOR, STEP, loadWasm, workspace, waitForCycles};
 
 if (require.main === module) {
   const modulePath = process.argv[2];
   assert(modulePath, 'Pass the module from the exact packaged ZIP');
-  wasmModule = new WebAssembly.Module(fs.readFileSync(modulePath));
-  assert.deepEqual(WebAssembly.Module.imports(wasmModule), []);
+  loadWasm(modulePath);
   proveSweep(true);
   proveSweep(false);
   proveSweep(true,false);
+  proveSweep(true,true,true);
+  proveAlreadyPassed();
   proveRestartAndSameContractClear();
 }

@@ -213,14 +213,17 @@ void main() {
       expect(first['price'], '0.06000');
       expect(first['status'], 'NEW');
       expect(first['orderID'], isNotEmpty);
-      now = await exchange({'op': 'breach'}) as int;
-      for (var i = 0; i < 5; i++) {
-        await tick();
-      }
-      expect((await status())['sent'], hasLength(1));
-      now = await exchange({'op': 'reclaim'}) as int;
-      await untilOrders(3, 30);
-      final beforeStop = (await status())['orders'] as List;
+      final initialHistoryReads = (await status())['historyReads'];
+      now = await exchange({'op': 'fill-first'}) as int;
+      final activation = await tick();
+      final activated = await status();
+      expect(
+        activated['sent'],
+        hasLength(3),
+        reason: activation['details'].toString(),
+      );
+      expect(activated['historyReads'], initialHistoryReads);
+      final beforeStop = activated['orders'] as List;
       expect(beforeStop.map((o) => o['status']), ['FILLED', 'NEW', 'NEW']);
       final stopped = await runtime.setWorkspaceExecution(
         record: record,
@@ -254,13 +257,15 @@ void main() {
         'zip_sha256': digest,
         'wasm_sha256': expectedModule,
         'earlier_limits_untouched': true,
+        'both_add_ons_in_l1_fill_cycle': true,
+        'candle_reads_on_activation': 0,
         'doge_orders': beforeStop,
         'eth_order': after[3],
       };
       await File('$path/isolated-hivra-orders.json')
           .writeAsString(jsonEncode(proof));
       print(
-        'PASS Hivra installed ZIP: L1, two volume limits, Stop and a new ETH 15m order',
+        'PASS isolated Hivra ZIP: both add-ons on L1 fill; Stop and a new ETH 15m order',
       );
     },
     timeout: const Timeout(Duration(minutes: 4)),

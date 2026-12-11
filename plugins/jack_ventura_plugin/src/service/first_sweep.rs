@@ -403,7 +403,7 @@ impl StageOnePlan {
         #[cfg(feature = "live-first-sweep-v2-entry-only")]
         let hybrid = (state.settings.entry_mode == crate::EntryMode::Hybrid).then(|| {
             #[cfg(feature = "jack-product")]
-            return hybrid::HybridEntry::WaitingForClosedSweep;
+            return hybrid::HybridEntry::FirstLimitOnly("No frozen entry profile".into());
             #[cfg(not(feature = "jack-product"))]
             return hybrid::HybridEntry::WaitingForCrossing { armed: true };
         });
