@@ -128,6 +128,7 @@ function proveSweep(buy, elevated = true) {
   const s = workspace(venue);
   let view = s.advance('open');
   assert.deepEqual(view.fields.map(f=>f.id),['symbol','zone_timeframe','entry_margin','detection_length','margin']);
+  assert(view.fields.every(f=>!f.change_notice),'A fresh workspace has no previous assignment to warn about');
   assert.deepEqual(view.actions.map(a=>a.id),['start_jack']);
   assert.equal(venue.calls.length,0);
   for (const action of ['connect','entry_modes','start_first_sweep','observe','place_entry']) {
@@ -136,6 +137,8 @@ function proveSweep(buy, elevated = true) {
   assert.equal(s.call('start_jack',{settings:s.confirm()}).status,'rejected');
   s.start();
   assert(s.view().actions.some(a=>a.host==='workspace.stop'));
+  assert.match(s.view().fields.find(f=>f.id==='symbol').change_notice,/DOGE-USDT.*manual management/);
+  assert(s.view().fields.filter(f=>f.id!=='symbol').every(f=>!f.change_notice));
   venue.mode = 'lost';
   waitForCycles(s, () => venue.sent.length===1,150);
   const id = venue.sent[0];
@@ -172,6 +175,9 @@ function proveSweep(buy, elevated = true) {
   } else {
     waitForCycles(s,()=>s.view().details.includes('Sweep volume did not qualify'),30);
     assert.equal(venue.sent.length,1);
+    assert.match(s.view().details_title,/^Entry orders/);
+    assert.match(s.view().details,/Hybrid add-ons skipped/);
+    assert.doesNotMatch(s.view().message,/Hybrid add-ons skipped/);
   }
   const sent = venue.sent.length;
   const before = JSON.stringify([...venue.orders]);
@@ -185,7 +191,7 @@ function proveSweep(buy, elevated = true) {
   assert.equal(venue.sent.length,sent,'Start on the same contract cannot adopt old exposure');
   s.start('ETH-USDT','c');
   assert.match(s.view().summary,/ETH-USDT/);
-  assert.match(s.view().message,/manual management: DOGE-USDT/);
+  assert.doesNotMatch(s.view().message,/DOGE-USDT|Earlier assignments/);
   assert.equal(venue.sent.length,sent);
   assert.equal(JSON.stringify([...venue.orders]),before);
   console.log('PASS',buy?'BUY':'SELL',elevated?'three passive orders and switch':'L1 only without elevated volume');
