@@ -739,7 +739,14 @@ impl Runner {
             "message":message,"details":"","details_title":if ENTRY_ONLY { "Entry orders" } else { "Orders and protection" },"fields":[],"actions":[],
             "rows":[],"columns":["Client order ID","Price","Quantity","Filled","Status"],"schedule":schedule()});
         if PRODUCT {
-            view["fields"] = json!(assignment_fields(settings));
+            let mut fields = assignment_fields(settings);
+            if running || manual_management || self.has_open_authority() {
+                fields[0]["change_notice"] = json!(format!(
+                    "Existing {} orders and positions stay under manual management.",
+                    settings.symbol
+                ));
+            }
+            view["fields"] = json!(fields);
             view["actions"] = json!([{
                 "id":START, "label":if running { "Restart Jack" } else { "Start Jack" }, "host":"workspace.start"
             }]);
@@ -1435,12 +1442,6 @@ fn entry_only_position(
                 plan.orders[0].leg.price,
                 account.price_precision,
             );
-        }
-        if let (true, Some(hybrid)) = (PRODUCT, &plan.hybrid) {
-            if let Some(next_step) = hybrid.description(&plan.zone).lines().next() {
-                runner.note.push('\n');
-                runner.note.push_str(next_step);
-            }
         }
         let volume_page = runner
             .last_quote
@@ -4065,7 +4066,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     if can_prepare && !PRODUCT {
         runner.assignment_controls(&mut view, &c.engine.settings);
     }
-    if !c.first_sweep_manual.is_empty()
+    if !PRODUCT
         && c.first_sweep_manual
             .keys()
             .any(|previous| previous != symbol)

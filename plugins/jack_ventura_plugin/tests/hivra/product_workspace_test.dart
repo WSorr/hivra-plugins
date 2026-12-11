@@ -203,7 +203,11 @@ void main() {
       }
 
       expect((await status())['sent'], isEmpty);
-      await approve('DOGE-USDT', '5m');
+      final started = await approve('DOGE-USDT', '5m');
+      final instrument = (started['fields'] as List).singleWhere(
+        (field) => field['id'] == 'symbol',
+      );
+      expect(instrument['change_notice'], contains('DOGE-USDT'));
       await untilOrders(1, 180);
       final first = (await status())['orders'].single as Json;
       expect(first['price'], '0.06000');
@@ -238,7 +242,8 @@ void main() {
         'DOGE-USDT',
       );
       expect(reopened['message'], contains('remain manual'));
-      await approve('ETH-USDT', '15m');
+      final switched = await approve('ETH-USDT', '15m');
+      expect(switched['message'], isNot(contains('DOGE-USDT')));
       await untilOrders(4, 180);
       final after = (await status())['orders'] as List;
       expect(after.take(3), beforeStop);
