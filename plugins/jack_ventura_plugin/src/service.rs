@@ -1,7 +1,7 @@
 //! Package-owned service protocol and workflow. The host sees only capability
 //! requests and opaque checkpoints; no service DTO crosses into host policy.
 use super::*;
-#[cfg(any(test, feature = "live-first-sweep"))]
+#[cfg(any(feature = "live-first-sweep", all(test, not(feature = "paper-early-depth"))))]
 mod first_sweep;
 #[cfg(feature = "live-first-sweep")]
 mod first_sweep_runner;

@@ -15,11 +15,13 @@ use serde_json::{
 };
 use std::collections::BTreeMap;
 
-#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+#[cfg(any(test, all(feature = "paper-workspace", not(feature = "paper-early-depth"), target_arch = "wasm32")))]
 pub(crate) mod ladder;
+#[cfg(all(feature = "paper-early-depth", any(test, target_arch = "wasm32")))]
+pub(crate) mod early_depth;
 pub(in crate::service) mod observation;
 
-#[cfg(any(test, all(feature = "paper-workspace", target_arch = "wasm32")))]
+#[cfg(any(test, all(feature = "paper-workspace", not(feature = "paper-early-depth"), target_arch = "wasm32")))]
 const ID: &str = "hivra.contract.jack-ventura-paper.v1";
 const ICP: &str = "review_icp";
 const MNT: &str = "review_mnt";

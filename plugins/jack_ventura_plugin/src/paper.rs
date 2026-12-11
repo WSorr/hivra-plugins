@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 mod closed_sweep;
 #[cfg(feature = "jack-product")]
 pub(super) use closed_sweep::ClosedSweep;
+#[cfg(all(feature = "paper-early-depth", any(test, target_arch = "wasm32")))]
+pub(crate) mod early_depth;
 
 const STRATEGY: &str = "pine-v6-rev46";
 const SEED_BARS: i64 = 720;
@@ -101,7 +103,7 @@ pub struct CandlePage {
     pub limit: i64,
 }
 
-#[cfg(feature = "live-first-sweep-v2-entry-only")]
+#[cfg(any(feature = "live-first-sweep-v2-entry-only", feature = "paper-early-depth"))]
 pub(super) const VOLUME_PROFILE_ROWS: usize = 5;
 
 impl CandlePage {
@@ -118,7 +120,7 @@ impl CandlePage {
         })
     }
 
-    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    #[cfg(any(feature = "live-first-sweep-v2-entry-only", feature = "paper-early-depth"))]
     pub(super) fn estimated_volume_rows(
         &self,
         raw: &Value,
@@ -1029,6 +1031,13 @@ impl Review {
             listing_ms: None,
             entry_history: false,
         })
+    }
+
+    #[cfg(feature = "paper-early-depth")]
+    pub(crate) fn for_paper_entry(config: Configuration) -> Result<Self> {
+        let mut review = Self::new(config)?;
+        review.entry_history = true;
+        Ok(review)
     }
 
     #[cfg(feature = "live-first-sweep")]
