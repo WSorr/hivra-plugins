@@ -23,15 +23,6 @@
       "sha256_hex": "522853ec85cd074f764e45d8a457cfc8a81c638bccc61a9f40ef9fcb71dfdc01"
     },
     {
-      "id": "jack-ventura",
-      "plugin_id": "hivra.contract.jack-ventura.v1",
-      "display_name": "Jack Ventura — BingX trading bot",
-      "version": "0.2.10",
-      "package_kind": "zip",
-      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.17-plugins/jack_ventura_plugin-0.2.10.zip",
-      "sha256_hex": "343de49ec0208a5ea6d186a73a301fe2607ee57d843896838019228dd6f2b25b"
-    },
-    {
       "id": "jack-ventura-dev2-test",
       "plugin_id": "hivra.contract.jack-ventura.v1",
       "display_name": "Jack Ventura 0.3.0-dev.2 (Test)",
@@ -47,7 +38,7 @@
     {
       "algorithm": "ed25519",
       "key_id": "f4757da54ecb6f16431bcfb4fcc947633d6f68c9b4576b69ddb61fc4fe2de7a3",
-      "signature_hex": "aeb992ef23114862e0408baa430c273cbf1c675d988a0db51c27e8e57eee609c29619d76657b551b240ad7ece701254a8749f72697a17e4ce1444b6e6e4f7804"
+      "signature_hex": "80cb3a20cde2b0e4c4d34e32f47c9015b12fe3548ade4d10417f31198fa9354fa1d88aaa72afcae996996644904003036f069032110d96dceff8a7b7d4949d01"
     }
   ]
 }

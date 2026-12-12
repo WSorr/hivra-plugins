@@ -94,22 +94,18 @@ reads directly. Until those files exist, keep the previous catalog live.
 
 ## Included plugins
 
-The `v0.2.17-plugins` Discovery set contains Jack Ventura 0.2.10,
-Moltbook Ambassador 0.8.6 and Capsule Chat 0.2.3. Jack 0.2.10 keeps
-market previews public and renews market evidence before all-timeframe
-trading decisions. Capsule `v1.0.6-test11` can request public read access
-from Preview market before Start and marks failed VPS observations as stale.
+The default Discovery cards are Moltbook Ambassador 0.8.6 and Capsule Chat
+0.2.3 from `v0.2.17-plugins`. Jack Ventura 0.2.10 is no longer listed in
+Discovery; its published package remains available.
 In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog → Install.
-Jack requires its common host capabilities; `v1.0.5-test2` does not provide the
-projected HTTP response and execution budget required for its full instrument
-catalog. The signed catalog pins the verified canonical release packages.
 Local ZIP installation remains a development path.
 
 For [Hivra v1.0.6-test14](https://github.com/WSorr/Hivra-App/releases/tag/v1.0.6-test14),
 refresh Discovery and select **Jack Ventura 0.3.0-dev.2 (Test)**.
 The card installs the signed catalog's pinned
 [Jack Ventura 0.3.0-dev.2 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.2),
-an unsigned test prerelease. Installing it does not start trading.
+an unsigned test prerelease and the only Jack card in Discovery. Installing it
+does not start trading.
 
 Catalog entries with `"channel": "test"` keep their published URL and digest
 when the default packages are rebound for a release. Remove the test card
@@ -127,7 +123,8 @@ when its version becomes the default.
   excerpts/file lists and stops visibly at its page budget. This repairs news
   preparation from large commits without increasing host limits or rebuilding
   Capsule. The signed catalog above binds its canonical 0.8.6 package.
-- `hivra.contract.jack-ventura.v1`: JackV `3b81753` line formation and a
+- Legacy Jack Ventura 0.2.10 source (`hivra.contract.jack-ventura.v1`):
+  JackV `3b81753` line formation and a
   package-owned workspace through common API v2. The package owns service
   requests, account binding, entry/exit planning, response parsing and recovery;
   the host supplies scoped HTTP/signing, secret application, scheduling and an
