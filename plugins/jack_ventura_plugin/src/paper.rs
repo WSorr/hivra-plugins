@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-#[cfg(any(feature = "jack-product", all(feature = "paper-early-depth", any(test, target_arch = "wasm32"))))]
+#[cfg(any(
+    feature = "jack-product",
+    all(feature = "paper-early-depth", any(test, target_arch = "wasm32"))
+))]
 pub(crate) mod early_depth;
 
 const STRATEGY: &str = "pine-v6-rev46";
@@ -99,7 +102,10 @@ pub struct CandlePage {
     pub limit: i64,
 }
 
-#[cfg(any(feature = "live-first-sweep-v2-entry-only", feature = "paper-early-depth"))]
+#[cfg(any(
+    feature = "live-first-sweep-v2-entry-only",
+    feature = "paper-early-depth"
+))]
 pub(super) const VOLUME_PROFILE_ROWS: usize = 5;
 
 impl CandlePage {
@@ -116,7 +122,10 @@ impl CandlePage {
         })
     }
 
-    #[cfg(any(feature = "live-first-sweep-v2-entry-only", feature = "paper-early-depth"))]
+    #[cfg(any(
+        feature = "live-first-sweep-v2-entry-only",
+        feature = "paper-early-depth"
+    ))]
     pub(super) fn estimated_volume_rows(
         &self,
         raw: &Value,

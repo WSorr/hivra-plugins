@@ -265,15 +265,20 @@ impl HybridEntry {
         first_price: f64,
         precision: u32,
     ) -> Self {
-        let slots = profile.selection(zone, first_price, precision).map(|limit| match limit {
-            BandLimit::NoVolume => AddOn::NoVolume,
-            BandLimit::Flat => AddOn::FlatProfile,
-            BandLimit::NoTick(band) => AddOn::NoTick { band },
-            BandLimit::Limit { band, price } => AddOn::Limit { band, price },
-        });
+        let slots = profile
+            .selection(zone, first_price, precision)
+            .map(|limit| match limit {
+                BandLimit::NoVolume => AddOn::NoVolume,
+                BandLimit::Flat => AddOn::FlatProfile,
+                BandLimit::NoTick(band) => AddOn::NoTick { band },
+                BandLimit::Limit { band, price } => AddOn::Limit { band, price },
+            });
         Self::FrozenDepth {
             rows: profile.rows(),
-            selection: AddOnSelection { slots, sized: false },
+            selection: AddOnSelection {
+                slots,
+                sized: false,
+            },
         }
     }
 
@@ -281,11 +286,18 @@ impl HybridEntry {
         let selection = match self {
             #[cfg(feature = "jack-product")]
             Self::FrozenDepth { selection, .. } => selection,
-            Self::Confirmed { selection: Some(selection), .. } => selection,
+            Self::Confirmed {
+                selection: Some(selection),
+                ..
+            } => selection,
             _ => return false,
         };
-        has_planned_orders || (!selection.sized
-            && selection.slots.iter().any(|slot| matches!(slot, AddOn::Limit { .. })))
+        has_planned_orders
+            || (!selection.sized
+                && selection
+                    .slots
+                    .iter()
+                    .any(|slot| matches!(slot, AddOn::Limit { .. })))
     }
 
     pub(super) fn size_add_ons(
@@ -296,7 +308,10 @@ impl HybridEntry {
         let selection = match self {
             #[cfg(feature = "jack-product")]
             Self::FrozenDepth { selection, .. } => selection,
-            Self::Confirmed { selection: Some(selection), .. } => selection,
+            Self::Confirmed {
+                selection: Some(selection),
+                ..
+            } => selection,
             _ => return [None; 2],
         };
         if selection.sized {

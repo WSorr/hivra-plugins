@@ -132,6 +132,11 @@ when its version becomes the default.
 
 ### Verify Jack Ventura offline
 
+The published dev.4 ZIP is built from the
+`jack-ventura-0.3.0-dev.4` tag. The source on `main` is formatted for CI;
+builds from `main` are development candidates, not replacements for the
+published ZIP pinned by Discovery.
+
 Build the package and run the offline mock against its extracted WASM:
 
 ```sh
