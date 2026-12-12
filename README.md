@@ -123,86 +123,22 @@ when its version becomes the default.
   excerpts/file lists and stops visibly at its page budget. This repairs news
   preparation from large commits without increasing host limits or rebuilding
   Capsule. The signed catalog above binds its canonical 0.8.6 package.
-- Legacy Jack Ventura 0.2.10 source (`hivra.contract.jack-ventura.v1`):
-  JackV `3b81753` line formation and a
-  package-owned workspace through common API v2. The package owns service
-  requests, account binding, entry/exit planning, response parsing and recovery;
-  the host supplies scoped HTTP/signing, secret application, scheduling and an
-  opaque checkpoint. No host trade controller or effect journal is required.
-  Timeframes are `all` (1D/4H/1H/30M/15M/5M), `5m`, or `1m`; a managed order's
-  original frame remains observed when the owner changes the selection.
-  Instrument selection reads the complete public contract catalog and offers
-  active USDT contracts open for API entry through the common choice action.
-  The catalog is transient; only the owner-selected symbol is retained.
-  First-time selection asks only for public GET access, without exchange keys
-  or a scheduled workflow; connection and Start use their own explicit grant.
-  Availability/rules are checked again by entry preflight. This requires a host
-  advertising `response_json_paths` with a 1 MiB source bound;
-  older Capsules show an update requirement instead of fetching oversized input.
-  Start permits bounded autonomous cycles and remains available during an
-  active assignment. Stop new entries leaves the next Start's settings in the
-  form and keeps observation and reducing management available. Full host revocation ends new dispatch,
-  without cancelling existing exchange orders or closing positions.
-  The public workspace has one trading journey: connect, configure, Start/Stop
-  and observe. Preparation, placement and managed cancellation are private
-  cycle steps, not a second manual-entry interface. Timeframe selection uses
-  the same package choice contract as instrument selection, without a new host
-  operation or a stored option list.
-  Pending identities survive ordinary restart; unknown delivery is reconciled
-  by exact identity and never blindly resubmitted. Manual account orders are
-  observed without being adopted or cancelled.
-  Current stop coverage is read from the service alongside a unique matching
-  managed position: active STOP_MARKET, closing direction, hedge-side or explicit
-  one-way reducing/close-position semantics, optional exact position ID, remaining
-  quantity and trigger source. Full/partial coverage, multiple matching stops and
-  unverified observations are distinct. Coverage is transient action context,
-  never an extra provider-history store; reopen, stale data, changed position or
-  a failed read require fresh observation. An observed stop does not guarantee
-  execution price or a maximum loss. This is observation, not automatic repair
-  of missing or incorrectly sized protection.
-  Market reconstruction uses at most 600 closed candles per timeframe. If its
-  leading page is short, one public contract read must prove that listing began
-  inside that window before Jack re-reads from the listing candle. Empty or
-  gapped history after listing still fails; no candle or older freshness is
-  invented. Listing metadata remains transient, with the same checkpoint/API.
-  Candle reads retain two bounded retries per action. A rate rejection increases
-  cooldown from five to ten seconds and slows remaining pages through the existing
-  wait capability; rejected pages are not consumed or treated as complete. No
-  retry is added for trading mutations.
-  The current 0.2.7 source reads a last-trade result through the same HTTP workflow:
-  exact entry and closing fills, average prices, signed fees/rebates and realized
-  PnL after trading fees (funding excluded). Full TP requires the known reducing
-  exit's actual fills to cover the entry and fresh absence of its position and
-  matching open orders. SL requires matching-position stop fills; other/mixed
-  closure stays distinct. Missing, truncated or contradictory history remains
-  unconfirmed and does not block current trade management. Only one owned-trade
-  locator survives restart; service fills and computed results are transient
-  and reacquired. No history archive or host API operation is added.
-  BingX linear fills use UTC `filledTm`, base-coin `volume`, signed
-  `commission` and settlement `currency`. Trading PnL is calculated from the
-  complete matched entry/exit quantities and prices; no missing `realizedPnl`
-  field is invented. Indistinguishable duplicate rows, incomplete quantities,
-  invalid times and missing/non-USDT fee currency keep the result unconfirmed.
-  This replaces the unsupported fill-field assumptions in the prior candidate;
-  the checkpoint and common host contract are unchanged.
-  Restart before the durable HTTP dispatch marker is proven not sent; once that
-  marker exists, missing service evidence remains uncertain and cannot trigger
-  a second send. Version 0.2.7 makes explicit Start a new assignment with the
-  selected settings, even for the same instrument. It releases earlier active
-  and parked plans from automatic management without cancelling, closing or
-  waiting for exchange orders/positions. Existing dispatch identities remain
-  in the same checkpoint to prevent replay; ordinary restart still recovers
-  the current assignment. The workspace and grant explain that earlier orders
-  remain at the exchange for the owner to manage. No host change, schema or
-  effect-history archive is added. Its permission description covers the workflow without duplicating
-  the mutable instrument or limits; selected settings and workspace fields own
-  those values, including when Start reuses the preceding workflow declaration.
-  The signed catalog above binds the accepted 0.2.7 package. Its exact bytes
-  passed native update, reopening and navigation on macOS and Samsung without
-  rebuilding Capsule. One live managed entry, full TP fill and flat position
-  have also been confirmed. Reentry, restart during an open position and
-  long-duration operation remain unqualified. Entry stops stay attached to
-  the entry request; fill-based amendment is outside the owner-selected scope.
-  Build with
-  `./scripts/build_plugin_zip.sh jack_ventura_plugin`; package changes within
-  the existing API do not require a Capsule rebuild.
+- `hivra.contract.jack-ventura.v1` (Jack Ventura 0.3.0-dev.4): select a
+  symbol, timeframe and margin, then Start. Jack places one passive limit at
+  the confirmed liquidity line. It fixes up to two add-on prices from the
+  pre-entry volume profile and submits eligible passive add-ons when the first
+  limit fills, without waiting for another candle. Earlier orders and
+  positions remain under manual management after replacement or Stop.
+
+### Verify Jack Ventura offline
+
+Build the package and run the offline mock against its extracted WASM:
+
+```sh
+./scripts/build_plugin_zip.sh jack_ventura_plugin
+unzip -p dist/plugins/jack_ventura_plugin-0.3.0-dev.4.zip plugin/module.wasm > /tmp/jack-product.wasm
+node plugins/jack_ventura_plugin/tests/mock/product.cjs /tmp/jack-product.wasm
+```
+
+The mock uses synthetic quotes and order responses. Do not run these checks
+with a working Capsule or exchange credentials.
