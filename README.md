@@ -100,10 +100,10 @@ Discovery; its published package remains available.
 In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog → Install.
 Local ZIP installation remains a development path.
 
-For [Hivra v1.0.6-test14](https://github.com/WSorr/Hivra-App/releases/tag/v1.0.6-test14),
-refresh Discovery and select **Jack Ventura 0.3.0-dev.2 (Test)**.
+For Jack testing, refresh Discovery and select
+**Jack Ventura 0.3.0-dev.4 (Test)**.
 The card installs the signed catalog's pinned
-[Jack Ventura 0.3.0-dev.2 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.2),
+[Jack Ventura 0.3.0-dev.4 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.4),
 an unsigned test prerelease and the only Jack card in Discovery. Installing it
 does not start trading.
 
