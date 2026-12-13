@@ -101,9 +101,9 @@ In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog �
 Local ZIP installation remains a development path.
 
 For Jack testing, refresh Discovery and select
-**Jack Ventura 0.3.0-dev.4 (Test)**.
+**Jack Ventura 0.3.0-dev.5.history.1 (Test)**.
 The card installs the signed catalog's pinned
-[Jack Ventura 0.3.0-dev.4 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.4),
+[Jack Ventura 0.3.0-dev.5.history.1 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.5.history.1),
 an unsigned test prerelease and the only Jack card in Discovery. Installing it
 does not start trading.
 
@@ -123,7 +123,7 @@ when its version becomes the default.
   excerpts/file lists and stops visibly at its page budget. This repairs news
   preparation from large commits without increasing host limits or rebuilding
   Capsule. The signed catalog above binds its canonical 0.8.6 package.
-- `hivra.contract.jack-ventura.v1` (Jack Ventura 0.3.0-dev.4): select a
+- `hivra.contract.jack-ventura.v1` (Jack Ventura 0.3.0-dev.5.history.1): select a
   symbol, timeframe and margin, then Start. Jack places one passive limit at
   the confirmed liquidity line. It fixes up to two add-on prices from the
   pre-entry volume profile and submits eligible passive add-ons when the first
@@ -132,10 +132,10 @@ when its version becomes the default.
 
 ### Verify Jack Ventura offline
 
-The published dev.4 ZIP is built from the
-`jack-ventura-0.3.0-dev.4` tag. The source on `main` is formatted for CI;
-builds from `main` are development candidates, not replacements for the
-published ZIP pinned by Discovery.
+The published test ZIP is built from the
+`jack-ventura-0.3.0-dev.5.history.1` tag by the canonical Linux CI builder.
+Discovery pins the exact release ZIP by SHA-256; a local build does not
+replace those release bytes.
 
 The historical candidate uses JackV's `Historical` mode and keeps up to 50
 levels per side. A new Start replays up to 5,000 closed candles on the selected
