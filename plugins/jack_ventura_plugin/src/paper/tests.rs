@@ -55,6 +55,90 @@ fn pages(plan: &[CandlePage], bars: &[Value]) -> BTreeMap<(String, i64), Value> 
         .collect()
 }
 
+#[cfg(feature = "jack-product")]
+#[test]
+fn entry_history_retains_old_unbreached_lines_not_shown_in_present_mode() {
+    let span = 900_000;
+    let start = 1_796_000_000_000 / span * span;
+    let now = start + ENTRY_HISTORY_BARS * span;
+    let bars: Vec<_> = (0..=ENTRY_HISTORY_BARS)
+        .map(|i| {
+            let (line, offset) = match i {
+                0..=199 => (100.0, i),
+                200..=399 => (110.0, i - 200),
+                4_590.. => (120.0 + ((i - 4_590) / 100) as f64 * 10.0, (i - 4_590) % 100),
+                _ => (115.0, -1),
+            };
+            let mid = line + 5.0;
+            let high = line
+                + if matches!(offset, 10 | 30 | 50) {
+                    10.0
+                } else {
+                    6.0
+                };
+            let low = if i == 410 {
+                105.0
+            } else if matches!(offset, 20 | 40 | 60) {
+                line
+            } else {
+                line + 4.0
+            };
+            json!({"time":start+i*span,"open":mid,"high":high,"low":low,"close":mid,"volume":100.0})
+        })
+        .collect();
+    let settings = Settings {
+        zone_timeframe: "15m".into(),
+        detection_length: 7,
+        margin: 6.9,
+        ..Settings::default()
+    };
+    let stage = |review: &mut Review, clock| {
+        let mut count = 0;
+        while let Some(page) = review.workspace_page(clock).unwrap() {
+            assert_eq!(page.timeframe, "15m");
+            let raw = &pages(std::slice::from_ref(&page), &bars)
+                [&(page.timeframe.clone(), page.start_ms)];
+            review.stage_workspace_page(clock, &page, raw).unwrap();
+            count += page.limit;
+        }
+        count
+    };
+    let mut historical = Review::for_entry(&settings).unwrap();
+    historical.listing_ms = Some(start);
+    assert_eq!(stage(&mut historical, now), ENTRY_HISTORY_BARS);
+    assert!(historical.entry_snapshot_ready("15m", now));
+    let zones = historical.entry_zones_for("15m", now);
+    let old = zones
+        .iter()
+        .find(|zone| zone.buy && zone.line == 100.0)
+        .expect("an old unbreached sellside line must survive the warmup");
+    assert_eq!(old.origin_ms, start + 20 * span);
+    assert_eq!(old.known_ms, start + 62 * span);
+    assert!(zones.iter().all(|zone| zone.line != 110.0 || !zone.buy));
+    assert!(historical.frames["15m"].sellside.iter().any(|zone| {
+        zone.geometry.line == 110.0 && matches!(zone.sweep, Some(ZoneSweep::Breach(_)))
+    }));
+    assert!(historical
+        .entry_zones_for("15m", old.known_ms - 1)
+        .iter()
+        .all(|zone| zone.line != old.line || !zone.buy));
+    let mut present = Review::for_entry(&settings).unwrap();
+    present.config.historical = false;
+    present.config.visible_levels = 3;
+    present.listing_ms = Some(start);
+    assert_eq!(stage(&mut present, now), ENTRY_HISTORY_BARS);
+    assert!(present
+        .entry_zones_for("15m", now)
+        .iter()
+        .all(|zone| { zone.line != old.line || !zone.buy }));
+    let config = historical.config.clone();
+    let mut restored = Review::restore(config, historical.checkpoint()).unwrap();
+    assert_eq!(stage(&mut restored, now), 0);
+    assert_eq!(stage(&mut restored, now + span), 1);
+    assert!(restored.entry_zones_for("15m", now + span).contains(old));
+    assert!(restored.entry_zones_for("1h", now + span).is_empty());
+}
+
 fn same(actual: &Value, expected: &Value, path: &str) {
     match expected {
         Value::Number(n) if n.is_f64() => {
