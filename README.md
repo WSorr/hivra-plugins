@@ -137,11 +137,19 @@ The published dev.4 ZIP is built from the
 builds from `main` are development candidates, not replacements for the
 published ZIP pinned by Discovery.
 
+The historical candidate uses JackV's `Historical` mode and keeps up to 50
+levels per side. A new Start replays up to 5,000 closed candles on the selected
+timeframe. Compare the same BingX perpetual, timeframe, Detection Length and
+Margin on both sides. A swept level may remain drawn but cannot trigger a new
+order. Existing assignments are not silently migrated to the new snapshot.
+
 Build the package and run the offline mock against its extracted WASM:
 
 ```sh
 ./scripts/build_plugin_zip.sh jack_ventura_plugin
-unzip -p dist/plugins/jack_ventura_plugin-0.3.0-dev.4.zip plugin/module.wasm > /tmp/jack-product.wasm
+version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["release_version"])' \
+  plugins/jack_ventura_plugin/manifest.json)
+unzip -p "dist/plugins/jack_ventura_plugin-$version.zip" plugin/module.wasm > /tmp/jack-product.wasm
 node plugins/jack_ventura_plugin/tests/mock/product.cjs /tmp/jack-product.wasm
 ```
 
