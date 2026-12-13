@@ -229,6 +229,27 @@ function proveAlreadyPassed() {
   console.log('PASS already crossed add-on is skipped without repricing; sibling remains passive');
 }
 
+function provePendingLimitKeepsHistoryCurrent() {
+  const venue = new ProductVenue(true,true);
+  const s = workspace(venue);
+  s.advance('open');
+  s.start();
+  waitForCycles(s,()=>venue.sent.length===1,150);
+  const first = venue.orders.get(venue.sent[0]);
+  const before = JSON.stringify(first);
+  const calls = venue.calls.length;
+  venue.now = ANCHOR+STEP+15_000;
+  waitForCycles(s,()=>s.state().first_sweep.review.frames['5m'].calculation.last_open===ANCHOR,4);
+  assert.equal(venue.calls.slice(calls).filter(c=>c.background && c.interval==='5m').length,1);
+  assert.equal(venue.sent.length,1);
+  assert.equal(JSON.stringify(first),before);
+
+  const subsequentCalls = venue.calls.length;
+  for(let i=0;i<4;i++) s.run();
+  assert(!venue.calls.slice(subsequentCalls).some(c=>c.path.endsWith('/quote/klines')));
+  console.log('PASS closed candle advances while the first limit rests; accepted order is unchanged');
+}
+
 function proveRestartAndSameContractClear() {
   const venue = new ProductVenue(true,true);
   const s = workspace(venue);
@@ -272,5 +293,6 @@ if (require.main === module) {
   proveSweep(true,false);
   proveSweep(true,true,true);
   proveAlreadyPassed();
+  provePendingLimitKeepsHistoryCurrent();
   proveRestartAndSameContractClear();
 }

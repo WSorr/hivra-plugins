@@ -225,6 +225,8 @@ fn candle_request(page: &CandlePage, symbol: &str, now: i64) -> Value {
 #[derive(Clone, Serialize, Deserialize)]
 enum Step {
     Clock,
+    #[cfg(feature = "jack-product")]
+    PendingLimitClock,
     Book(i64),
     ManagedBook,
     History(i64),
@@ -348,6 +350,14 @@ fn open_orders_request(symbol: &str, now: i64) -> Value {
     } else {
         io(OPEN, "GET", &[("symbol", symbol.into())], true, now)
     }
+}
+
+fn venue_clock_request(step: Step, now: i64) -> R<(Step, Value)> {
+    let path = VENUE_CLOCK_URL
+        .split_once(".com")
+        .map(|(_, path)| path)
+        .ok_or("Venue clock path is unavailable")?;
+    Ok((step, io(path, "GET", &[], false, now)))
 }
 
 fn response(result: &Value) -> R<Value> {
@@ -1622,6 +1632,28 @@ fn entry_only_position(
             }
         }
         .into();
+        #[cfg(feature = "jack-product")]
+        if c.new_entries
+            && plan.orders.len() == 1
+            && plan.orders[0].leg.status == Status::Open
+            && plan.orders[0].leg.exchange_id.is_some()
+        {
+            // Reconcile the limit and position first. Market reads below cannot
+            // select another entry or delay the add-ons on a confirmed fill.
+            let settings = &c.engine.settings;
+            if let Some(read) = &runner.history_read {
+                let clock = match read {
+                    HistoryRead::Listing(clock) | HistoryRead::Page(clock, _) => *clock,
+                };
+                return runner.history(clock, settings, now);
+            }
+            if !runner
+                .review
+                .entry_snapshot_ready(&settings.zone_timeframe, now)
+            {
+                return venue_clock_request(Step::PendingLimitClock, now).map(Some);
+            }
+        }
         return Ok(None);
     }
     Ok(Some((
@@ -2471,6 +2503,11 @@ fn receive(
                 Step::Book(clock),
                 io(ENTRY_BOOK, "GET", &symbol_field, false, now),
             )))
+        }
+        #[cfg(feature = "jack-product")]
+        Step::PendingLimitClock => {
+            let clock = crate::paper::venue_time(&service_response(result)?)?;
+            runner.history(clock, &c.engine.settings, now)
         }
         Step::Book(clock) => {
             let quote = book_quote(result, symbol)?;
@@ -4060,11 +4097,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                     ),
                 ))
             } else {
-                let path = VENUE_CLOCK_URL
-                    .split_once(".com")
-                    .map(|(_, path)| path)
-                    .ok_or("Venue clock path is unavailable")?;
-                Some((Step::Clock, io(path, "GET", &[], false, now)))
+                Some(venue_clock_request(Step::Clock, now)?)
             }
         }
         RESULT => {
