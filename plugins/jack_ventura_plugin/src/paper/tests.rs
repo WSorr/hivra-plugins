@@ -104,6 +104,8 @@ fn entry_history_retains_old_unbreached_lines_not_shown_in_present_mode() {
         count
     };
     let mut historical = Review::for_entry(&settings).unwrap();
+    assert!(historical.config.historical);
+    assert_eq!(historical.config.visible_levels, 50);
     historical.listing_ms = Some(start);
     assert_eq!(stage(&mut historical, now), ENTRY_HISTORY_BARS);
     assert!(historical.entry_snapshot_ready("15m", now));
