@@ -1038,12 +1038,9 @@ impl Review {
             signal_timeframe: settings.zone_timeframe.clone(),
             detection_length: settings.detection_length,
             margin: settings.margin,
-            historical: !cfg!(feature = "jack-product"),
-            visible_levels: if cfg!(feature = "jack-product") {
-                3
-            } else {
-                50
-            },
+            // Replay older active zones instead of using the chart's Present window.
+            historical: true,
+            visible_levels: 50,
             ..Configuration::default()
         };
         Ok(Self {
