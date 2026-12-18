@@ -29,8 +29,14 @@
           if (input.method !== 'GET') {
             assert.equal(input.method,'POST');
             assert(url.pathname.endsWith('/trade/order'));
-            assert.equal(url.searchParams.get('type'),'LIMIT');
-            assert.equal(url.searchParams.get('timeInForce'),'PostOnly');
+            if (url.searchParams.get('type') === 'STOP_MARKET') {
+              assert.equal(url.searchParams.get('closePosition'),'true');
+              assert(!url.searchParams.has('clientOrderId'));
+              assert(!url.searchParams.has('reduceOnly'));
+            } else {
+              assert.equal(url.searchParams.get('type'),'LIMIT');
+              assert.equal(url.searchParams.get('timeInForce'),'PostOnly');
+            }
           }
           const {status,body} = venue.answer({id:'transport',method:input.method,url:input.url,
             auth:input.signed ? {} : undefined});

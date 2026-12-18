@@ -360,6 +360,9 @@ pub(super) struct StageOnePlan {
     #[cfg(feature = "live-first-sweep-v2-entry-only")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) hybrid: Option<hybrid::HybridEntry>,
+    #[cfg(feature = "jack-product")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) zone_stop: Option<super::first_sweep_runner::zone_stop::ZoneStop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) crossing: Option<(Quote, Quote)>,
     #[serde(default)]
@@ -484,6 +487,8 @@ impl StageOnePlan {
             position_side: PositionSide::Both,
             #[cfg(feature = "live-first-sweep-v2-entry-only")]
             hybrid,
+            #[cfg(feature = "jack-product")]
+            zone_stop: None,
             crossing: None,
             position_confirmed: false,
             stops: Vec::new(),

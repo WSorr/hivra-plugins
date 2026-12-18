@@ -219,12 +219,25 @@ void main() {
       final activated = await status();
       expect(
         activated['sent'],
-        hasLength(3),
+        hasLength(4),
         reason: activation['details'].toString(),
       );
       expect(activated['historyReads'], initialHistoryReads);
       final beforeStop = activated['orders'] as List;
-      expect(beforeStop.map((o) => o['status']), ['FILLED', 'NEW', 'NEW']);
+      expect(beforeStop.map((o) => o['status']), [
+        'FILLED',
+        'NEW',
+        'NEW',
+        'NEW',
+      ]);
+      expect(beforeStop.map((o) => o['type']), [
+        'LIMIT',
+        'STOP_MARKET',
+        'LIMIT',
+        'LIMIT',
+      ]);
+      expect(beforeStop[1]['closePosition'], isTrue);
+      expect(beforeStop[1]['origQty'], beforeStop.first['executedQty']);
       final stopped = await runtime.setWorkspaceExecution(
         record: record,
         enabled: false,
@@ -247,25 +260,26 @@ void main() {
       expect(reopened['message'], contains('remain manual'));
       final switched = await approve('ETH-USDT', '15m');
       expect(switched['message'], isNot(contains('DOGE-USDT')));
-      await untilOrders(4, 180);
+      await untilOrders(5, 180);
       final after = (await status())['orders'] as List;
-      expect(after.take(3), beforeStop);
-      expect(after[3]['symbol'], 'ETH-USDT');
-      expect(after[3]['status'], 'NEW');
+      expect(after.take(4), beforeStop);
+      expect(after[4]['symbol'], 'ETH-USDT');
+      expect(after[4]['status'], 'NEW');
       expect(ffiChecked, isTrue);
       final proof = {
         'zip_sha256': digest,
         'wasm_sha256': expectedModule,
         'earlier_limits_untouched': true,
         'both_add_ons_in_l1_fill_cycle': true,
+        'stop_confirmed_in_l1_fill_cycle': true,
         'candle_reads_on_activation': 0,
         'doge_orders': beforeStop,
-        'eth_order': after[3],
+        'eth_order': after[4],
       };
       await File('$path/isolated-hivra-orders.json')
           .writeAsString(jsonEncode(proof));
       print(
-        'PASS isolated Hivra ZIP: both add-ons on L1 fill; Stop and a new ETH 15m order',
+        'PASS isolated Hivra ZIP: SL and both add-ons on L1 fill; Stop and a new ETH 15m order',
       );
     },
     timeout: const Timeout(Duration(minutes: 4)),

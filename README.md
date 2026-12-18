@@ -101,9 +101,9 @@ In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog �
 Local ZIP installation remains a development path.
 
 For Jack testing, refresh Discovery and select
-**Jack Ventura 0.3.0-dev.5.history.1 (Test)**.
+**Jack Ventura 0.3.0-dev.6 (Test)**.
 The card installs the signed catalog's pinned
-[Jack Ventura 0.3.0-dev.5.history.1 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.5.history.1),
+[Jack Ventura 0.3.0-dev.6 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.6),
 an unsigned test prerelease and the only Jack card in Discovery. Installing it
 does not start trading.
 
@@ -123,17 +123,17 @@ when its version becomes the default.
   excerpts/file lists and stops visibly at its page budget. This repairs news
   preparation from large commits without increasing host limits or rebuilding
   Capsule. The signed catalog above binds its canonical 0.8.6 package.
-- `hivra.contract.jack-ventura.v1` (Jack Ventura 0.3.0-dev.5.history.1): select a
+- `hivra.contract.jack-ventura.v1` (Jack Ventura 0.3.0-dev.6): select a
   symbol, timeframe and margin, then Start. Jack places one passive limit at
-  the confirmed liquidity line. It fixes up to two add-on prices from the
-  pre-entry volume profile and submits eligible passive add-ons when the first
-  limit fills, without waiting for another candle. Earlier orders and
-  positions remain under manual management after replacement or Stop.
+  the confirmed liquidity line. After a confirmed first fill, Jack submits a
+  stop 0.1% beyond the zone. It fixes up to two passive add-on prices from
+  pre-entry volume or falls back to closed 1m sweep volume. Earlier orders
+  and positions remain under manual management after replacement or Stop.
 
 ### Verify Jack Ventura offline
 
 The published test ZIP is built from the
-`jack-ventura-0.3.0-dev.5.history.1` tag by the canonical Linux CI builder.
+`jack-ventura-0.3.0-dev.6` tag by the canonical Linux CI builder.
 Discovery pins the exact release ZIP by SHA-256; a local build does not
 replace those release bytes.
 
@@ -151,7 +151,16 @@ version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["relea
   plugins/jack_ventura_plugin/manifest.json)
 unzip -p "dist/plugins/jack_ventura_plugin-$version.zip" plugin/module.wasm > /tmp/jack-product.wasm
 node plugins/jack_ventura_plugin/tests/mock/product.cjs /tmp/jack-product.wasm
+node plugins/jack_ventura_plugin/tests/mock/product-zil-sweep-replay.cjs \
+  "dist/plugins/jack_ventura_plugin-$version.zip" /tmp/jack-zil-15m.json
 ```
+
+The dev.6 candidate leaves the first passive entry unchanged. For new attempts,
+the first confirmed fill arms a position stop 0.1% beyond the zone, rounded
+outward to the exchange tick. If the confirmed pre-entry profile has no usable
+volume, Jack estimates add-on prices from closed 1m candles inside the zone.
+It posts those fixed prices only when the limits can rest passively. TP remains
+manual; older assignments are not adopted by the new protection path.
 
 The mock uses synthetic quotes and order responses. Do not run these checks
 with a working Capsule or exchange credentials.
