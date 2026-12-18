@@ -73,17 +73,19 @@ class RecordedVenue extends Venue {
   order(fields) {
     const order = super.order(fields);
     order.placed = this.now;
-    this.events.push({kind:'mock_acceptance',at:local(this.now),price:+order.price,quantity:+order.origQty,id:order.orderID});
+    this.events.push({kind:order.closePosition?'mock_stop':'mock_acceptance',
+      at:local(this.now),price:+order.price,trigger:+order.stopPrice,
+      quantity:+order.origQty,id:order.orderID});
     return order;
   }
 
   observeMinute(candle, observedAt) {
-    const preEntry = this.sent.length === 0;
+    const preEntry = this.singleLimits.length === 0;
     const price = +(preEntry ? candle.close : candle.low);
     this.bid = round(price-tick);
     this.ask = preEntry ? round(price+tick) : price;
     for (const order of this.orders.values()) {
-      if (order.status === 'NEW' && order.placed <= candle.time && +order.price > +candle.low) {
+      if (order.type === 'LIMIT' && order.status === 'NEW' && order.placed <= candle.time && +order.price > +candle.low) {
         assert.equal(order.side,'BUY');
         this.fill(order.clientOrderId,+order.origQty);
         this.events.push({kind:'mock_fill',at:local(observedAt),price:+order.price,quantity:+order.origQty,id:order.orderID});
@@ -100,7 +102,7 @@ let acceptedAtFirstFill;
 let capturedProfile;
 let sameCycleRequests;
 for (let t=time('09:00');t<=time('12:55');t+=5000) {
-  if (venue.sent.length && t%minute) continue;
+  if (venue.singleLimits.length && t%minute) continue;
   const bar = minutes.get(t-t%minute-minute);
   assert(bar,'Missing 1m recorded candle '+local(t));
   const firstBefore = venue.orders.get(venue.sent[0])?.status;
@@ -110,7 +112,7 @@ for (let t=time('09:00');t<=time('12:55');t+=5000) {
   const activation = firstNow==='FILLED' && firstBefore!=='FILLED';
   venue.now = t-5000;
   s.run();
-  if (venue.sent.length===1) {
+  if (venue.singleLimits.length===1) {
     const plan = s.state().first_sweep.stage_one;
     assert.equal(plan.zone.known_ms,known);
     capturedProfile ??= plan.hybrid.FrozenDepth.selection.slots.map(slot=>slot.Limit.price);
@@ -118,22 +120,25 @@ for (let t=time('09:00');t<=time('12:55');t+=5000) {
   }
   if (activation) {
     assert.equal(t,time('10:27'));
-    assert.equal(venue.sent.length,3,s.view().details);
+    assert.equal(venue.singleLimits.length,3,s.view().details);
     const requests = venue.calls.slice(start);
     assert(!requests.some(r=>r.path.endsWith('/quote/klines')));
     assert.equal(requests.filter(r=>r.path.endsWith('/quote/bookTicker')).length,1);
-    assert.equal(requests.filter(r=>r.method==='POST').length,2);
+    assert.equal(requests.filter(r=>r.method==='POST').length,3);
     sameCycleRequests = requests.map(({method,path})=>({method,path}));
     acceptedAtFirstFill = venue.events.filter(e=>e.kind==='mock_acceptance').slice(1);
   }
 }
 
 assert(acceptedAtFirstFill && capturedProfile);
-const orders = [...venue.orders.values()];
+const orders = venue.singleLimits.map(id=>venue.orders.get(id));
 assert.deepEqual(orders.map(order=>+order.price),[0.02417,0.02409,0.02399]);
 assert(orders.every(order=>order.type==='LIMIT' && order.timeInForce==='PostOnly' && order.status==='FILLED'));
 assert(orders.reduce((sum,o)=>sum+o.price*o.origQty/30,0)<=1);
 assert.equal(orders.length,3);
+const stops=[...venue.orders.values()].filter(o=>o.closePosition);
+assert.equal(stops.length,1);
+assert.equal(stops[0].status,'NEW');
 const profileReads = venue.calls.filter(call=>call.profile);
 assert.equal(profileReads.length,3);
 assert.equal(profileReads.at(-1).until,known);

@@ -43,10 +43,137 @@ impl AddOn {
     }
 }
 
+#[cfg(feature = "jack-product")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(in crate::service) struct SweepDepth {
+    profile: EntryProfile,
+    start_ms: i64,
+    pending: Option<CandlePage>,
+    #[serde(default)]
+    in_flight: bool,
+    retry_at: i64,
+    levels: [Option<AddOn>; 2],
+    sized: [bool; 2],
+    per_leg_cap: Option<f64>,
+}
+
+#[cfg(feature = "jack-product")]
+impl SweepDepth {
+    const MINUTE: i64 = 60_000;
+    const MAX_SWEEP_MS: i64 = 60 * Self::MINUTE;
+
+    fn new(zone: &EntryZone, fill_at: i64) -> Option<Self> {
+        let start_ms = fill_at.div_euclid(Self::MINUTE) * Self::MINUTE;
+        let window = EntryZone {
+            origin_ms: start_ms,
+            known_ms: start_ms + Self::MINUTE,
+            ..zone.clone()
+        };
+        Some(Self {
+            profile: EntryProfile::new(&window, "1m")?,
+            start_ms,
+            pending: None,
+            in_flight: false,
+            retry_at: 0,
+            levels: [None, None],
+            sized: [false, false],
+            per_leg_cap: None,
+        })
+    }
+
+    pub(in crate::service) fn page(&mut self, zone: &EntryZone, now: i64) -> Option<CandlePage> {
+        if self.levels.iter().all(Option::is_some) || now < self.retry_at {
+            return None;
+        }
+        let closed = now
+            .saturating_sub(CANDLE_SETTLE_MS)
+            .div_euclid(Self::MINUTE)
+            * Self::MINUTE;
+        let window = EntryZone {
+            known_ms: closed.min(self.start_ms + Self::MAX_SWEEP_MS),
+            ..zone.clone()
+        };
+        if self.pending.is_none() {
+            self.pending = self.profile.next_page(&window, "1m");
+        }
+        self.pending.clone()
+    }
+
+    pub(in crate::service) fn receive(
+        &mut self,
+        zone: &EntryZone,
+        first: f64,
+        precision: u32,
+        result: &Value,
+        now: i64,
+    ) {
+        self.in_flight = result["outcome"] == "pending";
+        if self.in_flight {
+            return;
+        }
+        let Some(page) = self.pending.take() else {
+            return;
+        };
+        let window = EntryZone {
+            known_ms: page.end_ms,
+            ..zone.clone()
+        };
+        if service_response(result)
+            .and_then(|raw| self.profile.ingest(&window, "1m", &page, &raw))
+            .is_err()
+        {
+            self.retry_at = now.saturating_add(CANDLE_SETTLE_MS);
+            self.pending = Some(page);
+            return;
+        }
+        for (saved, proposed) in self
+            .levels
+            .iter_mut()
+            .zip(self.profile.selection(&window, first, precision))
+        {
+            if saved.is_none() {
+                if let BandLimit::Limit { band, price } = proposed {
+                    *saved = Some(AddOn::Limit { band, price });
+                }
+            }
+        }
+    }
+
+    pub(in crate::service) fn outstanding_page(&self) -> Option<CandlePage> {
+        self.pending.clone().filter(|_| self.in_flight)
+    }
+
+    fn size(
+        &mut self,
+        account: &crate::AccountSnapshot,
+        available: f64,
+    ) -> [Option<(f64, f64)>; 2] {
+        let share = *self.per_leg_cap.get_or_insert(available / 2.0);
+        std::array::from_fn(|i| {
+            let Some(AddOn::Limit { band, price }) = self.levels[i] else {
+                return None;
+            };
+            if self.sized[i] {
+                return None;
+            }
+            self.sized[i] = true;
+            match entry_only_quantities(account, [price], share.min(available)) {
+                Ok([quantity]) => Some((price, quantity)),
+                Err(_) => {
+                    self.levels[i] = Some(AddOn::InsufficientMargin { band });
+                    None
+                }
+            }
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(in crate::service) enum HybridEntry {
     #[cfg(feature = "jack-product")]
     WaitingForClosedSweep,
+    #[cfg(feature = "jack-product")]
+    SweepDepth(SweepDepth),
     #[cfg(feature = "jack-product")]
     FrozenDepth {
         rows: [f64; VOLUME_PROFILE_ROWS],
@@ -85,6 +212,21 @@ pub(in crate::service) enum HybridEntry {
 }
 
 impl HybridEntry {
+    #[cfg(feature = "jack-product")]
+    pub(in crate::service) fn sweep_depth(
+        &mut self,
+        zone: &EntryZone,
+        fill_at: i64,
+    ) -> Option<&mut SweepDepth> {
+        if matches!(self, Self::WaitingForClosedSweep) {
+            *self = Self::SweepDepth(SweepDepth::new(zone, fill_at)?);
+        }
+        match self {
+            Self::SweepDepth(depth) => Some(depth),
+            _ => None,
+        }
+    }
+
     pub(in crate::service) fn needs_book(&self) -> bool {
         matches!(
             self,
@@ -156,6 +298,7 @@ impl HybridEntry {
         Ok(())
     }
 
+    #[cfg(not(feature = "jack-product"))]
     pub(in crate::service) fn begin_volume_read(
         &mut self,
         venue_ms: i64,
@@ -283,15 +426,23 @@ impl HybridEntry {
     }
 
     pub(in crate::service) fn may_add(&self, has_planned_orders: bool) -> bool {
-        let selection = match self {
-            #[cfg(feature = "jack-product")]
-            Self::FrozenDepth { selection, .. } => selection,
-            Self::Confirmed {
-                selection: Some(selection),
-                ..
-            } => selection,
-            _ => return false,
-        };
+        let selection =
+            match self {
+                #[cfg(feature = "jack-product")]
+                Self::SweepDepth(depth) => {
+                    return has_planned_orders
+                        || depth.levels.iter().zip(depth.sized).any(|(slot, sized)| {
+                            !sized && matches!(slot, Some(AddOn::Limit { .. }))
+                        });
+                }
+                #[cfg(feature = "jack-product")]
+                Self::FrozenDepth { selection, .. } => selection,
+                Self::Confirmed {
+                    selection: Some(selection),
+                    ..
+                } => selection,
+                _ => return false,
+            };
         has_planned_orders
             || (!selection.sized
                 && selection
@@ -306,6 +457,8 @@ impl HybridEntry {
         available: f64,
     ) -> [Option<(f64, f64)>; 2] {
         let selection = match self {
+            #[cfg(feature = "jack-product")]
+            Self::SweepDepth(depth) => return depth.size(account, available),
             #[cfg(feature = "jack-product")]
             Self::FrozenDepth { selection, .. } => selection,
             Self::Confirmed {
@@ -338,7 +491,18 @@ impl HybridEntry {
         match self {
             #[cfg(feature = "jack-product")]
             Self::WaitingForClosedSweep => {
-                "Earlier first limit has no frozen entry profile.".into()
+                "No usable pre-entry volume. After L1 fills, read closed 1m sweep volume.".into()
+            }
+            #[cfg(feature = "jack-product")]
+            Self::SweepDepth(depth) => {
+                let mut status = "Using closed 1m sweep volume inside the zone.".to_owned();
+                for (i, slot) in depth.levels.iter().enumerate() {
+                    let note = slot
+                        .as_ref()
+                        .map_or_else(|| "Waiting for sweep volume".into(), AddOn::description);
+                    status.push_str(&format!("\nAdd-on {} · {note}.", i + 2));
+                }
+                status
             }
             #[cfg(feature = "jack-product")]
             Self::FrozenDepth { rows, selection } => {

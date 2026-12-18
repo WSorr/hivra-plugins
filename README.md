@@ -151,7 +151,16 @@ version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["relea
   plugins/jack_ventura_plugin/manifest.json)
 unzip -p "dist/plugins/jack_ventura_plugin-$version.zip" plugin/module.wasm > /tmp/jack-product.wasm
 node plugins/jack_ventura_plugin/tests/mock/product.cjs /tmp/jack-product.wasm
+node plugins/jack_ventura_plugin/tests/mock/product-zil-sweep-replay.cjs \
+  "dist/plugins/jack_ventura_plugin-$version.zip" /tmp/jack-zil-15m.json
 ```
+
+The dev.6 candidate leaves the first passive entry unchanged. For new attempts,
+the first confirmed fill arms a position stop 0.1% beyond the zone, rounded
+outward to the exchange tick. If the confirmed pre-entry profile has no usable
+volume, Jack estimates add-on prices from closed 1m candles inside the zone.
+It posts those fixed prices only when the limits can rest passively. TP remains
+manual; older assignments are not adopted by the new protection path.
 
 The mock uses synthetic quotes and order responses. Do not run these checks
 with a working Capsule or exchange credentials.

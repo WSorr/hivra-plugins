@@ -93,6 +93,14 @@ jobs:
           cargo test --workspace --locked
           python3 scripts/validate_catalog.py --self-test --dist-dir dist/candidate-a --allow-unbound-artifacts
 
+      - name: Replay Jack with the exact candidate ZIP
+        run: |
+          set -- dist/candidate-a/jack_ventura_plugin-*.zip
+          test "$#" -eq 1
+          unzip -p "$1" plugin/module.wasm > "$RUNNER_TEMP/jack-product.wasm"
+          node plugins/jack_ventura_plugin/tests/mock/product.cjs "$RUNNER_TEMP/jack-product.wasm"
+          node plugins/jack_ventura_plugin/tests/mock/product-zil-sweep-replay.cjs "$1" "$RUNNER_TEMP/jack-zil-15m.json"
+
       - name: Require catalog binding for release tag
         if: startsWith(github.ref, 'refs/tags/')
         run: |
