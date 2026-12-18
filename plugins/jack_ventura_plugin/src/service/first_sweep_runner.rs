@@ -191,6 +191,33 @@ struct ProfileRead {
 }
 
 #[cfg(feature = "jack-product")]
+#[derive(Clone, Serialize, Deserialize)]
+struct AddOnRecheck {
+    quote: Quote,
+    account: Option<crate::AccountSnapshot>,
+    position_at: i64,
+}
+
+#[cfg(feature = "jack-product")]
+impl AddOnRecheck {
+    fn request(
+        symbol: &str,
+        quote: Quote,
+        account: Option<crate::AccountSnapshot>,
+        now: i64,
+    ) -> (Step, Value) {
+        (
+            Step::AddOnPosition(Self {
+                quote,
+                account,
+                position_at: now,
+            }),
+            io(POSITIONS, "GET", &[("symbol", symbol.into())], true, now),
+        )
+    }
+}
+
+#[cfg(feature = "jack-product")]
 impl ProfileRead {
     fn request(self, symbol: &str, now: i64) -> (Step, Value) {
         let request = candle_request(&self.page, symbol, now);
@@ -252,6 +279,10 @@ enum Step {
     ZoneStopPosted,
     #[cfg(feature = "jack-product")]
     ZoneStopExact,
+    #[cfg(feature = "jack-product")]
+    AddOnPosition(AddOnRecheck),
+    #[cfg(feature = "jack-product")]
+    AddOnStop(AddOnRecheck),
     #[cfg(feature = "jack-product")]
     SweepDepth(i64),
     #[cfg(feature = "jack-product")]
@@ -1577,7 +1608,7 @@ fn product_add_on_preflight(
         || !(position_checked_at..=position_checked_at.saturating_add(15_000)).contains(&now)
         || !plan.position_confirmed
         || plan.exiting
-        || plan.zone_stop.as_ref().is_some_and(|stop| !stop.working())
+        || !plan.zone_stop.as_ref().is_some_and(|stop| stop.working())
         || first.status != Status::Filled
         || !first.terminal_confirmed
         || !plan.hybrid.as_ref().is_some_and(|h| h.may_add(has_planned))
@@ -1593,7 +1624,7 @@ fn product_add_on_preflight(
         .take()
         .filter(|q| q.validate(now).is_ok())
     {
-        return entry_only_add_on(runner, c, symbol, quote, position_checked_at, None, now);
+        return Ok(Some(AddOnRecheck::request(symbol, quote, None, now)));
     }
     let quote = runner.last_quote.ok_or("Missing first-limit quote")?;
     Ok(Some((
@@ -1659,6 +1690,18 @@ fn product_position(
 }
 
 #[cfg(feature = "live-first-sweep-v2-entry-only")]
+fn entry_position_quantity(plan: &StageOnePlan, symbol: &str, raw: &Value) -> R<f64> {
+    let expected_side = (!plan.position_side.is_both()).then(|| plan.position_side.as_str());
+    let positions = scoped_positions(raw, symbol, expected_side)?;
+    let direction = if plan.zone.buy { "long" } else { "short" };
+    match positions.as_array().unwrap().as_slice() {
+        [] => Ok(0.0),
+        [row] if row["side"] == direction => number(&row["quantity"]),
+        _ => Err("Conflicting position on this contract".into()),
+    }
+}
+
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
 fn entry_only_position(
     runner: &mut Runner,
     c: &Checkpoint,
@@ -1671,14 +1714,7 @@ fn entry_only_position(
         return Err("Position evidence is stale".into());
     }
     let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
-    let expected_side = (!plan.position_side.is_both()).then(|| plan.position_side.as_str());
-    let positions = scoped_positions(raw, symbol, expected_side)?;
-    let direction = if plan.zone.buy { "long" } else { "short" };
-    let quantity = match positions.as_array().unwrap().as_slice() {
-        [] => 0.0,
-        [row] if row["side"] == direction => number(&row["quantity"])?,
-        _ => return Err("Conflicting position on this contract".into()),
-    };
+    let quantity = entry_position_quantity(plan, symbol, raw)?;
     let filled: f64 = plan.orders.iter().map(|order| order.leg.filled).sum();
     if quantity > 0.0 {
         if filled <= 0.0 || !crate::same_price(quantity, filled) {
@@ -1840,7 +1876,7 @@ fn entry_only_add_on(
             Some(HybridEntry::FrozenDepth { .. } | HybridEntry::SweepDepth(_))
         )
         || plan.exiting
-        || plan.zone_stop.as_ref().is_some_and(|stop| !stop.working())
+        || !plan.zone_stop.as_ref().is_some_and(|stop| stop.working())
     {
         return Err(
             "Add-ons require the full first fill and confirmed volume and protection".into(),
@@ -2789,6 +2825,31 @@ fn receive(
         Step::CheckOrders(quote) => {
             let raw = response(result)?;
             let orders = scoped_open_orders(&raw, symbol)?;
+            #[cfg(feature = "jack-product")]
+            let is_working_stop = |row: &Value| {
+                runner.stage_one.as_ref().is_some_and(|plan| {
+                    plan.zone_stop.as_ref().is_some_and(|stop| stop.working())
+                        && order_status(row).is_ok_and(|status| status == Status::Open)
+                        && zone_stop::known_stop(plan).is_some_and(|stop| {
+                            stop.identifies(
+                                symbol,
+                                zone_stop::closing_side(plan.zone.buy),
+                                plan.position_side,
+                                plan.stop_reference,
+                                row,
+                            )
+                            .is_ok()
+                        })
+                })
+            };
+            #[cfg(feature = "jack-product")]
+            if quote.add_ons_checked_at.is_some() && !orders.iter().any(|row| is_working_stop(row))
+            {
+                runner.note =
+                    "The owned SL is not working in the order list · reconciling before add-ons."
+                        .into();
+                return Ok(None);
+            }
             let verified = orders.is_empty();
             #[cfg(feature = "live-first-sweep-v2-entry-only")]
             let verified = verified
@@ -2799,20 +2860,7 @@ fn receive(
                                 return false;
                             };
                             #[cfg(feature = "jack-product")]
-                            if plan.zone_stop.as_ref().is_some_and(|stop| stop.working())
-                                && zone_stop::known_stop(plan).is_some_and(|stop| {
-                                    stop.exchange_id.as_ref() == Some(&id)
-                                        && stop
-                                            .identifies(
-                                                symbol,
-                                                zone_stop::closing_side(plan.zone.buy),
-                                                plan.position_side,
-                                                plan.stop_reference,
-                                                row,
-                                            )
-                                            .is_ok()
-                                })
-                            {
+                            if is_working_stop(row) {
                                 return true;
                             }
                             plan.orders.iter().any(|order| {
@@ -3006,13 +3054,21 @@ fn receive(
                 return Err("Refresh the confirmed zone snapshot before passive entry".into());
             }
             #[cfg(feature = "live-first-sweep-v2-entry-only")]
-            if let Some(position_checked_at) = candidate.add_ons_checked_at {
+            if let Some(_position_checked_at) = candidate.add_ons_checked_at {
+                #[cfg(feature = "jack-product")]
+                return Ok(Some(AddOnRecheck::request(
+                    symbol,
+                    new_quote,
+                    Some(account),
+                    now,
+                )));
+                #[cfg(not(feature = "jack-product"))]
                 return entry_only_add_on(
                     runner,
                     c,
                     symbol,
                     new_quote,
-                    position_checked_at,
+                    _position_checked_at,
                     Some(&account),
                     now,
                 );
@@ -3311,7 +3367,27 @@ fn receive(
             Ok(zone_stop::read(plan, symbol, now))
         }
         #[cfg(feature = "jack-product")]
-        Step::ZoneStopExact => {
+        Step::AddOnPosition(mut check) => {
+            if !(check.position_at..=check.position_at.saturating_add(15_000)).contains(&now) {
+                return Err("Position evidence expired before add-on submission".into());
+            }
+            let plan = runner.stage_one.as_ref().ok_or("Missing staged entry")?;
+            let quantity = entry_position_quantity(plan, symbol, &response(result)?)?;
+            let filled = plan.orders.iter().map(|order| order.leg.filled).sum();
+            if quantity <= 0.0 || !crate::same_price(quantity, filled) {
+                runner.note = "Position changed during add-on checks · no limit sent.".into();
+                return Ok(None);
+            }
+            check.position_at = now;
+            Ok(zone_stop::read_with(
+                plan,
+                symbol,
+                now,
+                Step::AddOnStop(check),
+            ))
+        }
+        #[cfg(feature = "jack-product")]
+        Step::ZoneStopExact | Step::AddOnStop(_) => {
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
             let stop = plan.zone_stop.as_mut().ok_or("Missing zone stop")?;
             let order = stop.order.as_mut().ok_or("Missing dispatched zone stop")?;
@@ -3322,7 +3398,31 @@ fn receive(
                 plan.stop_reference,
                 &response(result)?,
             )?;
-            plan.exiting |= order.executed > 0.0;
+            let executed = order.executed > 0.0;
+            let working = stop.working();
+            if executed {
+                plan.exiting = true;
+                runner.add_on_preflight_quote = None;
+                if plan.orders.len() == 1 {
+                    if let Some(HybridEntry::SweepDepth(depth)) = &plan.hybrid {
+                        runner.finished_sweep_read = depth.outstanding_page();
+                    }
+                }
+                skip_hybrid_add_ons(plan, "The position stop executed");
+            }
+            if let Step::AddOnStop(check) = step {
+                if working && !plan.exiting {
+                    return entry_only_add_on(
+                        runner,
+                        c,
+                        symbol,
+                        check.quote,
+                        check.position_at,
+                        check.account.as_ref(),
+                        now,
+                    );
+                }
+            }
             Ok(read(Step::EntryOnlyPosition(now), POSITIONS))
         }
         #[cfg(feature = "jack-product")]
@@ -3367,8 +3467,13 @@ fn receive(
                     OPEN,
                 ));
             }
-            runner.entry_journal.observe(c.assignment_revision, quote);
-            entry_only_add_on(runner, c, symbol, quote, position_checked_at, None, now)
+            #[cfg(feature = "jack-product")]
+            return Ok(None);
+            #[cfg(not(feature = "jack-product"))]
+            {
+                runner.entry_journal.observe(c.assignment_revision, quote);
+                entry_only_add_on(runner, c, symbol, quote, position_checked_at, None, now)
+            }
         }
         #[cfg(feature = "live-first-sweep-v2-entry-only")]
         Step::HybridBook => {

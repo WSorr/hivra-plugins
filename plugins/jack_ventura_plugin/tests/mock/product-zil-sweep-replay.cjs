@@ -34,7 +34,7 @@ const rounded = value => +value.toFixed(7);
 const completed = t => +minutes.get(Math.floor(t/minute)*minute-minute).close;
 
 class RecordedVenue extends Venue {
-  constructor({missing, delay, loseStop}) {
+  constructor({missing, delay, loseStop, stopRace}) {
     super(before('22:15:28'),symbol);
     this.now = before('22:15:28');
     this.dualSidePosition = true;
@@ -43,6 +43,9 @@ class RecordedVenue extends Venue {
     this.missing = missing;
     this.windows = [];
     this.accepted = [];
+    this.stopRace = stopRace;
+    this.racedAt = null;
+    this.addOnQuoteSeen = false;
   }
 
   background(request) {
@@ -51,9 +54,32 @@ class RecordedVenue extends Venue {
     return super.background(request);
   }
 
+  triggerStopBeforeAddOn() {
+    const stop = [...this.orders.values()].find(o=>o.closePosition);
+    assert.equal(stop?.status,'NEW');
+    assert.equal(this.singleLimits.length,1);
+    assert(this.openQuantity>0);
+    this.racedAt=this.now;
+    this.moveBook(0.0008849,0.0008850);
+    assert.equal(stop.status,'FILLED');
+    assert.equal(this.openQuantity,0);
+    // Price returns to where a stale add-on would qualify as passive.
+    this.moveBook(0.0008805,0.0008806);
+  }
+
   answer(request) {
     const url = new URL(request.url);
     const q = url.searchParams;
+    if (this.stopRace && this.racedAt===null && this.windows.length) {
+      if (url.pathname.endsWith(this.stopRace)) this.triggerStopBeforeAddOn();
+      if (url.pathname.endsWith('/quote/bookTicker')) this.addOnQuoteSeen=true;
+      if (this.stopRace==='after-add-on-position' && this.addOnQuoteSeen &&
+          url.pathname.endsWith('/user/positions')) {
+        const reply=super.answer(request);
+        this.triggerStopBeforeAddOn();
+        return reply;
+      }
+    }
     if (url.pathname==='/openApi/swap/v3/quote/klines') {
       assert(!request.auth && request.method==='GET' && q.get('symbol')===symbol);
       const interval = q.get('interval');
@@ -99,8 +125,8 @@ class RecordedVenue extends Venue {
   }
 }
 
-function run({missing=false, delay=0, loseStop=false, partial=false}={}) {
-  const v = new RecordedVenue({missing,delay,loseStop});
+function run({missing=false, delay=0, loseStop=false, partial=false, stopRace=null}={}) {
+  const v = new RecordedVenue({missing,delay,loseStop,stopRace});
   const w = workspace(v,{zone_timeframe:'15m',detection_length:8,margin:6.9,entry_margin:3});
   w.advance('open');
   w.start(symbol);
@@ -153,6 +179,19 @@ function run({missing=false, delay=0, loseStop=false, partial=false}={}) {
     }
     if (w.view().details.includes('Waiting for a passive quote')) waited = true;
     if (t===after('09:05:00')) w.advance('open');
+    if (v.racedAt!==null) break;
+  }
+
+  if (stopRace) {
+    assert(v.racedAt!==null,'The stop must execute during add-on preflight');
+    const newLimits = () => v.accepted.filter(event=>event.type==='LIMIT' && event.at>=v.racedAt);
+    assert.equal(newLimits().length,0,`SL during ${stopRace} must not allow a new LIMIT`);
+    for (let i=0;i<3 && w.state().first_sweep.stage_one;i++) w.run();
+    assert.equal(newLimits().length,0);
+    assert.equal(v.openQuantity,0);
+    assert.equal(w.state().first_sweep.stage_one ?? null,null,'The stopped setup must be retired');
+    assert.match(w.view().details,/Stop loss filled/);
+    return {stopRace,slFilledAt:local(v.racedAt),limitsAfterStop:newLimits().length};
   }
 
   const limits = v.singleLimits.map(id=>v.orders.get(id));
@@ -192,10 +231,12 @@ function run({missing=false, delay=0, loseStop=false, partial=false}={}) {
     firstVolumeRead:v.windows.length ? local(v.windows[0].at) : null};
 }
 
-const results = [run(),run({missing:true,partial:true}),run({delay:60*minute}),run({loseStop:true})];
+const results = [run(),run({missing:true,partial:true}),run({delay:60*minute}),run({loseStop:true}),
+  run({stopRace:'/trade/openOrders'}),run({stopRace:'/quote/bookTicker'}),
+  run({stopRace:'after-add-on-position'})];
 const proof = {symbol,timeframe:'15m',version:manifest.release_version,
   sha256:createHash('sha256').update(fs.readFileSync(zip)).digest('hex'),
   mode:'Recorded public candles; synthetic book, accepted orders and executions; no network',
   results};
 fs.writeFileSync(output,JSON.stringify(proof,null,2)+'\n');
-console.log('PASS ZIL 15m: full/partial first fills, one SL, two volume add-ons, missing/slow candles and lost stop receipt.');
+console.log('PASS ZIL 15m: existing fill and volume cases plus no new limit after a stop during add-on preflight.');
