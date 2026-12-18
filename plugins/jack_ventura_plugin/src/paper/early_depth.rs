@@ -75,6 +75,11 @@ impl EntryProfile {
         self.rows
     }
 
+    #[cfg(feature = "jack-product")]
+    pub(crate) fn has_volume(&self) -> bool {
+        self.rows.iter().any(|&volume| volume > 0.0)
+    }
+
     pub(crate) fn selection(&self, zone: &EntryZone, first: f64, price_dp: u32) -> [BandLimit; 2] {
         if self.next_open != zone.known_ms {
             return [BandLimit::NoVolume, BandLimit::NoVolume];
@@ -123,6 +128,23 @@ impl EntryProfile {
                 _ => None,
             })
     }
+}
+
+#[cfg(feature = "jack-product")]
+pub(crate) fn zone_stop_trigger(zone: &EntryZone, price_dp: u32) -> f64 {
+    let scale = 10_f64.powi(price_dp as i32);
+    let ticks = zone.far * (if zone.buy { 0.999 } else { 1.001 }) * scale;
+    let whole = ticks.round();
+    let ticks = if (ticks - whole).abs() <= 4.0 * f64::EPSILON * ticks.abs() {
+        whole
+    } else {
+        ticks
+    };
+    (if zone.buy {
+        ticks.floor()
+    } else {
+        ticks.ceil()
+    }) / scale
 }
 
 #[cfg(feature = "paper-early-depth")]

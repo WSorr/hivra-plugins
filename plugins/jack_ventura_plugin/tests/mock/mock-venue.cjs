@@ -57,10 +57,11 @@ class Venue {
 
   order(fields) {
     assert(!fields.clientOrderId || !this.orders.has(fields.clientOrderId), 'An order ID was sent twice');
+    const positionStop = fields.closePosition === 'true';
     if ([true, 'true'].includes(this.dualSidePosition)) {
-      assert.equal(fields.positionSide, fields.side === 'BUY' ? 'LONG' : 'SHORT');
-      assert.equal(fields.type, 'LIMIT');
-      assert.equal(fields.timeInForce, 'PostOnly');
+      assert.equal(fields.positionSide, (fields.side === 'BUY') !== positionStop ? 'LONG' : 'SHORT');
+      assert.equal(fields.type, positionStop ? 'STOP_MARKET' : 'LIMIT');
+      if (!positionStop) assert.equal(fields.timeInForce, 'PostOnly');
       assert.equal(fields.reduceOnly, undefined);
     } else {
       assert.equal(fields.positionSide, 'BOTH');
@@ -70,6 +71,7 @@ class Venue {
       orderID:liveWire ? String(90071992547409930n + BigInt(this.orders.size)) : String(1000 + this.orders.size), type:fields.type, price:fields.price ?? '0',
       timeInForce:fields.timeInForce,
       stopPrice:fields.stopPrice ?? '0', reduceOnly:fields.reduceOnly === 'true',
+      ...(positionStop ? {closePosition:true,workingType:fields.workingType} : {}),
       origQty:fields.quantity, executedQty:'0', avgPrice:'0', status:'NEW',
     };
     this.orders.set(order.clientOrderId || order.orderID, order);
@@ -89,6 +91,7 @@ class Venue {
       (Number(order.executedQty) * Number(order.avgPrice) + quantity * price) / total);
     order.executedQty = String(total);
     order.status = total === Number(order.origQty) ? 'FILLED' : 'PARTIALLYFILLED';
+    order.updateTime = this.now;
     if (order.reduceOnly) this.openQuantity -= quantity;
     else {
       this.openQuantity += quantity;
@@ -106,6 +109,18 @@ class Venue {
       const price = Number(order.price);
       if (order.side === 'BUY' ? ask <= price : bid >= price) {
         this.fill(order.clientOrderId, Number(order.origQty) - Number(order.executedQty));
+      }
+    }
+    for (const order of this.orders.values()) {
+      if (!order.closePosition || order.status !== 'NEW' || this.openQuantity === 0) continue;
+      const direction = order.side === 'SELL' ? 'LONG' : 'SHORT';
+      assert.equal(direction, this.openSide);
+      if (order.side === 'SELL' ? bid <= +order.stopPrice : ask >= +order.stopPrice) {
+        order.executedQty = String(this.openQuantity);
+        order.avgPrice = String(order.side === 'SELL' ? bid : ask);
+        order.status = 'FILLED';
+        order.updateTime = this.now;
+        this.openQuantity = 0;
       }
     }
   }
@@ -237,7 +252,13 @@ class Venue {
             return this.mode === 'lost' ? {id:request.id,outcome:'unknown'} : success({order});
           }
           assert(['STOP_MARKET','TAKE_PROFIT_MARKET'].includes(q.type));
-          assert.equal(q.reduceOnly,'true');
+          if (q.closePosition === 'true') {
+            assert(liveWire);
+            assert.equal(q.type,'STOP_MARKET');
+            assert.equal(q.reduceOnly,undefined);
+            assert.equal(q.workingType,'CONTRACT_PRICE');
+            assert.equal(+q.quantity,this.openQuantity);
+          } else assert.equal(q.reduceOnly,'true');
           if (liveWire) assert.equal(q.clientOrderId,undefined);
           else assert.match(q.clientOrderId, /^[0-9a-f]{40}$/);
           assert(Number(q.quantity) <= this.openQuantity);
