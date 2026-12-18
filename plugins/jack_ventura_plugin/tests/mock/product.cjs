@@ -26,6 +26,16 @@ class ProductVenue extends Venue {
     assert.equal(request.method, 'GET');
     const instrument = url.searchParams.get('symbol');
     const frame = url.searchParams.get('interval');
+    if (frame === '1m') {
+      assert(request.background && !request.auth);
+      const start = +url.searchParams.get('startTime');
+      const end = +url.searchParams.get('endTime');
+      assert(end <= this.now - 15_000);
+      this.calls.push({method:'GET',path:url.pathname,interval:frame,background:true});
+      return venueCode(request,Array.from({length:(end-start)/60_000},(_,i) => ({
+        time:start+i*60_000,open:0.062,high:0.062,low:0.062,close:0.062,volume:0,
+      })));
+    }
     assert.equal(frame, instrument === 'ETH-USDT' ? '15m' : '5m');
     const step = frame === '5m' ? STEP : 3 * STEP;
     const anchor = frame === '5m' ? ANCHOR : Math.floor(this.now / step) * step;
@@ -91,9 +101,19 @@ function workspace(venue, preferences = {}) {
         assert.equal(request.method, 'POST');
         const url = new URL(request.url);
         assert(url.pathname.endsWith('/trade/order'));
-        assert.equal(url.searchParams.get('type'),'LIMIT');
-        assert.equal(url.searchParams.get('timeInForce'),'PostOnly');
-        for (const key of ['stopLoss','takeProfit','reduceOnly','stopPrice']) assert(!url.searchParams.has(key));
+        if (url.searchParams.get('type') === 'STOP_MARKET') {
+          assert.equal(url.searchParams.get('closePosition'),'true');
+          assert.equal(url.searchParams.get('workingType'),'CONTRACT_PRICE');
+          for (const key of ['clientOrderId','reduceOnly','takeProfit','stopLoss','timeInForce']) {
+            assert(!url.searchParams.has(key));
+          }
+        } else {
+          assert.equal(url.searchParams.get('type'),'LIMIT');
+          assert.equal(url.searchParams.get('timeInForce'),'PostOnly');
+          for (const key of ['stopLoss','takeProfit','reduceOnly','stopPrice','closePosition']) {
+            assert(!url.searchParams.has(key));
+          }
+        }
       }
       const result = request.background ? venue.background(request) : venue.answer(request);
       output = call(request.continuation, {result});
@@ -163,7 +183,15 @@ function proveSweep(buy, depthVolume = true, profileFailure = false) {
   venue.fill(id, Math.floor(Number(initial.origQty) / 2));
   s.run();
   assert.equal(initial.status,'PARTIALLYFILLED');
-  assert.equal(venue.sent.length,1,'Partial L1 fill must not activate either add-on');
+  assert.equal(venue.singleLimits.length,1,'Partial L1 fill must not activate either add-on');
+  const stop = [...venue.orders.values()].find(o=>o.closePosition);
+  assert(stop,'A confirmed partial fill is already protected');
+  assert.equal(stop.side,buy?'SELL':'BUY');
+  assert.equal(stop.positionSide,buy?'BOTH':'SHORT');
+  assert.equal(+stop.origQty,+initial.executedQty);
+  const plan = s.state().first_sweep.stage_one;
+  const rawTrigger = plan.zone.far * (buy ? .999 : 1.001) * 100000;
+  assert.equal(+stop.stopPrice, (buy ? Math.floor(rawTrigger) : Math.ceil(rawTrigger))/100000);
   assert.match(s.view().message,/partially filled/);
   if (buy) venue.moveBook(0.05988,0.05990);
   else venue.moveBook(0.06490,0.06492);
@@ -172,26 +200,26 @@ function proveSweep(buy, depthVolume = true, profileFailure = false) {
   venue.mode = 'lost';
   s.run();
   venue.mode = 'normal';
-  assert(!venue.calls.slice(calls).some(call=>call.path.endsWith('/quote/klines')));
   if (depthVolume && !profileFailure) {
-    assert.equal(venue.sent.length,3,'Both add-ons must post on the cycle that observes full L1 fill');
+    assert(!venue.calls.slice(calls).some(call=>call.path.endsWith('/quote/klines')));
+    assert.equal(venue.singleLimits.length,3,'Both add-ons must post on the cycle that observes full L1 fill');
     assert.equal(venue.calls.slice(calls).filter(call=>call.path.endsWith('/quote/bookTicker')).length,1);
-    const [l1,l2,l3] = [...venue.orders.values()];
+    const [l1,l2,l3] = venue.singleLimits.map(id=>venue.orders.get(id));
     assert([l2,l3].every(o=>o.side===l1.side && o.status==='NEW'));
     assert([l1,l2,l3].every(o=>o.positionSide===(buy?'BOTH':'SHORT')));
     assert(buy ? +l1.price>+l2.price && +l2.price>+l3.price : +l1.price<+l2.price && +l2.price<+l3.price);
     assert.deepEqual([l2,l3].map(o=>+o.price),prepriced.map(slot=>slot.Limit.price));
-    assert([...venue.orders.values()].reduce((sum,o)=>sum+o.price*o.origQty/300,0)<=1+1e-10);
-    if (buy) venue.moveBook(0.05760,0.05762);
-    else venue.moveBook(0.06715,0.06717);
-    assert([...venue.orders.values()].every(o=>o.status==='FILLED'));
+    assert([l1,l2,l3].reduce((sum,o)=>sum+o.price*o.origQty/300,0)<=1+1e-10);
+    if (buy) venue.moveBook(+l3.price-0.00003,+l3.price-0.00001);
+    else venue.moveBook(+l3.price+0.00001,+l3.price+0.00003);
+    assert([l1,l2,l3].every(o=>o.status==='FILLED'));
     for(let i=0;i<6;i++) s.run();
-    assert.equal(venue.sent.length,3,'Lost placement receipts must not duplicate either add-on');
+    assert.equal(venue.singleLimits.length,3,'Lost placement receipts must not duplicate either add-on');
     console.log(JSON.stringify({direction:l1.side,prices:[l1,l2,l3].map(o=>+o.price),exchangeIds:[l1,l2,l3].map(o=>o.orderID)}));
   } else {
-    assert.equal(venue.sent.length,1);
+    assert.equal(venue.singleLimits.length,1);
     assert.match(s.view().details_title,/^Entry orders/);
-    assert.match(s.view().details,profileFailure ? /Pre-entry volume unavailable/ : /No estimated volume/);
+    assert.match(s.view().details,/closed 1m sweep volume/);
   }
   const sent = venue.sent.length;
   const before = JSON.stringify([...venue.orders]);
@@ -201,7 +229,7 @@ function proveSweep(buy, depthVolume = true, profileFailure = false) {
   assert(s.view().fields.some(f=>f.id==='symbol'));
   s.start('DOGE-USDT', 'e');
   for (let i=0;i<3;i++) s.run();
-  assert.match(s.view().message,/A position remains open on this contract/);
+  assert.match(s.view().message,/An earlier order still requires manual management/);
   assert.equal(venue.sent.length,sent,'Start on the same contract cannot adopt old exposure');
   s.start('ETH-USDT','c');
   assert.match(s.view().summary,/ETH-USDT/);
@@ -210,7 +238,7 @@ function proveSweep(buy, depthVolume = true, profileFailure = false) {
   assert.equal(JSON.stringify([...venue.orders]),before);
   console.log('PASS',buy?'BUY':'SELL',depthVolume && !profileFailure
     ? 'full fill posts both frozen limits on one quote; no duplicates; switch leaves orders untouched'
-    : 'L1 only with no usable pre-entry profile');
+    : 'L1 protected; fallback waits for closed sweep volume');
 }
 
 function proveAlreadyPassed() {
@@ -224,7 +252,7 @@ function proveAlreadyPassed() {
   const ask = (shallow + deep)/2;
   venue.moveBook(ask-0.00002,ask);
   s.run();
-  assert.deepEqual([...venue.orders.values()].map(order=>+order.price),[0.06,deep]);
+  assert.deepEqual(venue.singleLimits.map(id=>+venue.orders.get(id).price),[0.06,deep]);
   assert.match(s.view().details,/price reached the passive limit/);
   console.log('PASS already crossed add-on is skipped without repricing; sibling remains passive');
 }
