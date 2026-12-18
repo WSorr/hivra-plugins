@@ -128,11 +128,20 @@ pub(super) fn known_stop(plan: &StageOnePlan) -> Option<&StopOrder> {
 }
 
 pub(super) fn read(plan: &StageOnePlan, symbol: &str, now: i64) -> Option<(Step, Value)> {
+    read_with(plan, symbol, now, Step::ZoneStopExact)
+}
+
+pub(super) fn read_with(
+    plan: &StageOnePlan,
+    symbol: &str,
+    now: i64,
+    step: Step,
+) -> Option<(Step, Value)> {
     let order = known_stop(plan)?;
     let id = order.exchange_id.as_ref()?;
     (!order.status.terminal()).then(|| {
         (
-            Step::ZoneStopExact,
+            step,
             io(
                 ORDER,
                 "GET",

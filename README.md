@@ -101,9 +101,9 @@ In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog �
 Local ZIP installation remains a development path.
 
 For Jack testing, refresh Discovery and select
-**Jack Ventura 0.3.0-dev.6 (Test)**.
+**Jack Ventura 0.3.0-dev.7 (Test)**.
 The card installs the signed catalog's pinned
-[Jack Ventura 0.3.0-dev.6 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.6),
+[Jack Ventura 0.3.0-dev.7 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.7),
 an unsigned test prerelease and the only Jack card in Discovery. Installing it
 does not start trading.
 
@@ -123,7 +123,7 @@ when its version becomes the default.
   excerpts/file lists and stops visibly at its page budget. This repairs news
   preparation from large commits without increasing host limits or rebuilding
   Capsule. The signed catalog above binds its canonical 0.8.6 package.
-- `hivra.contract.jack-ventura.v1` (Jack Ventura 0.3.0-dev.6): select a
+- `hivra.contract.jack-ventura.v1` (Jack Ventura 0.3.0-dev.7): select a
   symbol, timeframe and margin, then Start. Jack places one passive limit at
   the confirmed liquidity line. After a confirmed first fill, Jack submits a
   stop 0.1% beyond the zone. It fixes up to two passive add-on prices from
@@ -133,7 +133,7 @@ when its version becomes the default.
 ### Verify Jack Ventura offline
 
 The published test ZIP is built from the
-`jack-ventura-0.3.0-dev.6` tag by the canonical Linux CI builder.
+`jack-ventura-0.3.0-dev.7` tag by the canonical Linux CI builder.
 Discovery pins the exact release ZIP by SHA-256; a local build does not
 replace those release bytes.
 
@@ -155,12 +155,13 @@ node plugins/jack_ventura_plugin/tests/mock/product-zil-sweep-replay.cjs \
   "dist/plugins/jack_ventura_plugin-$version.zip" /tmp/jack-zil-15m.json
 ```
 
-The dev.6 candidate leaves the first passive entry unchanged. For new attempts,
+The first passive entry is unchanged. For new attempts,
 the first confirmed fill arms a position stop 0.1% beyond the zone, rounded
 outward to the exchange tick. If the confirmed pre-entry profile has no usable
 volume, Jack estimates add-on prices from closed 1m candles inside the zone.
-It posts those fixed prices only when the limits can rest passively. TP remains
-manual; older assignments are not adopted by the new protection path.
+It posts those fixed prices only when the limits can rest passively and a
+fresh position check and exact stop lookup still confirm the entry is protected.
+TP remains manual; older assignments are not adopted by the protection path.
 
 The mock uses synthetic quotes and order responses. Do not run these checks
 with a working Capsule or exchange credentials.
