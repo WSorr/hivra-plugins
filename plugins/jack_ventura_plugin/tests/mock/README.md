@@ -7,6 +7,8 @@ recorded BingX public ZIL-USDT 15m candles and the 1m sweep tape. Quotes, privat
 responses, and fills are synthetic. It covers the first full and partial fill,
 two fixed passive limits from closed sweep volume, page retry, a slow background
 read, a lost stop receipt, and clearing the setup after a confirmed stop fill.
+The stop-race cases require zero new limits when the stop executes during
+the open-order check, the final quote, or after the final position snapshot.
 
 The [Hivra workspace test](../hivra/product_workspace_test.dart) uses
 the same offline venue with Hivra's registry, permission grant, scheduler
