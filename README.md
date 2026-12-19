@@ -131,7 +131,9 @@ when its version becomes the default.
   stop fill, the same running assignment looks for the next eligible zone
   once BingX confirms no position or open orders for the selected symbol.
   Earlier orders and positions remain under manual management after
-  replacement or Stop.
+  replacement or Stop. The [offline acceptance scenario](plugins/jack_ventura_plugin/tests/mock/README.md)
+  follows the first limit, both add-ons, the protective stop and the next
+  entry in one assignment.
 
 ### Verify Jack Ventura offline
 
@@ -146,16 +148,17 @@ timeframe. Compare the same BingX perpetual, timeframe, Detection Length and
 Margin on both sides. A swept level may remain drawn but cannot trigger a new
 order. Existing assignments are not silently migrated to the new snapshot.
 
-Build the package and run the offline mock against its extracted WASM:
+Run the current mock against the development ZIP and use the same archive
+for Hivra acceptance. The existing `./scripts/build_plugin_zip.sh jack_ventura_plugin`
+command produces the candidate.
 
 ```sh
-./scripts/build_plugin_zip.sh jack_ventura_plugin
-version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["release_version"])' \
-  plugins/jack_ventura_plugin/manifest.json)
-unzip -p "dist/plugins/jack_ventura_plugin-$version.zip" plugin/module.wasm > /tmp/jack-product.wasm
-node plugins/jack_ventura_plugin/tests/mock/product.cjs /tmp/jack-product.wasm
+jack_zip=/path/to/the/isolated/candidate/jack_ventura_plugin-0.3.0-dev.9.zip
+evidence_dir=/path/to/the/isolated/acceptance-directory
+unzip -p "$jack_zip" plugin/module.wasm |
+  node plugins/jack_ventura_plugin/tests/mock/product.cjs /dev/stdin
 node plugins/jack_ventura_plugin/tests/mock/product-zil-sweep-replay.cjs \
-  "dist/plugins/jack_ventura_plugin-$version.zip" /tmp/jack-zil-15m.json
+  "$jack_zip" "$evidence_dir/jack-zil-15m.json"
 ```
 
 The first passive entry is unchanged. For new attempts,
@@ -163,8 +166,14 @@ the first confirmed fill arms a position stop 0.1% beyond the zone, rounded
 outward to the exchange tick. If the confirmed pre-entry profile has no usable
 volume, Jack estimates add-on prices from closed 1m candles inside the zone.
 It posts those fixed prices only when the limits can rest passively and a
-fresh position check and exact stop lookup still confirm the entry is protected.
-TP remains manual; older assignments are not adopted by the protection path.
+fresh position check and exact closing-order lookups confirm the entry is protected.
+
+The development candidate adds take profit after L1 settles with a confirmed
+position and a working stop. It fixes a whole-position trigger at the liquidity
+line of the nearest untouched opposite zone on the selected timeframe. Jack
+checks the latest trade and book against the confirmed average entry. It then
+rechecks the position and original stop before submitting the trigger. The next
+setup waits for the position and all working orders to clear.
 
 The mock uses synthetic quotes and order responses. Do not run these checks
 with a working Capsule or exchange credentials.

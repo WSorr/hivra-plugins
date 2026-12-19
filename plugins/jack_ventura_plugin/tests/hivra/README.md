@@ -1,4 +1,29 @@
-# Cold Start acceptance
+# Jack Ventura acceptance in Hivra
+
+The current [offline acceptance scenario](../mock/README.md) runs against an
+installed package in a temporary Capsule. Provide the exact Jack ZIP, its
+extracted `plugin/module.wasm` as `module.wasm`, and `libhivra_ffi.dylib` from
+the matching macOS Hivra build in one isolated artifacts directory. The
+transport supplies synthetic exchange replies and uses fixture credentials.
+
+From an isolated copy of the matching Hivra Flutter checkout with resolved
+dependencies, run the existing workspace test.
+
+```sh
+export JACK_PRODUCT_REPO=/path/to/hivra-plugins
+export JACK_PRODUCT_ARTIFACTS=/path/to/isolated-test-artifacts
+cp "$JACK_PRODUCT_REPO/plugins/jack_ventura_plugin/tests/hivra/product_workspace_test.dart" \
+  test/jack_product_workspace_test.dart
+flutter test --no-pub --reporter expanded test/jack_product_workspace_test.dart
+```
+
+The test checks the registered ZIP and WASM digests, the confirmed fill
+quantities, the take profit at the opposite zone and the closing receipt for
+each exit. After TP, an outstanding stop blocks the next entry. Following
+clearance, the next accepted order must appear with the same grant revision
+and settings.
+
+## Historical test16 cold Start
 
 Run this case from the compatible Hivra test16 Flutter checkout on macOS:
 

@@ -135,7 +135,7 @@ pub(super) fn stage_one_entry_prices(
     feature = "live-first-sweep-mock",
     feature = "live-first-sweep-v2"
 ))]
-fn round_entry_price(price: f64, buy: bool, precision: u32) -> f64 {
+pub(super) fn round_entry_price(price: f64, buy: bool, precision: u32) -> f64 {
     let scale = 10_f64.powi(precision as i32);
     let raw = price * scale;
     let tick = raw.round();
@@ -363,6 +363,9 @@ pub(super) struct StageOnePlan {
     #[cfg(feature = "jack-product")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) zone_stop: Option<super::first_sweep_runner::zone_stop::ZoneStop>,
+    #[cfg(feature = "jack-product")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) zone_take: Option<super::first_sweep_runner::zone_stop::CloseOrder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) crossing: Option<(Quote, Quote)>,
     #[serde(default)]
@@ -489,6 +492,8 @@ impl StageOnePlan {
             hybrid,
             #[cfg(feature = "jack-product")]
             zone_stop: None,
+            #[cfg(feature = "jack-product")]
+            zone_take: None,
             crossing: None,
             position_confirmed: false,
             stops: Vec::new(),

@@ -8,6 +8,8 @@ const {Venue, venueCode} = require('./mock-venue.cjs');
 let wasmModule;
 const STEP = 300_000;
 const ANCHOR = Math.floor(1796190300000 / STEP) * STEP;
+const LONG_ENTRY_PRICES = [0.06000, 0.05952, 0.05888];
+const SHORT_ENTRY_PRICES = [0.06480, 0.06528, 0.06592];
 
 class ProductVenue extends Venue {
   constructor(buy, depthVolume) {
@@ -18,6 +20,25 @@ class ProductVenue extends Venue {
     this.contracts = ['DOGE-USDT', 'ETH-USDT'];
     this.bid = buy ? 0.06058 : 0.06420;
     this.ask = this.bid + 0.00002;
+  }
+
+  get orderWrites() {
+    return this.calls.filter(call => call.method === 'POST' && call.path.endsWith('/trade/order'));
+  }
+
+  get takeWrites() {
+    return this.orderWrites.filter(call => call.orderType === 'TAKE_PROFIT_MARKET');
+  }
+
+  fillFirst() {
+    if (this.buy) this.moveBook(0.05988, 0.05990);
+    else this.moveBook(0.06490, 0.06492);
+  }
+
+  fillAddOns() {
+    if (this.buy) this.moveBook(0.05885, 0.05887);
+    else this.moveBook(0.06593, 0.06595);
+    return this.openQuantity;
   }
 
   answer(request) {
@@ -54,7 +75,7 @@ class ProductVenue extends Venue {
       let [open,high,low,close] = [0.063,0.0636,0.0624,0.063];
       if (instrument === 'DOGE-USDT' && this.lowerBuyZone) {
         if ([-118,-98,-78].includes(offset)) low = 0.057;
-        if ([-108,-88,-68].includes(offset)) high = 0.0639;
+        if ([-108,-88,-68].includes(offset)) high = this.outerOppositeLine;
       }
       if ([-58,-38,-18].includes(offset)) low = 0.06;
       if (instrument === 'DOGE-USDT' && this.depthVolume) {
@@ -71,20 +92,31 @@ class ProductVenue extends Venue {
 }
 
 class PostStopVenue extends ProductVenue {
-  constructor() {
-    super(true,false);
+  constructor(buy = true, withTakeZone = false) {
+    super(buy,true);
     this.lowerBuyZone = true;
+    this.outerOppositeLine = withTakeZone ? 0.0700 : 0.0639;
     this.dualSidePosition = true;
     this.linkMatches = false;
   }
 
+  fillFirstPartially() {
+    const first = this.orders.get(this.singleLimits[0]);
+    this.fill(first.clientOrderId, this.buy ? 833 : 771);
+  }
+
   answer(request) {
     const reply = super.answer(request);
-    if (request.method !== 'GET' || !new URL(request.url).pathname.endsWith('/trade/order')) return reply;
+    const url = new URL(request.url);
+    if (!url.pathname.endsWith('/trade/order')) return reply;
+    if (request.method === 'POST' && this.loseTakeReply && url.searchParams.get('type') === 'TAKE_PROFIT_MARKET') {
+      return {id:request.id,outcome:'unknown'};
+    }
+    if (request.method !== 'GET') return reply;
     const order = JSON.parse(reply.body).data?.order;
     if (!order?.closePosition || order.status !== 'FILLED') return reply;
     const {orderID, ...fill} = order;
-    // BingX returns the filled child when queried by the original stop ID.
+    // Exercise a linked closing fill when queried by the original conditional ID.
     const orderId = String(BigInt(orderID)+100n);
     const triggerOrderId = this.linkMatches ? orderID : String(BigInt(orderID)+1n);
     const body = JSON.stringify({code:0,data:{order:{...fill,orderId,triggerOrderId,
@@ -92,17 +124,38 @@ class PostStopVenue extends ProductVenue {
     return {...reply,body};
   }
 
-  fireStop() {
-    const stop = [...this.orders.values()].find(o=>o.closePosition);
-    assert.equal(stop?.status,'NEW');
+  fireClose(type) {
+    const order = [...this.orders.values()].find(o=>o.type===type);
+    assert.equal(order?.status,'NEW');
     assert(this.openQuantity>0);
-    this.moveBook(+stop.stopPrice-0.00005,+stop.stopPrice-0.00003);
-    assert.equal(stop.status,'FILLED');
+    const take = type === 'TAKE_PROFIT_MARKET';
+    const line = this.buy ? (take ? 6480 : 5833) : (take ? 6000 : 6648);
+    const before = line + (this.buy === take ? -1 : 1);
+    const bid = (line - 2) / 100000;
+    const ask = (line + 2) / 100000;
+    const quantity = this.openQuantity;
+    // Both trades use the same book. The tape is fixed independently of stopPrice.
+    this.moveBook(bid, ask, before / 100000);
+    assert.equal(order.status, 'NEW', 'The trade one tick before the trigger must leave the order working');
+    assert.equal(this.openQuantity, quantity);
+    this.moveBook(bid, ask, line / 100000);
+    assert.equal(order.status, 'FILLED', 'The trade at the expected trigger must fill the order');
     assert.equal(this.openQuantity,0);
-    return stop;
+    return order;
   }
 
-  linkStopWithResidualOrder() {
+  clearClosingOrder(type) {
+    const order = [...this.orders.values()].find(o=>o.type===type);
+    assert.equal(order?.status,'NEW');
+    order.status = 'CANCELLED'; // The owner clears the remaining conditional order.
+  }
+
+  approachNextSetup() {
+    if (this.buy) this.moveBook(0.05828, 0.05830);
+    else this.moveBook(0.06650, 0.06652);
+  }
+
+  linkCloseWithResidualOrder() {
     assert(!this.linkMatches);
     this.linkMatches = true;
     this.residual = {symbol:this.symbol,orderID:'90100000000000000',type:'LIMIT',status:'NEW'};
@@ -152,7 +205,7 @@ function workspace(venue, preferences = {}) {
         assert.equal(request.method, 'POST');
         const url = new URL(request.url);
         assert(url.pathname.endsWith('/trade/order'));
-        if (url.searchParams.get('type') === 'STOP_MARKET') {
+        if (['STOP_MARKET','TAKE_PROFIT_MARKET'].includes(url.searchParams.get('type'))) {
           assert.equal(url.searchParams.get('closePosition'),'true');
           assert.equal(url.searchParams.get('workingType'),'CONTRACT_PRICE');
           for (const key of ['clientOrderId','reduceOnly','takeProfit','stopLoss','timeInForce']) {
@@ -227,10 +280,6 @@ function proveSweep(buy, depthVolume = true, profileFailure = false) {
   for(let i=0;i<5;i++) { s.advance('open'); s.run(); }
   assert.equal(venue.sent.length,1);
   assert(s.view().details.includes(initial.orderID), 'Recovered exact exchange identity');
-  const prepriced = s.state().first_sweep.stage_one.hybrid.FrozenDepth?.selection.slots;
-  if (depthVolume && !profileFailure) {
-    assert(prepriced?.every(slot => slot.Limit?.price), JSON.stringify(prepriced));
-  }
   venue.fill(id, Math.floor(Number(initial.origQty) / 2));
   s.run();
   assert.equal(initial.status,'PARTIALLYFILLED');
@@ -240,12 +289,9 @@ function proveSweep(buy, depthVolume = true, profileFailure = false) {
   assert.equal(stop.side,buy?'SELL':'BUY');
   assert.equal(stop.positionSide,buy?'BOTH':'SHORT');
   assert.equal(+stop.origQty,+initial.executedQty);
-  const plan = s.state().first_sweep.stage_one;
-  const rawTrigger = plan.zone.far * (buy ? .999 : 1.001) * 100000;
-  assert.equal(+stop.stopPrice, (buy ? Math.floor(rawTrigger) : Math.ceil(rawTrigger))/100000);
+  assert.equal(+stop.stopPrice, buy ? (depthVolume ? 0.05833 : 0.05891) : 0.06647);
   assert.match(s.view().message,/partially filled/);
-  if (buy) venue.moveBook(0.05988,0.05990);
-  else venue.moveBook(0.06490,0.06492);
+  venue.fillFirst();
   assert.equal(initial.status,'FILLED');
   const calls = venue.calls.length;
   venue.mode = 'lost';
@@ -254,15 +300,16 @@ function proveSweep(buy, depthVolume = true, profileFailure = false) {
   if (depthVolume && !profileFailure) {
     assert(!venue.calls.slice(calls).some(call=>call.path.endsWith('/quote/klines')));
     assert.equal(venue.singleLimits.length,3,'Both add-ons must post on the cycle that observes full L1 fill');
-    assert.equal(venue.calls.slice(calls).filter(call=>call.path.endsWith('/quote/bookTicker')).length,1);
+    const newCalls = venue.calls.slice(calls);
+    const lastAddOn = newCalls.findLastIndex(call => call.method === 'POST' && call.orderType === 'LIMIT');
+    const entryCalls = newCalls.slice(0, lastAddOn + 1);
+    assert.equal(entryCalls.filter(call=>call.path.endsWith('/quote/bookTicker')).length,1);
     const [l1,l2,l3] = venue.singleLimits.map(id=>venue.orders.get(id));
     assert([l2,l3].every(o=>o.side===l1.side && o.status==='NEW'));
     assert([l1,l2,l3].every(o=>o.positionSide===(buy?'BOTH':'SHORT')));
-    assert(buy ? +l1.price>+l2.price && +l2.price>+l3.price : +l1.price<+l2.price && +l2.price<+l3.price);
-    assert.deepEqual([l2,l3].map(o=>+o.price),prepriced.map(slot=>slot.Limit.price));
+    assert.deepEqual([l1,l2,l3].map(o=>+o.price), buy ? LONG_ENTRY_PRICES : SHORT_ENTRY_PRICES);
     assert([l1,l2,l3].reduce((sum,o)=>sum+o.price*o.origQty/300,0)<=1+1e-10);
-    if (buy) venue.moveBook(+l3.price-0.00003,+l3.price-0.00001);
-    else venue.moveBook(+l3.price+0.00001,+l3.price+0.00003);
+    venue.fillAddOns();
     assert([l1,l2,l3].every(o=>o.status==='FILLED'));
     for(let i=0;i<6;i++) s.run();
     assert.equal(venue.singleLimits.length,3,'Lost placement receipts must not duplicate either add-on');
@@ -298,12 +345,9 @@ function proveAlreadyPassed() {
   s.advance('open');
   s.start();
   waitForCycles(s,()=>venue.sent.length===1,150);
-  const [shallow,deep] = s.state().first_sweep.stage_one.hybrid.FrozenDepth.selection.slots
-    .map(slot=>slot.Limit.price);
-  const ask = (shallow + deep)/2;
-  venue.moveBook(ask-0.00002,ask);
+  venue.moveBook(0.05918, 0.05920);
   s.run();
-  assert.deepEqual(venue.singleLimits.map(id=>+venue.orders.get(id).price),[0.06,deep]);
+  assert.deepEqual(venue.singleLimits.map(id=>+venue.orders.get(id).price),[0.06,0.05888]);
   assert.match(s.view().details,/price reached the passive limit/);
   console.log('PASS already crossed add-on is skipped without repricing; sibling remains passive');
 }
@@ -356,8 +400,8 @@ function proveRestartAndSameContractClear() {
   console.log('PASS process restart preserves the old order; a fresh Start can trade the same contract after clearance');
 }
 
-function proveNextEntryAfterLinkedStop() {
-  const venue = new PostStopVenue();
+function proveNextEntryAfterLinkedClose(take = false, buy = true) {
+  const venue = new PostStopVenue(buy, take);
   const s = workspace(venue);
   s.advance('open');
   s.start();
@@ -365,37 +409,201 @@ function proveNextEntryAfterLinkedStop() {
   const revision = s.state().assignment_revision;
   assert(revision>0);
   const first = venue.orders.get(venue.singleLimits[0]);
-  assert.equal(+first.price,0.06);
-  venue.fill(first.clientOrderId,+first.origQty);
+  assert.equal(+first.price,buy ? 0.06 : 0.0648);
+  venue.fillFirstPartially();
   s.run();
-  const stop = venue.fireStop();
+  assert.equal(first.status, 'PARTIALLYFILLED');
+  assert.equal(venue.singleLimits.length, 1, 'A partial fill only arms protection');
+  const protection = [...venue.orders.values()].find(order => order.closePosition);
+  assert.equal(protection?.status, 'NEW');
+  assert.equal(protection.origQty, first.executedQty);
+  assert.deepEqual(venue.orderWrites.map(call => call.orderType), ['LIMIT', 'STOP_MARKET'],
+    'The first partial fill arms only the SL');
 
+  venue.fillFirst();
   s.run();
-  assert.equal(s.state().first_sweep.stage_one.zone_stop.order.status,'Open','An unrelated child cannot close the owned stop');
-  venue.linkStopWithResidualOrder();
+  assert.equal(first.status, 'FILLED');
+  const entries = venue.singleLimits.map(id => venue.orders.get(id));
+  assert.equal(entries.length, 3, 'A confirmed full fill places both eligible add-ons');
+  assert(entries.slice(1).every(order => order.status === 'NEW' && order.timeInForce === 'PostOnly'));
+  assert.deepEqual(entries.map(order => +order.price), buy ? LONG_ENTRY_PRICES : SHORT_ENTRY_PRICES);
+
+  const type = take ? 'TAKE_PROFIT_MARKET' : 'STOP_MARKET';
+  let target;
+  if (take) {
+    waitForCycles(s, () => venue.takeWrites.length > 0, 6);
+    // The tape contains a second untouched level at 0.07000 for longs and 0.05480 for shorts.
+    const expected = buy ? 0.06480 : 0.06000;
+    assert.deepEqual(venue.takeWrites.map(call => +call.trigger), [expected],
+      'Use the nearest untouched opposite line');
+    target = [...venue.orders.values()].find(order => order.type === type);
+    assert(target, 'The venue must accept the requested TP');
+    assert.equal(target.side, buy ? 'SELL' : 'BUY');
+    assert.equal(target.positionSide, buy ? 'LONG' : 'SHORT');
+    assert.equal(target.origQty, first.origQty);
+    assert.match(s.view().details,/TP working.*5m opposite zone/);
+    assert(s.view().details.includes(target.orderID));
+  }
+
+  const position = venue.fillAddOns();
+  assert(entries.every(order => order.status === 'FILLED'));
+  const filled = entries.reduce((sum, order) => sum + Number(order.executedQty), 0);
+  assert(position > Number(first.executedQty), 'Add-ons must increase the open position');
+  assert.equal(position, filled);
+  waitForCycles(
+    s,
+    () => entries.every(order => s.view().details.split('\n').some(line =>
+      line.includes(order.orderID) && line.includes(`${order.executedQty} filled`))),
+    6,
+  );
+  if (!take) {
+    assert.equal(venue.takeWrites.length, 0, 'A touched opposite zone must not trigger a write');
+  }
+  const writes = take ? 5 : 4;
+  assert.equal(venue.orderWrites.length, writes, 'Reconciliation preserves the original closing orders and entries');
+
+  const closed = venue.fireClose(type);
+  assert.equal(closed.orderID, (take ? target : protection).orderID);
+  assert.equal(Number(closed.executedQty), position, 'The same trigger closes the whole filled position');
+  assert(+closed.executedQty > +closed.origQty, 'The trigger covers fills made after submission');
   s.run();
-  const reconciled = s.state().first_sweep.stage_one.zone_stop.order;
-  assert.equal(reconciled.status,'Filled','The original stop must reconcile through its filled child');
-  assert.equal(reconciled.exchange_id,stop.orderID);
-  assert.equal(venue.singleLimits.length,1,'An outstanding order must block a new setup');
+  assert.match(s.view().message, /receipt does not match the owned position and trigger/,
+    'The workspace must reject an unrelated closing receipt');
+  assert.equal(venue.orderWrites.length, writes, 'An unverified closing fill blocks the next entry');
+  venue.linkCloseWithResidualOrder();
+  const beforeLookup = venue.calls.length;
+  s.run();
+  assert(venue.calls.slice(beforeLookup).some(call => call.method === 'GET' && call.orderId === closed.orderID));
+  assert(s.view().details.includes(`${take ? 'TP' : 'SL'} executed quantity ${position}`),
+    'The workspace must confirm the full exit through the correctly linked receipt');
+  assert.equal(venue.orderWrites.length, writes, 'An outstanding order must block a new setup');
   assert.equal(venue.residual.status,'NEW','Jack must not change an unrelated order');
   venue.replaceResidualWithPosition();
   for(let i=0;i<3;i++) s.run();
-  assert.equal(venue.singleLimits.length,1,'An existing position must block a new setup');
+  assert.equal(venue.orderWrites.length, writes, 'An existing position must block a new setup');
   venue.openQuantity = 0;
+  if (take) {
+    s.run();
+    assert.equal(protection.status, 'NEW', 'The existing SL remains with the exchange');
+    assert.equal(venue.orderWrites.length, writes, 'The working SL blocks the next setup after TP');
+    venue.clearClosingOrder('STOP_MARKET');
+    venue.approachNextSetup();
+  }
 
-  waitForCycles(s,()=>venue.singleLimits.length===2,12);
-  const next = venue.orders.get(venue.singleLimits[1]);
-  assert.deepEqual([next.status,next.side,+next.price,next.timeInForce],['NEW','BUY',0.057,'PostOnly']);
+  s.run();
+  assert.match(s.view().details,take ? /Take profit filled/ : /Stop loss filled/);
+  assert.equal(venue.orderWrites.length, writes);
+  waitForCycles(s,()=>venue.singleLimits.length===4,12);
+  const next = venue.orders.get(venue.singleLimits[3]);
+  assert.deepEqual([next.status,next.side,+next.price,next.timeInForce],
+    ['NEW',buy ? 'BUY' : 'SELL',buy ? 0.057 : 0.0678,'PostOnly']);
   assert.notEqual(next.orderID,first.orderID);
   assert.equal(s.state().assignment_revision,revision,'The next entry needs no Start or restart');
-  assert.match(s.state().first_sweep.last_closed,/Stop loss filled/);
   for(let i=0;i<4;i++) s.run();
-  assert.equal(venue.singleLimits.length,2,'Next entry must not be duplicated');
+  assert.equal(venue.orderWrites.length, writes + 1, 'Next entry must not be duplicated');
   assert(s.view().details.includes(next.orderID),'Show the accepted order ID to the owner');
   assert.equal(venue.residual.status,'CANCELLED');
-  console.log('PASS next 5m limit accepted after linked SL fill and exchange clearance, without restart',
-    JSON.stringify({stop:+stop.stopPrice,nextPrice:+next.price,nextOrderId:next.orderID}));
+  console.log('PASS linked closing order covers L1 and both add-ons; one next 5m limit follows clearance',
+    JSON.stringify({type,buy,closedQuantity:position,trigger:+closed.stopPrice,nextPrice:+next.price,nextOrderId:next.orderID}));
+}
+
+function proveTakeAfterPriceJump() {
+  const cases = [
+    {bid: 0.06481, ask: 0.06483, expected: [0.07000]},
+    {bid: 0.07001, ask: 0.07003, expected: []},
+    {bid: 0.06250, ask: 0.06252, lastTrade: 0.06482, expected: [0.07000]},
+  ];
+  for (const {bid, ask, lastTrade, expected} of cases) {
+    const venue = new PostStopVenue(true, true);
+    const s = workspace(venue);
+    s.advance('open');
+    s.start();
+    waitForCycles(s, () => venue.singleLimits.length === 1, 150);
+    venue.fillFirst();
+    if (lastTrade !== undefined) {
+      // The book retreated after the last trade crossed the nearer zone.
+      venue.moveBook(0.06481, 0.06483, lastTrade);
+      venue.bid = bid;
+      venue.ask = ask;
+    } else {
+      venue.moveBook(bid, ask);
+    }
+    for (let i=0;i<4;i++) s.run();
+    assert.deepEqual(venue.takeWrites.map(call => +call.trigger), expected,
+      'A crossed zone stays ineligible when the book retreats behind the last trade');
+    const orders = [...venue.orders.values()];
+    assert.equal(orders.find(order => order.type === 'STOP_MARKET')?.status, 'NEW');
+    if (expected.length) {
+      const take = orders.find(order => order.type === 'TAKE_PROFIT_MARKET');
+      assert.equal(take?.status, 'NEW');
+      assert(s.view().details.includes(take.orderID));
+    } else {
+      assert.match(s.view().message, /TP waiting for an untouched 5m opposite zone/);
+    }
+  }
+  console.log('PASS price jumps skip crossed targets while the SL stays working');
+}
+
+function proveTakeRechecksPositionAndStop() {
+  for (const change of ['position closed', 'stop cancelled']) {
+    const venue = new PostStopVenue(true, true);
+    const answer = venue.answer.bind(venue);
+    let sawTicker = false;
+    let applied = false;
+    venue.answer = request => {
+      const reply = answer(request);
+      const path = new URL(request.url).pathname;
+      if (path.endsWith('/quote/ticker')) {
+        sawTicker = true;
+        if (change === 'position closed') {
+          venue.openQuantity = 0; // A manual close reaches BingX during the ticker read.
+          applied = true;
+        }
+      } else if (sawTicker && !applied && path.endsWith('/user/positions')) {
+        venue.clearClosingOrder('STOP_MARKET'); // The cancellation follows the position snapshot.
+        applied = true;
+      }
+      return reply;
+    };
+    const s = workspace(venue);
+    s.advance('open');
+    s.start();
+    waitForCycles(s, () => venue.singleLimits.length === 1, 150);
+    venue.fillFirst();
+    waitForCycles(s, () => applied, 6);
+    assert.equal(venue.singleLimits.length, 3, 'The fixture must exercise the complete preflight');
+    assert.equal(venue.takeWrites.length, 0, `TP must wait after ${change}`);
+    assert.match(s.view().message,
+      change === 'position closed' ? /position changed during TP checks/ : /SL is no longer working/i);
+    for (let i=0;i<3;i++) s.run();
+    assert.equal(venue.takeWrites.length, 0, `TP must remain blocked after ${change}`);
+  }
+  console.log('PASS TP rechecks the position and exact SL after finding the target');
+}
+
+function proveLostTakeReceipt() {
+  const venue = new PostStopVenue(true, true);
+  venue.loseTakeReply = true;
+  const s = workspace(venue);
+  s.advance('open');
+  s.start();
+  waitForCycles(s, () => venue.singleLimits.length === 1, 150);
+  venue.fillFirst();
+  waitForCycles(s, () => venue.takeWrites.length > 0, 8);
+  const writes = venue.orderWrites.length;
+  for (let i=0;i<4;i++) { s.advance('open'); s.run(); }
+  assert.equal(venue.takeWrites.length, 1, 'Unknown TP delivery must never be resubmitted');
+  assert.match(s.view().details,/TP delivery .* is unverified/);
+  const owned = [...venue.orders.values()].filter(order => order.type === 'TAKE_PROFIT_MARKET');
+  assert.equal(owned.length, 1);
+  venue.fireClose('TAKE_PROFIT_MARKET');
+  venue.clearClosingOrder('STOP_MARKET');
+  for (const id of venue.singleLimits.slice(1)) venue.orders.get(id).status = 'CANCELLED';
+  venue.approachNextSetup();
+  for (let i=0;i<8;i++) s.run();
+  assert.equal(venue.orderWrites.length, writes, 'Unidentified TP delivery still blocks a new setup when flat');
+  assert.match(s.view().message,/delivery is unverified/);
+  console.log('PASS lost TP receipt preserves one accepted order and blocks reentry');
 }
 
 function loadWasm(modulePath) {
@@ -416,5 +624,10 @@ if (require.main === module) {
   proveAlreadyPassed();
   provePendingLimitKeepsHistoryCurrent();
   proveRestartAndSameContractClear();
-  proveNextEntryAfterLinkedStop();
+  proveNextEntryAfterLinkedClose();
+  proveNextEntryAfterLinkedClose(true);
+  proveNextEntryAfterLinkedClose(true, false);
+  proveTakeAfterPriceJump();
+  proveTakeRechecksPositionAndStop();
+  proveLostTakeReceipt();
 }

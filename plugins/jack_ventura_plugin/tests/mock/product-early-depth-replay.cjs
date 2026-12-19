@@ -73,7 +73,7 @@ class RecordedVenue extends Venue {
   order(fields) {
     const order = super.order(fields);
     order.placed = this.now;
-    this.events.push({kind:order.closePosition?'mock_stop':'mock_acceptance',
+    this.events.push({kind:order.type==='STOP_MARKET'?'mock_stop':'mock_acceptance',type:order.type,
       at:local(this.now),price:+order.price,trigger:+order.stopPrice,
       quantity:+order.origQty,id:order.orderID});
     return order;
@@ -122,11 +122,14 @@ for (let t=time('09:00');t<=time('12:55');t+=5000) {
     assert.equal(t,time('10:27'));
     assert.equal(venue.singleLimits.length,3,s.view().details);
     const requests = venue.calls.slice(start);
-    assert(!requests.some(r=>r.path.endsWith('/quote/klines')));
-    assert.equal(requests.filter(r=>r.path.endsWith('/quote/bookTicker')).length,1);
-    assert.equal(requests.filter(r=>r.method==='POST').length,3);
+    const lastAddOn = requests.findLastIndex(r => r.method === 'POST' && r.orderType === 'LIMIT');
+    const entryRequests = requests.slice(0, lastAddOn + 1);
+    assert(!entryRequests.some(r=>r.path.endsWith('/quote/klines')));
+    assert.equal(entryRequests.filter(r=>r.path.endsWith('/quote/bookTicker')).length,1);
+    assert.deepEqual(entryRequests.filter(r=>r.method==='POST').map(r=>r.orderType),
+      ['STOP_MARKET','LIMIT','LIMIT']);
     sameCycleRequests = requests.map(({method,path})=>({method,path}));
-    acceptedAtFirstFill = venue.events.filter(e=>e.kind==='mock_acceptance').slice(1);
+    acceptedAtFirstFill = venue.events.filter(e=>e.kind==='mock_acceptance' && e.type==='LIMIT').slice(1);
   }
 }
 
@@ -136,9 +139,13 @@ assert.deepEqual(orders.map(order=>+order.price),[0.02417,0.02409,0.02399]);
 assert(orders.every(order=>order.type==='LIMIT' && order.timeInForce==='PostOnly' && order.status==='FILLED'));
 assert(orders.reduce((sum,o)=>sum+o.price*o.origQty/30,0)<=1);
 assert.equal(orders.length,3);
-const stops=[...venue.orders.values()].filter(o=>o.closePosition);
+const stops=[...venue.orders.values()].filter(o=>o.type==='STOP_MARKET');
 assert.equal(stops.length,1);
 assert.equal(stops[0].status,'NEW');
+const takes = [...venue.orders.values()].filter(o=>o.type==='TAKE_PROFIT_MARKET');
+assert.deepEqual(takes.map(o=>[o.status,+o.stopPrice]), [['NEW',0.03912]]);
+assert.deepEqual(venue.calls.filter(r=>r.method==='POST' && r.orderType==='TAKE_PROFIT_MARKET')
+  .map(r=>+r.trigger), [0.03912]);
 const profileReads = venue.calls.filter(call=>call.profile);
 assert.equal(profileReads.length,3);
 assert.equal(profileReads.at(-1).until,known);
@@ -149,4 +156,4 @@ const proof = {version,symbol:'S-USDT',timeframe:'15m',zoneConfirmed:local(known
   prepriced:capturedProfile,profileReads:profileReads.length,
   addOnsAcceptedOnFirstFill:acceptedAtFirstFill,sameCycleRequests,events:venue.events};
 fs.writeFileSync(output,JSON.stringify(proof,null,2)+'\n');
-console.log('PASS S-USDT 15m: Paper prices, two same-cycle mock order IDs, three fills and no duplicate orders');
+console.log('PASS S-USDT 15m: two same-cycle add-ons, three fills and one opposite-zone TP');

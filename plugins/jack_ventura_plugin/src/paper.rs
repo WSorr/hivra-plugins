@@ -1281,6 +1281,26 @@ impl Review {
             })
     }
 
+    #[cfg(feature = "jack-product")]
+    pub(super) fn take_profit_target(
+        &self,
+        timeframe: &str,
+        buy: bool,
+        reference: f64,
+        clock_ms: i64,
+    ) -> Option<PaperTarget> {
+        if !self.entry_snapshot_ready(timeframe, clock_ms) {
+            return None;
+        }
+        opposite_target(
+            self.frames.get(timeframe)?,
+            timeframe,
+            buy,
+            reference,
+            clock_ms,
+        )
+    }
+
     #[cfg(any(
         test,
         feature = "live-first-sweep",

@@ -42,6 +42,7 @@ class Venue {
     this.sent = [];
     this.bid = 0.06051;
     this.ask = 0.06053;
+    this.lastTrade = null;
     this.openQuantity = 0;
     this.openSide = 'LONG';
     this.dualSidePosition = false;
@@ -57,11 +58,14 @@ class Venue {
 
   order(fields) {
     assert(!fields.clientOrderId || !this.orders.has(fields.clientOrderId), 'An order ID was sent twice');
-    const positionStop = fields.closePosition === 'true';
+    const positionClose = fields.closePosition === 'true';
     if ([true, 'true'].includes(this.dualSidePosition)) {
-      assert.equal(fields.positionSide, (fields.side === 'BUY') !== positionStop ? 'LONG' : 'SHORT');
-      assert.equal(fields.type, positionStop ? 'STOP_MARKET' : 'LIMIT');
-      if (!positionStop) assert.equal(fields.timeInForce, 'PostOnly');
+      assert.equal(fields.positionSide, (fields.side === 'BUY') !== positionClose ? 'LONG' : 'SHORT');
+      if (positionClose) assert(['STOP_MARKET','TAKE_PROFIT_MARKET'].includes(fields.type));
+      else {
+        assert.equal(fields.type,'LIMIT');
+        assert.equal(fields.timeInForce,'PostOnly');
+      }
       assert.equal(fields.reduceOnly, undefined);
     } else {
       assert.equal(fields.positionSide, 'BOTH');
@@ -71,7 +75,7 @@ class Venue {
       orderID:liveWire ? String(90071992547409930n + BigInt(this.orders.size)) : String(1000 + this.orders.size), type:fields.type, price:fields.price ?? '0',
       timeInForce:fields.timeInForce,
       stopPrice:fields.stopPrice ?? '0', reduceOnly:fields.reduceOnly === 'true',
-      ...(positionStop ? {closePosition:true,workingType:fields.workingType} : {}),
+      ...(positionClose ? {closePosition:true,workingType:fields.workingType} : {}),
       origQty:fields.quantity, executedQty:'0', avgPrice:'0', status:'NEW',
     };
     this.orders.set(order.clientOrderId || order.orderID, order);
@@ -100,10 +104,12 @@ class Venue {
     assert(this.openQuantity >= 0);
   }
 
-  moveBook(bid, ask) {
+  moveBook(bid, ask, tradePrice) {
     assert(bid > 0 && ask >= bid);
+    if (tradePrice !== undefined) assert(tradePrice >= bid && tradePrice <= ask);
     this.bid = bid;
     this.ask = ask;
+    this.lastTrade = tradePrice ?? null;
     for (const order of this.orders.values()) {
       if (order.timeInForce !== 'PostOnly' || !['NEW', 'PARTIALLYFILLED'].includes(order.status)) continue;
       const price = Number(order.price);
@@ -115,9 +121,12 @@ class Venue {
       if (!order.closePosition || order.status !== 'NEW' || this.openQuantity === 0) continue;
       const direction = order.side === 'SELL' ? 'LONG' : 'SHORT';
       assert.equal(direction, this.openSide);
-      if (order.side === 'SELL' ? bid <= +order.stopPrice : ask >= +order.stopPrice) {
+      const takeProfit = order.type === 'TAKE_PROFIT_MARKET';
+      const price = tradePrice ?? (order.side === 'SELL' ? bid : ask);
+      const rising = (order.side === 'SELL') === takeProfit;
+      if (rising ? price >= +order.stopPrice : price <= +order.stopPrice) {
         order.executedQty = String(this.openQuantity);
-        order.avgPrice = String(order.side === 'SELL' ? bid : ask);
+        order.avgPrice = String(price);
         order.status = 'FILLED';
         order.updateTime = this.now;
         this.openQuantity = 0;
@@ -148,7 +157,8 @@ class Venue {
     assert(!request.body && typeof request.method === 'string');
     this.calls.push({method:request.method, path:url.pathname, now:this.now,
       signed:!!request.auth, interval:url.searchParams.get('interval'),
-      orderId:url.searchParams.get('orderId')});
+      orderId:url.searchParams.get('orderId'), orderType:url.searchParams.get('type'),
+      trigger:url.searchParams.get('stopPrice')});
     this.now += this.evidence === 'stale' && liveWire && request.auth ? 6001 : this.delay;
     const q = Object.fromEntries(url.searchParams);
     const success = data => {
@@ -170,6 +180,10 @@ class Venue {
       case '/openApi/swap/v2/quote/bookTicker':
         assert(!request.auth);
         return success({book_ticker:{symbol:q.symbol ?? this.symbol,bid_price:this.bid,ask_price:this.ask,time:this.now}});
+      case '/openApi/swap/v2/quote/ticker':
+        assert(!request.auth && request.method === 'GET');
+        return success({symbol:q.symbol ?? this.symbol,bidPrice:String(this.bid),askPrice:String(this.ask),
+          lastPrice:String(this.lastTrade ?? (this.bid + this.ask) / 2),closeTime:this.now});
       case '/openApi/swap/v2/quote/contracts':
         assert(!request.auth);
         return success((q.symbol ? [q.symbol] : this.contracts).map(contract=>({symbol:contract,
@@ -254,10 +268,15 @@ class Venue {
           assert(['STOP_MARKET','TAKE_PROFIT_MARKET'].includes(q.type));
           if (q.closePosition === 'true') {
             assert(liveWire);
-            assert.equal(q.type,'STOP_MARKET');
             assert.equal(q.reduceOnly,undefined);
             assert.equal(q.workingType,'CONTRACT_PRICE');
             assert.equal(+q.quantity,this.openQuantity);
+            if (q.type === 'TAKE_PROFIT_MARKET' &&
+                !(q.side === 'SELL'
+                  ? +q.stopPrice > Math.max(this.ask, this.lastTrade ?? this.ask)
+                  : +q.stopPrice < Math.min(this.bid, this.lastTrade ?? this.bid))) {
+              return venueCode(request, {}, 100500);
+            }
           } else assert.equal(q.reduceOnly,'true');
           if (liveWire) assert.equal(q.clientOrderId,undefined);
           else assert.match(q.clientOrderId, /^[0-9a-f]{40}$/);

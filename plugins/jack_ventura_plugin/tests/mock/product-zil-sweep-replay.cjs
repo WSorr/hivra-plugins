@@ -46,6 +46,7 @@ class RecordedVenue extends Venue {
     this.stopRace = stopRace;
     this.racedAt = null;
     this.addOnQuoteSeen = false;
+    this.addOnTakeSeen = false;
   }
 
   background(request) {
@@ -54,14 +55,15 @@ class RecordedVenue extends Venue {
     return super.background(request);
   }
 
-  triggerStopBeforeAddOn() {
-    const stop = [...this.orders.values()].find(o=>o.closePosition);
-    assert.equal(stop?.status,'NEW');
+  triggerExitBeforeAddOn(type = 'STOP_MARKET') {
+    const closing = [...this.orders.values()].find(o => o.type === type);
+    assert.equal(closing?.status,'NEW');
     assert.equal(this.singleLimits.length,1);
     assert(this.openQuantity>0);
     this.racedAt=this.now;
-    this.moveBook(0.0008849,0.0008850);
-    assert.equal(stop.status,'FILLED');
+    if (type === 'STOP_MARKET') this.moveBook(0.0008849,0.0008850);
+    else this.moveBook(0.0006078,0.0006079);
+    assert.equal(closing.status,'FILLED');
     assert.equal(this.openQuantity,0);
     // Price returns to where a stale add-on would qualify as passive.
     this.moveBook(0.0008805,0.0008806);
@@ -71,13 +73,23 @@ class RecordedVenue extends Venue {
     const url = new URL(request.url);
     const q = url.searchParams;
     if (this.stopRace && this.racedAt===null && this.windows.length) {
-      if (url.pathname.endsWith(this.stopRace)) this.triggerStopBeforeAddOn();
+      if (url.pathname.endsWith(this.stopRace)) this.triggerExitBeforeAddOn();
       if (url.pathname.endsWith('/quote/bookTicker')) this.addOnQuoteSeen=true;
       if (this.stopRace==='after-add-on-position' && this.addOnQuoteSeen &&
           url.pathname.endsWith('/user/positions')) {
         const reply=super.answer(request);
-        this.triggerStopBeforeAddOn();
+        this.triggerExitBeforeAddOn();
         return reply;
+      }
+      if (this.stopRace === 'tp-after-stop-snapshot' && this.addOnQuoteSeen &&
+          request.method === 'GET' && url.pathname.endsWith('/trade/order')) {
+        const order = [...this.orders.values()].find(o => o.orderID === q.get('orderId'));
+        if (order?.type === 'TAKE_PROFIT_MARKET') this.addOnTakeSeen = true;
+        if (this.addOnTakeSeen && order?.type === 'STOP_MARKET') {
+          const reply = super.answer(request);
+          this.triggerExitBeforeAddOn('TAKE_PROFIT_MARKET');
+          return reply;
+        }
       }
     }
     if (url.pathname==='/openApi/swap/v3/quote/klines') {
@@ -125,6 +137,20 @@ class RecordedVenue extends Venue {
   }
 }
 
+function clearTakeAfterStop(v, w, expectTake) {
+  const take = [...v.orders.values()].find(order => order.type === 'TAKE_PROFIT_MARKET');
+  if (expectTake) assert(take, 'Settled L1 with verified 15m candles must arm the opposite-zone TP');
+  if (!take) return;
+  assert.equal(+take.stopPrice,0.000608,'The recorded 15m opposite liquidity line');
+  assert.equal(take.status,'NEW','SL execution leaves the independent TP working');
+  assert.equal(w.state().first_sweep.stage_one.zone_take.status,'Open');
+  assert.match(w.view().message,/orders to be cleared/);
+  take.status = 'CANCELLED'; // The owner clears the remaining closing order.
+  const priorWrites = v.accepted.length;
+  w.run();
+  assert.equal(v.accepted.length,priorWrites);
+}
+
 function run({missing=false, delay=0, loseStop=false, partial=false, stopRace=null}={}) {
   const v = new RecordedVenue({missing,delay,loseStop,stopRace});
   const w = workspace(v,{zone_timeframe:'15m',detection_length:8,margin:6.9,entry_margin:3});
@@ -167,6 +193,8 @@ function run({missing=false, delay=0, loseStop=false, partial=false, stopRace=nu
       v.moveBook(bid,rounded(bid+0.0000001));
     }
     v.now=t-5000;
+    v.addOnQuoteSeen = false;
+    v.addOnTakeSeen = false;
     w.run();
     if (t===firstFill) {
       stop=[...v.orders.values()].find(o=>o.closePosition);
@@ -176,6 +204,10 @@ function run({missing=false, delay=0, loseStop=false, partial=false, stopRace=nu
       assert.equal(+stop.stopPrice,0.0008843);
       assert.equal(+stop.origQty,+first.executedQty);
       assert.equal(v.windows.length,0,'The open 1m candle cannot supply add-on prices');
+      if (partial) {
+        assert(!v.calls.some(call=>call.method==='POST' && call.orderType==='TAKE_PROFIT_MARKET'),
+          'A partial L1 fill must not submit TP');
+      }
     }
     if (w.view().details.includes('Waiting for a passive quote')) waited = true;
     if (t===after('09:05:00')) w.advance('open');
@@ -183,15 +215,28 @@ function run({missing=false, delay=0, loseStop=false, partial=false, stopRace=nu
   }
 
   if (stopRace) {
-    assert(v.racedAt!==null,'The stop must execute during add-on preflight');
-    const newLimits = () => v.accepted.filter(event=>event.type==='LIMIT' && event.at>=v.racedAt);
-    assert.equal(newLimits().length,0,`SL during ${stopRace} must not allow a new LIMIT`);
+    const takeRace = stopRace === 'tp-after-stop-snapshot';
+    const exit = takeRace ? 'TP' : 'SL';
+    assert(v.racedAt!==null,`${exit} must execute during add-on preflight`);
+    const newLimits = () => v.calls.filter(call => call.method === 'POST' &&
+      call.orderType === 'LIMIT' && call.now >= v.racedAt);
+    assert.equal(newLimits().length,0,`${exit} during ${stopRace} must not allow a new LIMIT`);
     for (let i=0;i<3 && w.state().first_sweep.stage_one;i++) w.run();
+    if (takeRace) {
+      assert.equal(stop.status,'NEW','TP execution leaves the independent SL working');
+      assert.match(w.view().message,/orders to be cleared/);
+      stop.status = 'CANCELLED'; // The owner clears the remaining closing order.
+      w.run();
+    } else {
+      clearTakeAfterStop(v, w, false);
+    }
     assert.equal(newLimits().length,0);
     assert.equal(v.openQuantity,0);
     assert.equal(w.state().first_sweep.stage_one ?? null,null,'The stopped setup must be retired');
-    assert.match(w.view().details,/Stop loss filled/);
-    return {stopRace,slFilledAt:local(v.racedAt),limitsAfterStop:newLimits().length};
+    assert.match(w.view().details,takeRace ? /Take profit filled/ : /Stop loss filled/);
+    return takeRace
+      ? {stopRace,tpFilledAt:local(v.racedAt),limitsAfterTake:newLimits().length}
+      : {stopRace,slFilledAt:local(v.racedAt),limitsAfterStop:newLimits().length};
   }
 
   const limits = v.singleLimits.map(id=>v.orders.get(id));
@@ -212,9 +257,12 @@ function run({missing=false, delay=0, loseStop=false, partial=false, stopRace=nu
     [v.windows[0],v.windows[0]].map(({start,end})=>[start,end]),
   );
   if (!loseStop) {
+    clearTakeAfterStop(v, w, !delay && !partial);
     assert.equal(w.state().first_sweep.stage_one ?? null,null,'No stale entry after the SL');
     assert.match(w.view().details,/Stop loss filled/);
   } else {
+    assert(!v.calls.some(call=>call.method==='POST' && call.orderType==='TAKE_PROFIT_MARKET'),
+      'An unverified SL must block even an attempted TP');
     assert.match(w.view().message,/SL delivery is unverified/);
   }
   if (delay) {
@@ -233,10 +281,10 @@ function run({missing=false, delay=0, loseStop=false, partial=false, stopRace=nu
 
 const results = [run(),run({missing:true,partial:true}),run({delay:60*minute}),run({loseStop:true}),
   run({stopRace:'/trade/openOrders'}),run({stopRace:'/quote/bookTicker'}),
-  run({stopRace:'after-add-on-position'})];
+  run({stopRace:'after-add-on-position'}),run({stopRace:'tp-after-stop-snapshot'})];
 const proof = {symbol,timeframe:'15m',version:manifest.release_version,
   sha256:createHash('sha256').update(fs.readFileSync(zip)).digest('hex'),
   mode:'Recorded public candles; synthetic book, accepted orders and executions; no network',
   results};
 fs.writeFileSync(output,JSON.stringify(proof,null,2)+'\n');
-console.log('PASS ZIL 15m: existing fill and volume cases plus no new limit after a stop during add-on preflight.');
+console.log('PASS ZIL 15m: fill and volume cases plus no new limit after an SL or TP during add-on preflight.');
