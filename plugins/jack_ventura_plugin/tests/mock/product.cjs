@@ -52,6 +52,10 @@ class ProductVenue extends Venue {
       const time = start + i * step;
       const offset = (time - anchor) / step;
       let [open,high,low,close] = [0.063,0.0636,0.0624,0.063];
+      if (instrument === 'DOGE-USDT' && this.lowerBuyZone) {
+        if ([-118,-98,-78].includes(offset)) low = 0.057;
+        if ([-108,-88,-68].includes(offset)) high = 0.0639;
+      }
       if ([-58,-38,-18].includes(offset)) low = 0.06;
       if (instrument === 'DOGE-USDT' && this.depthVolume) {
         if (offset === -38) low = 0.0596;
@@ -305,6 +309,73 @@ function proveRestartAndSameContractClear() {
   console.log('PASS process restart preserves the old order; a fresh Start can trade the same contract after clearance');
 }
 
+function proveNextEntryAfterLinkedStop() {
+  const venue = new ProductVenue(true,false);
+  venue.lowerBuyZone = true;
+  venue.dualSidePosition = true;
+  let linkMatches = false;
+  const answer = venue.answer.bind(venue);
+  venue.answer = request => {
+    const reply = answer(request);
+    if (request.method !== 'GET' || !new URL(request.url).pathname.endsWith('/trade/order')) return reply;
+    const order = JSON.parse(reply.body).data?.order;
+    if (!order?.closePosition || order.status !== 'FILLED') return reply;
+    const {orderID, ...fill} = order;
+    // BingX returns the filled child when queried by the original stop ID.
+    const orderId = String(BigInt(orderID)+100n);
+    const triggerOrderId = linkMatches ? orderID : String(BigInt(orderID)+1n);
+    const body = JSON.stringify({code:0,data:{order:{...fill,orderId,triggerOrderId,
+      reduceOnly:true,closePosition:''}}}).replace(/"(orderId|triggerOrderId)":"(\d+)"/g,'"$1":$2');
+    return {...reply,body};
+  };
+  const s = workspace(venue);
+  s.advance('open');
+  s.start();
+  waitForCycles(s,()=>venue.singleLimits.length===1,150);
+  const revision = s.state().assignment_revision;
+  assert(revision>0);
+  const first = venue.orders.get(venue.singleLimits[0]);
+  assert.equal(+first.price,0.06);
+  venue.fill(first.clientOrderId,+first.origQty);
+  s.run();
+  const stop = [...venue.orders.values()].find(o=>o.closePosition);
+  assert.equal(stop?.status,'NEW');
+  venue.moveBook(+stop.stopPrice-0.00005,+stop.stopPrice-0.00003);
+  assert.equal(stop.status,'FILLED');
+  assert.equal(venue.openQuantity,0);
+
+  s.run();
+  assert.equal(s.state().first_sweep.stage_one.zone_stop.order.status,'Open','An unrelated child cannot close the owned stop');
+  const residual = {symbol:venue.symbol,orderID:'90100000000000000',type:'LIMIT',status:'NEW'};
+  venue.orders.set(residual.orderID,residual);
+  linkMatches = true;
+  s.run();
+  const reconciled = s.state().first_sweep.stage_one.zone_stop.order;
+  assert.equal(reconciled.status,'Filled','The original stop must reconcile through its filled child');
+  assert.equal(reconciled.exchange_id,stop.orderID);
+  assert.equal(venue.singleLimits.length,1,'An outstanding order must block a new setup');
+  assert.equal(residual.status,'NEW','Jack must not change an unrelated order');
+  residual.status = 'CANCELLED'; // The owner clears the remaining order.
+  venue.openQuantity = 12;
+  venue.openSide = 'SHORT';
+  for(let i=0;i<3;i++) s.run();
+  assert.equal(venue.singleLimits.length,1,'An existing position must block a new setup');
+  venue.openQuantity = 0;
+
+  waitForCycles(s,()=>venue.singleLimits.length===2,12);
+  const next = venue.orders.get(venue.singleLimits[1]);
+  assert.deepEqual([next.status,next.side,+next.price,next.timeInForce],['NEW','BUY',0.057,'PostOnly']);
+  assert.notEqual(next.orderID,first.orderID);
+  assert.equal(s.state().assignment_revision,revision,'The next entry needs no Start or restart');
+  assert.match(s.state().first_sweep.last_closed,/Stop loss filled/);
+  for(let i=0;i<4;i++) s.run();
+  assert.equal(venue.singleLimits.length,2,'Next entry must not be duplicated');
+  assert(s.view().details.includes(next.orderID),'Show the accepted order ID to the owner');
+  assert.equal(residual.status,'CANCELLED');
+  console.log('PASS next 5m limit accepted after linked SL fill and exchange clearance, without restart',
+    JSON.stringify({stop:+stop.stopPrice,nextPrice:+next.price,nextOrderId:next.orderID}));
+}
+
 function loadWasm(modulePath) {
   wasmModule = new WebAssembly.Module(fs.readFileSync(modulePath));
   assert.deepEqual(WebAssembly.Module.imports(wasmModule), []);
@@ -323,4 +394,5 @@ if (require.main === module) {
   proveAlreadyPassed();
   provePendingLimitKeepsHistoryCurrent();
   proveRestartAndSameContractClear();
+  proveNextEntryAfterLinkedStop();
 }
