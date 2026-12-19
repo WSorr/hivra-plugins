@@ -261,6 +261,9 @@ void testProduct({required bool linkedStop}) {
         }
         expect((await status())['sent'], hasLength(2));
         expect(await exchange({'op': 'clear-position'}), 0);
+        final cleared = await tick();
+        expect(cleared['details'], contains('Stop loss filled'));
+        expect((await status())['sent'], hasLength(2));
         await untilOrders(3, 12);
         for (var i = 0; i < 4; i++) {
           await tick();
@@ -275,7 +278,6 @@ void testProduct({required bool linkedStop}) {
         expect(next['orderID'], isNot(first['orderID']));
         final view = await open();
         expect(view['details'], contains(next['orderID']));
-        expect(view['details'], contains('Stop loss filled'));
         final continued = (await runtime.readWorkspaceExecution(record))!;
         expect(continued['revision'], assignment['revision']);
         expect(continued['settings'], assignment['settings']);
@@ -289,6 +291,7 @@ void testProduct({required bool linkedStop}) {
             'original_stop': filledStop['orderID'],
             'first_entry': first['orderID'],
             'next_entry': next,
+            'cleared_view': cleared['details'],
             'owner_view': view['details'],
           }),
         );
