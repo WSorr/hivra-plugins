@@ -70,6 +70,53 @@ class ProductVenue extends Venue {
   }
 }
 
+class PostStopVenue extends ProductVenue {
+  constructor() {
+    super(true,false);
+    this.lowerBuyZone = true;
+    this.dualSidePosition = true;
+    this.linkMatches = false;
+  }
+
+  answer(request) {
+    const reply = super.answer(request);
+    if (request.method !== 'GET' || !new URL(request.url).pathname.endsWith('/trade/order')) return reply;
+    const order = JSON.parse(reply.body).data?.order;
+    if (!order?.closePosition || order.status !== 'FILLED') return reply;
+    const {orderID, ...fill} = order;
+    // BingX returns the filled child when queried by the original stop ID.
+    const orderId = String(BigInt(orderID)+100n);
+    const triggerOrderId = this.linkMatches ? orderID : String(BigInt(orderID)+1n);
+    const body = JSON.stringify({code:0,data:{order:{...fill,orderId,triggerOrderId,
+      reduceOnly:true,closePosition:''}}}).replace(/"(orderId|triggerOrderId)":"(\d+)"/g,'"$1":$2');
+    return {...reply,body};
+  }
+
+  fireStop() {
+    const stop = [...this.orders.values()].find(o=>o.closePosition);
+    assert.equal(stop?.status,'NEW');
+    assert(this.openQuantity>0);
+    this.moveBook(+stop.stopPrice-0.00005,+stop.stopPrice-0.00003);
+    assert.equal(stop.status,'FILLED');
+    assert.equal(this.openQuantity,0);
+    return stop;
+  }
+
+  linkStopWithResidualOrder() {
+    assert(!this.linkMatches);
+    this.linkMatches = true;
+    this.residual = {symbol:this.symbol,orderID:'90100000000000000',type:'LIMIT',status:'NEW'};
+    this.orders.set(this.residual.orderID,this.residual);
+  }
+
+  replaceResidualWithPosition() {
+    assert.equal(this.residual.status,'NEW');
+    this.residual.status = 'CANCELLED'; // The owner clears the remaining order.
+    this.openQuantity = 12;
+    this.openSide = 'SHORT';
+  }
+}
+
 function workspace(venue, preferences = {}) {
   const wasm = new WebAssembly.Instance(wasmModule).exports;
   assert.equal(wasm.hivra_plugin_abi_version(), 2);
@@ -310,24 +357,7 @@ function proveRestartAndSameContractClear() {
 }
 
 function proveNextEntryAfterLinkedStop() {
-  const venue = new ProductVenue(true,false);
-  venue.lowerBuyZone = true;
-  venue.dualSidePosition = true;
-  let linkMatches = false;
-  const answer = venue.answer.bind(venue);
-  venue.answer = request => {
-    const reply = answer(request);
-    if (request.method !== 'GET' || !new URL(request.url).pathname.endsWith('/trade/order')) return reply;
-    const order = JSON.parse(reply.body).data?.order;
-    if (!order?.closePosition || order.status !== 'FILLED') return reply;
-    const {orderID, ...fill} = order;
-    // BingX returns the filled child when queried by the original stop ID.
-    const orderId = String(BigInt(orderID)+100n);
-    const triggerOrderId = linkMatches ? orderID : String(BigInt(orderID)+1n);
-    const body = JSON.stringify({code:0,data:{order:{...fill,orderId,triggerOrderId,
-      reduceOnly:true,closePosition:''}}}).replace(/"(orderId|triggerOrderId)":"(\d+)"/g,'"$1":$2');
-    return {...reply,body};
-  };
+  const venue = new PostStopVenue();
   const s = workspace(venue);
   s.advance('open');
   s.start();
@@ -338,26 +368,18 @@ function proveNextEntryAfterLinkedStop() {
   assert.equal(+first.price,0.06);
   venue.fill(first.clientOrderId,+first.origQty);
   s.run();
-  const stop = [...venue.orders.values()].find(o=>o.closePosition);
-  assert.equal(stop?.status,'NEW');
-  venue.moveBook(+stop.stopPrice-0.00005,+stop.stopPrice-0.00003);
-  assert.equal(stop.status,'FILLED');
-  assert.equal(venue.openQuantity,0);
+  const stop = venue.fireStop();
 
   s.run();
   assert.equal(s.state().first_sweep.stage_one.zone_stop.order.status,'Open','An unrelated child cannot close the owned stop');
-  const residual = {symbol:venue.symbol,orderID:'90100000000000000',type:'LIMIT',status:'NEW'};
-  venue.orders.set(residual.orderID,residual);
-  linkMatches = true;
+  venue.linkStopWithResidualOrder();
   s.run();
   const reconciled = s.state().first_sweep.stage_one.zone_stop.order;
   assert.equal(reconciled.status,'Filled','The original stop must reconcile through its filled child');
   assert.equal(reconciled.exchange_id,stop.orderID);
   assert.equal(venue.singleLimits.length,1,'An outstanding order must block a new setup');
-  assert.equal(residual.status,'NEW','Jack must not change an unrelated order');
-  residual.status = 'CANCELLED'; // The owner clears the remaining order.
-  venue.openQuantity = 12;
-  venue.openSide = 'SHORT';
+  assert.equal(venue.residual.status,'NEW','Jack must not change an unrelated order');
+  venue.replaceResidualWithPosition();
   for(let i=0;i<3;i++) s.run();
   assert.equal(venue.singleLimits.length,1,'An existing position must block a new setup');
   venue.openQuantity = 0;
@@ -371,7 +393,7 @@ function proveNextEntryAfterLinkedStop() {
   for(let i=0;i<4;i++) s.run();
   assert.equal(venue.singleLimits.length,2,'Next entry must not be duplicated');
   assert(s.view().details.includes(next.orderID),'Show the accepted order ID to the owner');
-  assert.equal(residual.status,'CANCELLED');
+  assert.equal(venue.residual.status,'CANCELLED');
   console.log('PASS next 5m limit accepted after linked SL fill and exchange clearance, without restart',
     JSON.stringify({stop:+stop.stopPrice,nextPrice:+next.price,nextOrderId:next.orderID}));
 }
@@ -381,7 +403,7 @@ function loadWasm(modulePath) {
   assert.deepEqual(WebAssembly.Module.imports(wasmModule), []);
 }
 
-module.exports = {ProductVenue, ANCHOR, STEP, loadWasm, workspace, waitForCycles};
+module.exports = {ProductVenue, PostStopVenue, ANCHOR, STEP, loadWasm, workspace, waitForCycles};
 
 if (require.main === module) {
   const modulePath = process.argv[2];

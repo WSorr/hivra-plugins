@@ -17,8 +17,15 @@ import 'package:hivra_app/services/wasm_plugin_runtime_service.dart';
 typedef Json = Map<String, dynamic>;
 
 void main() {
+  testProduct(linkedStop: false);
+  testProduct(linkedStop: true);
+}
+
+void testProduct({required bool linkedStop}) {
   test(
-    'the packaged workspace starts, trades and changes instrument after Stop',
+    linkedStop
+        ? 'the installed workspace places the next limit after a linked stop without restarting'
+        : 'the packaged workspace starts, trades and changes instrument after Stop',
     () async {
       final path = Platform.environment['JACK_PRODUCT_ARTIFACTS']!;
       final repo = Platform.environment['JACK_PRODUCT_REPO']!;
@@ -35,6 +42,7 @@ void main() {
           .toString();
       final process = await Process.start('node', [
         '$repo/plugins/jack_ventura_plugin/tests/mock/product-transport.cjs',
+        if (linkedStop) '--linked-stop',
       ]);
       unawaited(stderr.addStream(process.stderr));
       final output = StreamIterator(
@@ -217,6 +225,79 @@ void main() {
       now = await exchange({'op': 'fill-first'}) as int;
       final activation = await tick();
       final activated = await status();
+      if (linkedStop) {
+        expect(activated['sent'], hasLength(2), reason: activation['details']);
+        final orders = (activated['orders'] as List).cast<Json>();
+        final stop = orders.last;
+        expect(orders.first['status'], 'FILLED');
+        expect(stop['type'], 'STOP_MARKET');
+        expect(stop['status'], 'NEW');
+        final assignment = (await runtime.readWorkspaceExecution(record))!;
+
+        final filledStop = await exchange({'op': 'fill-stop'}) as Json;
+        expect(filledStop['orderID'], stop['orderID']);
+        expect(filledStop['status'], 'FILLED');
+        expect(filledStop['executedQty'], orders.first['executedQty']);
+        await tick();
+        final unlinked = await status();
+        expect(unlinked['quantity'], 0);
+        expect(unlinked['sent'], hasLength(2));
+
+        final residualId = await exchange({'op': 'link-stop-with-residual'});
+        await tick();
+        final outstanding = await status();
+        expect(outstanding['quantity'], 0);
+        expect(outstanding['sent'], hasLength(2));
+        expect(
+          (outstanding['orders'] as List).singleWhere(
+            (o) => o['orderID'] == residualId,
+          )['status'],
+          'NEW',
+        );
+
+        expect(await exchange({'op': 'replace-residual-with-position'}), 12);
+        for (var i = 0; i < 3; i++) {
+          await tick();
+        }
+        expect((await status())['sent'], hasLength(2));
+        expect(await exchange({'op': 'clear-position'}), 0);
+        await untilOrders(3, 12);
+        for (var i = 0; i < 4; i++) {
+          await tick();
+        }
+        final resumed = await status();
+        expect(resumed['sent'], hasLength(3));
+        final next = (resumed['orders'] as List).last as Json;
+        expect(next['symbol'], 'DOGE-USDT');
+        expect(next['status'], 'NEW');
+        expect(next['price'], '0.05700');
+        expect(next['timeInForce'], 'PostOnly');
+        expect(next['orderID'], isNot(first['orderID']));
+        final view = await open();
+        expect(view['details'], contains(next['orderID']));
+        expect(view['details'], contains('Stop loss filled'));
+        final continued = (await runtime.readWorkspaceExecution(record))!;
+        expect(continued['revision'], assignment['revision']);
+        expect(continued['settings'], assignment['settings']);
+        expect(ffiChecked, isTrue);
+        await File('$path/isolated-hivra-post-stop.json').writeAsString(
+          jsonEncode({
+            'zip_sha256': digest,
+            'wasm_sha256': expectedModule,
+            'assignment_revision': continued['revision'],
+            'settings': continued['settings'],
+            'original_stop': filledStop['orderID'],
+            'first_entry': first['orderID'],
+            'next_entry': next,
+            'owner_view': view['details'],
+          }),
+        );
+        print(
+          'PASS isolated Hivra ZIP: linked SL followed by one new limit '
+          'without a new Start; order ID ${next['orderID']}',
+        );
+        return;
+      }
       expect(
         activated['sent'],
         hasLength(4),
