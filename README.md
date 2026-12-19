@@ -101,9 +101,9 @@ In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog �
 Local ZIP installation remains a development path.
 
 For Jack testing, refresh Discovery and select
-**Jack Ventura 0.3.0-dev.7 (Test)**.
+**Jack Ventura 0.3.0-dev.8 (Test)**.
 The card installs the signed catalog's pinned
-[Jack Ventura 0.3.0-dev.7 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.7),
+[Jack Ventura 0.3.0-dev.8 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.8),
 an unsigned test prerelease and the only Jack card in Discovery. Installing it
 does not start trading.
 
@@ -123,17 +123,20 @@ when its version becomes the default.
   excerpts/file lists and stops visibly at its page budget. This repairs news
   preparation from large commits without increasing host limits or rebuilding
   Capsule. The signed catalog above binds its canonical 0.8.6 package.
-- `hivra.contract.jack-ventura.v1` (Jack Ventura 0.3.0-dev.7): select a
+- `hivra.contract.jack-ventura.v1` (Jack Ventura 0.3.0-dev.8): select a
   symbol, timeframe and margin, then Start. Jack places one passive limit at
   the confirmed liquidity line. After a confirmed first fill, Jack submits a
   stop 0.1% beyond the zone. It fixes up to two passive add-on prices from
-  pre-entry volume or falls back to closed 1m sweep volume. Earlier orders
-  and positions remain under manual management after replacement or Stop.
+  pre-entry volume or falls back to closed 1m sweep volume. After a confirmed
+  stop fill, the same running assignment looks for the next eligible zone
+  once BingX confirms no position or open orders for the selected symbol.
+  Earlier orders and positions remain under manual management after
+  replacement or Stop.
 
 ### Verify Jack Ventura offline
 
 The published test ZIP is built from the
-`jack-ventura-0.3.0-dev.7` tag by the canonical Linux CI builder.
+`jack-ventura-0.3.0-dev.8` tag by the canonical Linux CI builder.
 Discovery pins the exact release ZIP by SHA-256; a local build does not
 replace those release bytes.
 

@@ -3,8 +3,9 @@
 (async () => {
   const assert = require('node:assert/strict');
   const readline = require('node:readline');
-  const {ProductVenue} = require('./product.cjs');
-  const venue = new ProductVenue(true,true);
+  const {ProductVenue, PostStopVenue} = require('./product.cjs');
+  const linkedStop = process.argv[2] === '--linked-stop';
+  const venue = linkedStop ? new PostStopVenue() : new ProductVenue(true,true);
 
   for await (const line of readline.createInterface({input:process.stdin})) {
     try {
@@ -22,6 +23,25 @@
         case 'fill-first':
           venue.moveBook(0.05988,0.05990);
           value = venue.now;
+          break;
+        case 'fill-stop':
+          assert(linkedStop);
+          value = venue.fireStop();
+          break;
+        case 'link-stop-with-residual':
+          assert(linkedStop);
+          venue.linkStopWithResidualOrder();
+          value = venue.residual.orderID;
+          break;
+        case 'replace-residual-with-position':
+          assert(linkedStop);
+          venue.replaceResidualWithPosition();
+          value = venue.openQuantity;
+          break;
+        case 'clear-position':
+          assert(linkedStop && venue.openQuantity>0);
+          venue.openQuantity=0;
+          value = venue.openQuantity;
           break;
         case 'request': {
           const url = new URL(input.url);

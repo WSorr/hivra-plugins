@@ -66,10 +66,30 @@ impl StopOrder {
         trigger: f64,
         row: &Value,
     ) -> R<String> {
+        self.receipt_id(symbol, side, position_side, trigger, row, false)
+    }
+
+    fn receipt_id(
+        &self,
+        symbol: &str,
+        side: &str,
+        position_side: PositionSide,
+        trigger: f64,
+        row: &Value,
+        filled: bool,
+    ) -> R<String> {
         let id = text(row.get("orderID").unwrap_or(&row["orderId"]))?;
+        // An executed BingX stop can be returned as a reduce-only child of the original order.
+        let filled_parent = self.exchange_id.as_ref().filter(|known| {
+            filled
+                && known.as_str() != id.as_str()
+                && text(&row["triggerOrderId"]).is_ok_and(|parent| parent == known.as_str())
+                && (row["reduceOnly"] == true || row["reduceOnly"] == "true")
+        });
         if id.len() > 30
             || !id.bytes().all(|byte| byte.is_ascii_digit())
-            || self.exchange_id.as_ref().is_some_and(|known| known != &id)
+            || (filled_parent.is_none()
+                && self.exchange_id.as_ref().is_some_and(|known| known != &id))
             || row["symbol"] != symbol
             || row["type"] != "STOP_MARKET"
             || row["positionSide"] != position_side.as_str()
@@ -78,13 +98,13 @@ impl StopOrder {
             || row
                 .get("workingType")
                 .is_some_and(|source| source != "CONTRACT_PRICE")
-            || row
-                .get("closePosition")
-                .is_some_and(|flag| flag != true && flag != "true")
+            || row.get("closePosition").is_some_and(|flag| {
+                flag != true && flag != "true" && !(filled_parent.is_some() && flag == "")
+            })
         {
             return Err("The stop receipt does not match the owned position and trigger".into());
         }
-        Ok(id)
+        Ok(filled_parent.cloned().unwrap_or(id))
     }
 
     pub(super) fn observe(
@@ -96,9 +116,16 @@ impl StopOrder {
         raw: &Value,
     ) -> R<()> {
         let row = raw.get("order").unwrap_or(raw);
-        let id = self.identifies(symbol, side, position_side, trigger, row)?;
         let status = order_status(row)?;
         let executed = number(&row["executedQty"])?;
+        let id = self.receipt_id(
+            symbol,
+            side,
+            position_side,
+            trigger,
+            row,
+            status == Status::Filled && executed > 0.0,
+        )?;
         if executed < self.executed
             || (self.status.terminal() && (self.status != status || self.executed != executed))
             || (matches!(status, Status::Open | Status::Rejected) && executed != 0.0)
