@@ -1,19 +1,22 @@
 # Offline Jack acceptance
 
-Run the current product contract against the exact built ZIP as described in the [package README](../../../../README.md#verify-jack-ventura-offline). The venue never transmits requests. It permits passive entries and the single closing stop only. The earlier mock scripts are historical regressions for their original package revisions; the build no longer offers those packages.
+Run the scenario against the exact development ZIP selected for acceptance, following the [package README](../../../../README.md#verify-jack-ventura-offline). The mock records every order request, including rejected writes and requests whose replies are lost. The scenario checks for one position stop and up to one take-profit trigger per setup.
 
-`product-zil-sweep-replay.cjs <zip> <result-json>` verifies the product ZIP with
-recorded BingX public ZIL-USDT 15m candles and the 1m sweep tape. Quotes, private
-responses, and fills are synthetic. It covers the first full and partial fill,
-two fixed passive limits from closed sweep volume, page retry, a slow background
-read, a lost stop receipt, and clearing the setup after a confirmed stop fill.
-The stop-race cases require zero new limits when the stop executes during
-the open-order check, the final quote, or after the final position snapshot.
+The fixture fixes the candles, the expected entry prices and the trades that fill them. For the closing trigger, it supplies a trade one tick before the expected level and then a trade at that level using the same book. The checks compare the requests and the workspace view with that independent tape.
 
-The [Hivra workspace test](../hivra/product_workspace_test.dart) uses
-the same offline venue with Hivra's registry, permission grant, scheduler
-and native WASM runtime. Run it from the Hivra Flutter checkout. Point
-`JACK_PRODUCT_REPO` at this checkout and `JACK_PRODUCT_ARTIFACTS` at the
-directory containing the exact Jack ZIP, its extracted `module.wasm`,
-and `libhivra_ffi.dylib` from the Mac candidate. Do not use a live Capsule
-or exchange credentials for this test.
+## One Start through the next entry
+
+| What the owner can do or see | What the mock must prove |
+| --- | --- |
+| Select the symbol, timeframe and margin, then confirm Start. See the first accepted limit and its order ID. | Opening Jack sends zero order writes. One Start freezes the chosen settings. The first entry rests at the eligible line as one `PostOnly` limit. Retrying a lost placement receipt recovers its order ID. |
+| See the first partial fill and its protective stop. | A confirmed partial L1 fill arms one closing stop. Both add-ons wait for the full L1 fill. |
+| See the first order fill completely and up to two passive add-ons. | With a usable pre-entry profile, both eligible add-ons post at the frozen prices on the cycle that confirms the full fill. The stop stays tied to the same position. An add-on already crossed by the quote is skipped at its frozen price. |
+| See the take-profit trigger and order ID after L1 settles. | The trigger is on the closest confirmed untouched opposite liquidity line on the selected timeframe. The long replay targets 0.06480 and the short replay targets 0.06000. A jump past the closer line can leave the farther line eligible even if the book retreats behind the last trade. If the position closes during the quote read or the stop is cancelled after the position snapshot, the scenario requires zero TP attempts. A lost TP reply yields one accepted order and blocks another send. |
+| See the stop or take profit close L1 and both add-ons. | The three confirmed fill quantities sum to the open position. The original trigger closes that full quantity, including add-ons filled after submission. A linked fill identifies the original trigger in `triggerOrderId`. A mismatched link leaves the closing order unresolved. |
+| See Jack wait while an order or position is still open, then see the next accepted limit. | A remaining order and an open position each block the next entry. Once exchange reads confirm both are clear and a new eligible line exists, the same assignment and settings produce exactly one new limit with a distinct ID in Hivra's workspace view. Repeated cycles leave it as the only new entry. |
+
+`product.cjs` and the [Hivra workspace test](../hivra/README.md) use the same venue fixture for the linked closing scenarios. The Hivra test installs the ZIP through the registry, grants the workspace permission, invokes the native WASM runtime and advances each cycle explicitly. After TP fills, the fixture leaves the SL working until manual clearance.
+
+The existing Stop and restart cases verify the owner's controls. Stop revokes future dispatches while accepted exchange orders retain their IDs and state. A fresh Start selects the next contract and checks existing exposure before a new order on that contract.
+
+`product-zil-sweep-replay.cjs` uses recorded public ZIL-USDT 15m candles and the 1m sweep tape. Quotes, private replies and fills are synthetic. It covers full and partial entry fills, the closed-sweep-volume fallback, slow or failed history reads and a lost stop receipt. It requires zero new limits when the stop executes during the open-order check, at the final quote or after the initial position snapshot. It also checks a TP fill between the closing-order reads and the add-on submission.

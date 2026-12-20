@@ -6,22 +6,92 @@ use serde_json::Value;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(in crate::service) struct ZoneStop {
     pub(super) fill_at: Option<i64>,
-    pub(super) order: Option<StopOrder>,
+    pub(super) order: Option<CloseOrder>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct StopOrder {
+pub(in crate::service) struct CloseOrder {
     pub(super) exchange_id: Option<String>,
     pub(super) status: Status,
     pub(super) quantity: f64,
     pub(super) executed: f64,
 }
 
+pub(super) struct CloseTrigger<'a> {
+    pub(super) symbol: &'a str,
+    pub(super) kind: &'a str,
+    pub(super) side: &'a str,
+    pub(super) position_side: PositionSide,
+    pub(super) price: f64,
+}
+
+impl<'a> CloseTrigger<'a> {
+    pub(super) fn stop(plan: &StageOnePlan, symbol: &'a str) -> Self {
+        Self::new(plan, symbol, "STOP_MARKET", plan.stop_reference)
+    }
+
+    pub(super) fn take(plan: &StageOnePlan, symbol: &'a str) -> Option<Self> {
+        Some(Self::new(
+            plan,
+            symbol,
+            "TAKE_PROFIT_MARKET",
+            plan.target.as_ref()?.price,
+        ))
+    }
+
+    pub(super) fn new(plan: &StageOnePlan, symbol: &'a str, kind: &'a str, price: f64) -> Self {
+        Self {
+            symbol,
+            kind,
+            side: closing_side(plan.zone.buy),
+            position_side: plan.position_side,
+            price,
+        }
+    }
+
+    pub(super) fn dispatch(
+        &self,
+        account: &crate::AccountSnapshot,
+        quantity: f64,
+        now: i64,
+    ) -> R<(CloseOrder, Value)> {
+        let qty = format!("{:.*}", account.quantity_precision as usize, quantity);
+        if !quantity.is_finite()
+            || quantity <= 0.0
+            || !qty
+                .parse::<f64>()
+                .is_ok_and(|rounded| crate::same_price(rounded, quantity))
+        {
+            return Err(
+                "The confirmed position quantity does not fit the contract lot size".into(),
+            );
+        }
+        let fields = [
+            ("symbol", self.symbol.into()),
+            ("side", self.side.into()),
+            ("positionSide", self.position_side.as_str().into()),
+            ("type", self.kind.into()),
+            ("quantity", qty),
+            (
+                "stopPrice",
+                format!("{:.*}", account.price_precision as usize, self.price),
+            ),
+            ("closePosition", "true".into()),
+            ("workingType", "CONTRACT_PRICE".into()),
+        ];
+        let order = CloseOrder {
+            exchange_id: None,
+            status: Status::DeliveryUnknown,
+            quantity,
+            executed: 0.0,
+        };
+        Ok((order, io(ORDER, "POST", &fields, true, now)))
+    }
+}
+
 impl ZoneStop {
     pub(super) fn working(&self) -> bool {
-        self.order
-            .as_ref()
-            .is_some_and(|order| order.status == Status::Open && order.exchange_id.is_some())
+        self.order.as_ref().is_some_and(CloseOrder::working)
     }
 
     pub(super) fn note(&self, trigger: f64) -> String {
@@ -57,29 +127,22 @@ pub(super) fn closing_side(buy: bool) -> &'static str {
     }
 }
 
-impl StopOrder {
-    pub(super) fn identifies(
-        &self,
-        symbol: &str,
-        side: &str,
-        position_side: PositionSide,
-        trigger: f64,
-        row: &Value,
-    ) -> R<String> {
-        self.receipt_id(symbol, side, position_side, trigger, row, false)
+impl CloseOrder {
+    pub(super) fn working(&self) -> bool {
+        self.status == Status::Open && self.exchange_id.is_some()
     }
 
-    fn receipt_id(
-        &self,
-        symbol: &str,
-        side: &str,
-        position_side: PositionSide,
-        trigger: f64,
-        row: &Value,
-        filled: bool,
-    ) -> R<String> {
+    pub(super) fn unidentified(&self) -> bool {
+        self.status == Status::DeliveryUnknown && self.exchange_id.is_none()
+    }
+
+    pub(super) fn identifies(&self, trigger: &CloseTrigger<'_>, row: &Value) -> R<String> {
+        self.receipt_id(trigger, row, false)
+    }
+
+    fn receipt_id(&self, trigger: &CloseTrigger<'_>, row: &Value, filled: bool) -> R<String> {
         let id = text(row.get("orderID").unwrap_or(&row["orderId"]))?;
-        // An executed BingX stop can be returned as a reduce-only child of the original order.
+        // BingX can return an executed conditional as a reduce-only child.
         let filled_parent = self.exchange_id.as_ref().filter(|known| {
             filled
                 && known.as_str() != id.as_str()
@@ -90,11 +153,11 @@ impl StopOrder {
             || !id.bytes().all(|byte| byte.is_ascii_digit())
             || (filled_parent.is_none()
                 && self.exchange_id.as_ref().is_some_and(|known| known != &id))
-            || row["symbol"] != symbol
-            || row["type"] != "STOP_MARKET"
-            || row["positionSide"] != position_side.as_str()
-            || row["side"] != side
-            || !crate::same_price(number(&row["stopPrice"])?, trigger)
+            || row["symbol"] != trigger.symbol
+            || row["type"] != trigger.kind
+            || row["positionSide"] != trigger.position_side.as_str()
+            || row["side"] != trigger.side
+            || !crate::same_price(number(&row["stopPrice"])?, trigger.price)
             || row
                 .get("workingType")
                 .is_some_and(|source| source != "CONTRACT_PRICE")
@@ -102,38 +165,26 @@ impl StopOrder {
                 flag != true && flag != "true" && !(filled_parent.is_some() && flag == "")
             })
         {
-            return Err("The stop receipt does not match the owned position and trigger".into());
+            return Err(
+                "The closing order receipt does not match the owned position and trigger".into(),
+            );
         }
         Ok(filled_parent.cloned().unwrap_or(id))
     }
 
-    pub(super) fn observe(
-        &mut self,
-        symbol: &str,
-        side: &str,
-        position_side: PositionSide,
-        trigger: f64,
-        raw: &Value,
-    ) -> R<()> {
+    pub(super) fn observe(&mut self, trigger: &CloseTrigger<'_>, raw: &Value) -> R<()> {
         let row = raw.get("order").unwrap_or(raw);
         let status = order_status(row)?;
         let executed = number(&row["executedQty"])?;
-        let id = self.receipt_id(
-            symbol,
-            side,
-            position_side,
-            trigger,
-            row,
-            status == Status::Filled && executed > 0.0,
-        )?;
+        let id = self.receipt_id(trigger, row, status == Status::Filled && executed > 0.0)?;
         if executed < self.executed
             || (self.status.terminal() && (self.status != status || self.executed != executed))
             || (matches!(status, Status::Open | Status::Rejected) && executed != 0.0)
             || (matches!(status, Status::Filled | Status::Partial) && executed == 0.0)
         {
-            return Err("Conflicting execution evidence for the position stop".into());
+            return Err("Conflicting execution evidence for the closing order".into());
         }
-        // A close-position stop can fill more than the quantity supplied with L1.
+        // A close-position order also covers later fills.
         self.executed = executed;
         self.status = status;
         self.exchange_id = Some(id);
@@ -148,9 +199,25 @@ impl StopOrder {
             executed: leg.filled,
         }
     }
+
+    pub(super) fn read(&self, symbol: &str, now: i64, step: Step) -> Option<(Step, Value)> {
+        let id = self.exchange_id.as_ref()?;
+        (!self.status.terminal()).then(|| {
+            (
+                step,
+                io(
+                    ORDER,
+                    "GET",
+                    &[("symbol", symbol.into()), ("orderId", id.clone())],
+                    true,
+                    now,
+                ),
+            )
+        })
+    }
 }
 
-pub(super) fn known_stop(plan: &StageOnePlan) -> Option<&StopOrder> {
+pub(super) fn known_stop(plan: &StageOnePlan) -> Option<&CloseOrder> {
     plan.zone_stop.as_ref()?.order.as_ref()
 }
 
@@ -164,20 +231,7 @@ pub(super) fn read_with(
     now: i64,
     step: Step,
 ) -> Option<(Step, Value)> {
-    let order = known_stop(plan)?;
-    let id = order.exchange_id.as_ref()?;
-    (!order.status.terminal()).then(|| {
-        (
-            step,
-            io(
-                ORDER,
-                "GET",
-                &[("symbol", symbol.into()), ("orderId", id.clone())],
-                true,
-                now,
-            ),
-        )
-    })
+    known_stop(plan)?.read(symbol, now, step)
 }
 
 pub(super) fn dispatch(
@@ -187,11 +241,10 @@ pub(super) fn dispatch(
     quantity: f64,
     now: i64,
 ) -> R<(Step, Value)> {
-    let stop = plan.zone_stop.as_mut().ok_or("Missing zone stop")?;
+    let stop = plan.zone_stop.as_ref().ok_or("Missing zone stop")?;
     let trigger = plan.stop_reference;
     if stop.order.is_some()
         || stop.fill_at.is_none()
-        || quantity <= 0.0
         || trigger <= 0.0
         || !trigger.is_finite()
         || (if plan.zone.buy {
@@ -202,31 +255,7 @@ pub(super) fn dispatch(
     {
         return Err("No valid unsubmitted stop for the confirmed fill".into());
     }
-    let qty = format!("{:.*}", account.quantity_precision as usize, quantity);
-    if !qty
-        .parse::<f64>()
-        .is_ok_and(|rounded| crate::same_price(rounded, quantity))
-    {
-        return Err("The confirmed position quantity does not fit the contract lot size".into());
-    }
-    let fields = [
-        ("symbol", symbol.into()),
-        ("side", closing_side(plan.zone.buy).into()),
-        ("positionSide", plan.position_side.as_str().into()),
-        ("type", "STOP_MARKET".into()),
-        ("quantity", qty),
-        (
-            "stopPrice",
-            format!("{:.*}", account.price_precision as usize, trigger),
-        ),
-        ("closePosition", "true".into()),
-        ("workingType", "CONTRACT_PRICE".into()),
-    ];
-    stop.order = Some(StopOrder {
-        exchange_id: None,
-        status: Status::DeliveryUnknown,
-        quantity,
-        executed: 0.0,
-    });
-    Ok((Step::ZoneStopPosted, io(ORDER, "POST", &fields, true, now)))
+    let (order, request) = CloseTrigger::stop(plan, symbol).dispatch(account, quantity, now)?;
+    plan.zone_stop.as_mut().unwrap().order = Some(order);
+    Ok((Step::ZoneStopPosted, request))
 }

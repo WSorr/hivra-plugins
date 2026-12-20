@@ -17,14 +17,18 @@ import 'package:hivra_app/services/wasm_plugin_runtime_service.dart';
 typedef Json = Map<String, dynamic>;
 
 void main() {
-  testProduct(linkedStop: false);
-  testProduct(linkedStop: true);
+  testProduct();
+  testProduct(linkedExit: 'stop');
+  testProduct(linkedExit: 'take');
 }
 
-void testProduct({required bool linkedStop}) {
+void testProduct({String? linkedExit}) {
+  final linkedClose = linkedExit != null;
+  final linkedTake = linkedExit == 'take';
+  final closeLabel = linkedTake ? 'Take profit filled' : 'Stop loss filled';
   test(
-    linkedStop
-        ? 'the installed workspace places the next limit after a linked stop without restarting'
+    linkedClose
+        ? 'the installed workspace continues after its linked $linkedExit fills'
         : 'the packaged workspace starts, trades and changes instrument after Stop',
     () async {
       final path = Platform.environment['JACK_PRODUCT_ARTIFACTS']!;
@@ -42,7 +46,7 @@ void testProduct({required bool linkedStop}) {
           .toString();
       final process = await Process.start('node', [
         '$repo/plugins/jack_ventura_plugin/tests/mock/product-transport.cjs',
-        if (linkedStop) '--linked-stop',
+        if (linkedClose) '--linked-$linkedExit',
       ]);
       unawaited(stderr.addStream(process.stderr));
       final output = StreamIterator(
@@ -222,32 +226,116 @@ void testProduct({required bool linkedStop}) {
       expect(first['status'], 'NEW');
       expect(first['orderID'], isNotEmpty);
       final initialHistoryReads = (await status())['historyReads'];
+      String? firstStopId;
+      if (linkedClose) {
+        now = await exchange({'op': 'fill-first-partially'}) as int;
+        await tick();
+        final snapshot = await status();
+        expect(snapshot['writeCount'], 2);
+        final partial = snapshot['orders'] as List;
+        expect(partial.map((order) => order['status']), [
+          'PARTIALLYFILLED',
+          'NEW',
+        ]);
+        final protection = partial.last as Json;
+        expect(protection['type'], 'STOP_MARKET');
+        expect(protection['closePosition'], isTrue);
+        expect(protection['origQty'], partial.first['executedQty']);
+        firstStopId = protection['orderID'] as String;
+      }
       now = await exchange({'op': 'fill-first'}) as int;
       final activation = await tick();
       final activated = await status();
-      if (linkedStop) {
-        expect(activated['sent'], hasLength(2), reason: activation['details']);
+      if (linkedClose) {
+        final armedCount = linkedTake ? 5 : 4;
+        expect(
+          activated['writeCount'],
+          armedCount,
+          reason: activation['details'],
+        );
+        expect(
+          activated['sent'],
+          hasLength(armedCount),
+          reason: activation['details'],
+        );
         final orders = (activated['orders'] as List).cast<Json>();
-        final stop = orders.last;
-        expect(orders.first['status'], 'FILLED');
-        expect(stop['type'], 'STOP_MARKET');
-        expect(stop['status'], 'NEW');
+        expect(orders.map((order) => order['type']), [
+          'LIMIT',
+          'STOP_MARKET',
+          'LIMIT',
+          'LIMIT',
+          if (linkedTake) 'TAKE_PROFIT_MARKET',
+        ]);
+        expect(orders.map((order) => order['status']), [
+          'FILLED',
+          'NEW',
+          'NEW',
+          if (linkedTake) 'NEW',
+          'NEW',
+        ]);
+        final stop = orders[1];
+        expect(stop['orderID'], firstStopId);
+        final closing = linkedTake ? orders.last : stop;
+        if (linkedTake) {
+          expect(closing['closePosition'], isTrue);
+          expect(closing['side'], 'SELL');
+          expect(closing['positionSide'], 'LONG');
+          expect(closing['stopPrice'], '0.06480');
+          expect(closing['origQty'], first['origQty']);
+          expect(activation['details'], contains('5m opposite zone'));
+          expect(activation['details'], contains(closing['orderID']));
+        }
         final assignment = (await runtime.readWorkspaceExecution(record))!;
 
-        final filledStop = await exchange({'op': 'fill-stop'}) as Json;
-        expect(filledStop['orderID'], stop['orderID']);
-        expect(filledStop['status'], 'FILLED');
-        expect(filledStop['executedQty'], orders.first['executedQty']);
-        await tick();
+        final position = await exchange({'op': 'fill-add-ons'}) as int;
+        final filledEntries = ((await status())['orders'] as List)
+            .cast<Json>()
+            .where((order) => order['type'] == 'LIMIT')
+            .toList();
+        expect(filledEntries, hasLength(3));
+        expect(
+          filledEntries.every((order) => order['status'] == 'FILLED'),
+          isTrue,
+        );
+        final filledQuantity = filledEntries.fold<num>(
+          0,
+          (total, order) => total + num.parse(order['executedQty'] as String),
+        );
+        expect(position, filledQuantity);
+        expect(position, greaterThan(num.parse(first['origQty'] as String)));
+        for (var i = 0; i < 3; i++) {
+          await tick();
+        }
+        final protected = await open();
+        final details = (protected['details'] as String).split('\n');
+        for (final entry in filledEntries) {
+          final fill = details.singleWhere(
+            (line) => line.contains(entry['orderID'] as String),
+          );
+          expect(fill, contains("${entry['executedQty']} filled"));
+        }
+        expect((await status())['sent'], hasLength(armedCount));
+
+        final filledClose = await exchange({'op': 'fill-close'}) as Json;
+        expect(filledClose['orderID'], closing['orderID']);
+        expect(filledClose['status'], 'FILLED');
+        expect(num.parse(filledClose['executedQty'] as String), position);
+        final rejected = await tick();
+        expect(
+          rejected['message'],
+          contains('closing order receipt does not match'),
+        );
         final unlinked = await status();
         expect(unlinked['quantity'], 0);
-        expect(unlinked['sent'], hasLength(2));
+        expect(unlinked['sent'], hasLength(armedCount));
+        expect(unlinked['writeCount'], armedCount);
 
-        final residualId = await exchange({'op': 'link-stop-with-residual'});
+        final residualId = await exchange({'op': 'link-close-with-residual'});
         await tick();
         final outstanding = await status();
         expect(outstanding['quantity'], 0);
-        expect(outstanding['sent'], hasLength(2));
+        expect(outstanding['sent'], hasLength(armedCount));
+        expect(outstanding['writeCount'], armedCount);
         expect(
           (outstanding['orders'] as List).singleWhere(
             (o) => o['orderID'] == residualId,
@@ -259,17 +347,31 @@ void testProduct({required bool linkedStop}) {
         for (var i = 0; i < 3; i++) {
           await tick();
         }
-        expect((await status())['sent'], hasLength(2));
+        expect((await status())['writeCount'], armedCount);
         expect(await exchange({'op': 'clear-position'}), 0);
+        if (linkedTake) {
+          await tick();
+          final stillOpen = await status();
+          expect(stillOpen['sent'], hasLength(armedCount));
+          expect(stillOpen['writeCount'], armedCount);
+          expect(
+            (stillOpen['orders'] as List).singleWhere(
+              (order) => order['orderID'] == firstStopId,
+            )['status'],
+            'NEW',
+          );
+          now = await exchange({'op': 'clear-remaining-stop'}) as int;
+        }
         final cleared = await tick();
-        expect(cleared['details'], contains('Stop loss filled'));
-        expect((await status())['sent'], hasLength(2));
-        await untilOrders(3, 12);
+        expect(cleared['details'], contains(closeLabel));
+        expect((await status())['sent'], hasLength(armedCount));
+        await untilOrders(armedCount + 1, 12);
         for (var i = 0; i < 4; i++) {
           await tick();
         }
         final resumed = await status();
-        expect(resumed['sent'], hasLength(3));
+        expect(resumed['sent'], hasLength(armedCount + 1));
+        expect(resumed['writeCount'], armedCount + 1);
         final next = (resumed['orders'] as List).last as Json;
         expect(next['symbol'], 'DOGE-USDT');
         expect(next['status'], 'NEW');
@@ -282,34 +384,38 @@ void testProduct({required bool linkedStop}) {
         expect(continued['revision'], assignment['revision']);
         expect(continued['settings'], assignment['settings']);
         expect(ffiChecked, isTrue);
-        await File('$path/isolated-hivra-post-stop.json').writeAsString(
+        await File('$path/isolated-hivra-post-$linkedExit.json').writeAsString(
           jsonEncode({
             'zip_sha256': digest,
             'wasm_sha256': expectedModule,
             'assignment_revision': continued['revision'],
             'settings': continued['settings'],
-            'original_stop': filledStop['orderID'],
+            'closing_order': filledClose,
             'first_entry': first['orderID'],
+            'confirmed_position_before_exit': position,
+            'filled_entries': filledEntries,
             'next_entry': next,
             'cleared_view': cleared['details'],
             'owner_view': view['details'],
           }),
         );
         print(
-          'PASS isolated Hivra ZIP: linked SL followed by one new limit '
+          'PASS isolated Hivra ZIP: linked $linkedExit closed L1 and both add-ons, then one new limit '
           'without a new Start; order ID ${next['orderID']}',
         );
         return;
       }
       expect(
         activated['sent'],
-        hasLength(4),
+        hasLength(5),
         reason: activation['details'].toString(),
       );
+      expect(activated['writeCount'], 5);
       expect(activated['historyReads'], initialHistoryReads);
       final beforeStop = activated['orders'] as List;
       expect(beforeStop.map((o) => o['status']), [
         'FILLED',
+        'NEW',
         'NEW',
         'NEW',
         'NEW',
@@ -319,6 +425,7 @@ void testProduct({required bool linkedStop}) {
         'STOP_MARKET',
         'LIMIT',
         'LIMIT',
+        'TAKE_PROFIT_MARKET',
       ]);
       expect(beforeStop[1]['closePosition'], isTrue);
       expect(beforeStop[1]['origQty'], beforeStop.first['executedQty']);
@@ -333,7 +440,9 @@ void testProduct({required bool linkedStop}) {
         runtime.runScheduledWorkspaceCycle(record),
         throwsStateError,
       );
-      expect((await status())['orders'], beforeStop);
+      final afterStop = await status();
+      expect(afterStop['orders'], beforeStop);
+      expect(afterStop['writeCount'], 5);
       final reopened = await open();
       expect(
         (reopened['fields'] as List).firstWhere(
@@ -344,11 +453,11 @@ void testProduct({required bool linkedStop}) {
       expect(reopened['message'], contains('remain manual'));
       final switched = await approve('ETH-USDT', '15m');
       expect(switched['message'], isNot(contains('DOGE-USDT')));
-      await untilOrders(5, 180);
+      await untilOrders(6, 180);
       final after = (await status())['orders'] as List;
-      expect(after.take(4), beforeStop);
-      expect(after[4]['symbol'], 'ETH-USDT');
-      expect(after[4]['status'], 'NEW');
+      expect(after.take(5), beforeStop);
+      expect(after.last['symbol'], 'ETH-USDT');
+      expect(after.last['status'], 'NEW');
       expect(ffiChecked, isTrue);
       final proof = {
         'zip_sha256': digest,
@@ -358,12 +467,12 @@ void testProduct({required bool linkedStop}) {
         'stop_confirmed_in_l1_fill_cycle': true,
         'candle_reads_on_activation': 0,
         'doge_orders': beforeStop,
-        'eth_order': after[4],
+        'eth_order': after.last,
       };
       await File('$path/isolated-hivra-orders.json')
           .writeAsString(jsonEncode(proof));
       print(
-        'PASS isolated Hivra ZIP: SL and both add-ons on L1 fill; Stop and a new ETH 15m order',
+        'PASS isolated Hivra ZIP: SL, TP and both add-ons on L1 fill; Stop and a new ETH 15m order',
       );
     },
     timeout: const Timeout(Duration(minutes: 4)),
