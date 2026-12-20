@@ -243,6 +243,22 @@ void testProduct({String? linkedExit}) {
         expect(protection['origQty'], partial.first['executedQty']);
         firstStopId = protection['orderID'] as String;
       }
+      if (linkedExit == 'stop') {
+        now = await exchange({
+          'op': 'move-book',
+          'bid': 0.05950,
+          'ask': 0.05952,
+        }) as int;
+        final waiting = await tick();
+        final atCrossing = ((await status())['orders'] as List)
+            .cast<Json>()
+            .where((order) => order['type'] == 'LIMIT');
+        expect(atCrossing.map((order) => order['price']), [
+          '0.06000',
+          '0.05888',
+        ]);
+        expect(waiting['details'], contains('Waiting for a passive quote'));
+      }
       now = await exchange({'op': 'fill-first'}) as int;
       final activation = await tick();
       final activated = await status();
@@ -259,6 +275,14 @@ void testProduct({String? linkedExit}) {
           reason: activation['details'],
         );
         final orders = (activated['orders'] as List).cast<Json>();
+        if (linkedExit == 'stop') {
+          expect(
+            orders
+                .where((order) => order['type'] == 'LIMIT')
+                .map((order) => order['price']),
+            ['0.06000', '0.05888', '0.05952'],
+          );
+        }
         expect(orders.map((order) => order['type']), [
           'LIMIT',
           'STOP_MARKET',
@@ -380,6 +404,8 @@ void testProduct({String? linkedExit}) {
         expect(next['orderID'], isNot(first['orderID']));
         final view = await open();
         expect(view['details'], contains(next['orderID']));
+        expect(view['details'], contains('Previous add-on 2 at 0.05952000'));
+        expect(view['details'], contains('Previous add-on 3 at 0.05888000'));
         final continued = (await runtime.readWorkspaceExecution(record))!;
         expect(continued['revision'], assignment['revision']);
         expect(continued['settings'], assignment['settings']);

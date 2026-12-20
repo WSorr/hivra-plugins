@@ -340,17 +340,62 @@ function proveSweep(buy, depthVolume = true, profileFailure = false) {
     : 'L1 protected; fallback waits for closed sweep volume');
 }
 
-function proveAlreadyPassed() {
-  const venue = new ProductVenue(true,true);
+function proveCrossedAddOnWaits(buy) {
+  const venue = new ProductVenue(buy,true);
+  const [first, near, far] = buy ? LONG_ENTRY_PRICES : SHORT_ENTRY_PRICES;
   const s = workspace(venue);
   s.advance('open');
   s.start();
-  waitForCycles(s,()=>venue.sent.length===1,150);
-  venue.moveBook(0.05918, 0.05920);
+  const limits = () => venue.singleLimits.map(id => +venue.orders.get(id).price);
+  waitForCycles(s, () => limits().length === 1, 150);
+  if (buy) venue.moveBook(0.05950, 0.05952);
+  else venue.moveBook(0.06528, 0.06530);
   s.run();
-  assert.deepEqual(venue.singleLimits.map(id=>+venue.orders.get(id).price),[0.06,0.05888]);
-  assert.match(s.view().details,/price reached the passive limit/);
-  console.log('PASS already crossed add-on is skipped without repricing; sibling remains passive');
+  assert.deepEqual(limits(), [first, far], 'An equal bid or ask must withhold only the crossed add-on');
+  const waitingDetails = s.view().details;
+  s.run();
+  assert.deepEqual(limits(), [first, far], 'The crossed add-on must not be sent on an unchanged book');
+  if (buy) venue.moveBook(0.05978, 0.05980);
+  else venue.moveBook(0.06500, 0.06502);
+  s.run();
+  assert.deepEqual(limits(), [first, far, near], 'The crossed add-on must rest at its original price after the retreat');
+  assert.match(waitingDetails, /Waiting for a passive quote at the frozen add-on price/);
+  for (let i=0; i<3; i++) s.run();
+  assert.deepEqual(limits(), [first, far, near]);
+  console.log('PASS', buy ? 'BUY' : 'SELL', 'crossed add-on waits for a passive quote without delaying its sibling');
+}
+
+function proveDeferredAddOnsEndOnStop() {
+  const venue = new PostStopVenue(false,true);
+  const s = workspace(venue);
+  s.advance('open');
+  s.start();
+  waitForCycles(s, () => venue.singleLimits.length === 1, 150);
+  const first = venue.orders.get(venue.singleLimits[0]);
+  venue.moveBook(0.06593, 0.06595);
+  s.run();
+  assert.equal(first.status, 'FILLED');
+  assert.equal(venue.singleLimits.length, 1, 'Neither limit is passive while the book is through both prices');
+  assert.equal(venue.takeWrites.length, 1, 'Waiting add-ons must not delay TP');
+
+  venue.fireClose('STOP_MARKET');
+  venue.moveBook(0.06500, 0.06502);
+  for (let i=0; i<3; i++) s.run();
+  assert.equal(venue.singleLimits.length, 1, 'A retreat after the stop must place neither add-on');
+  venue.linkCloseWithResidualOrder();
+  venue.residual.status = 'CANCELLED';
+  venue.clearClosingOrder('TAKE_PROFIT_MARKET');
+  venue.approachNextSetup();
+  waitForCycles(s, () => venue.singleLimits.length === 2, 15);
+  const next = venue.orders.get(venue.singleLimits[1]);
+  assert.equal(+next.price, 0.06780, 'The next limit must belong to the next setup');
+  assert(s.view().details.includes(next.orderID));
+  assert.match(s.view().details, /Stop loss filled/);
+  for (const [number, price] of [[2, '0.06528000'], [3, '0.06592000']]) {
+    const outcome = s.view().details.split('\n').find(line => line.includes(`Previous add-on ${number} at ${price}`));
+    assert.match(outcome ?? '', /Not sent.*waiting for a passive quote.*stop executed/i);
+  }
+  console.log('PASS SL clears both deferred add-ons and their reasons stay visible after the next entry');
 }
 
 function provePendingLimitKeepsHistoryCurrent() {
@@ -622,7 +667,9 @@ if (require.main === module) {
   proveSweep(false);
   proveSweep(true,false);
   proveSweep(true,true,true);
-  proveAlreadyPassed();
+  proveCrossedAddOnWaits(true);
+  proveCrossedAddOnWaits(false);
+  proveDeferredAddOnsEndOnStop();
   provePendingLimitKeepsHistoryCurrent();
   proveRestartAndSameContractClear();
   proveNextEntryAfterLinkedClose();

@@ -1156,6 +1156,11 @@ impl Runner {
                         ));
                     }
                 }
+                #[cfg(feature = "jack-product")]
+                if let Some(last) = &self.last_closed {
+                    details.push_str("\n\nPrevious setup · ");
+                    details.push_str(last);
+                }
                 details
             } else {
                 format!(
@@ -2102,17 +2107,28 @@ fn entry_only_position(
 }
 
 #[cfg(feature = "live-first-sweep-v2-entry-only")]
+const ADD_ON_PASSIVE_WAIT: &str = "Waiting for a passive quote at the frozen add-on price.";
+
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
 fn skip_add_on(order: &mut super::first_sweep::StageOneOrder, reason: &str) {
     order.leg.status = Status::Rejected;
     order.leg.terminal_confirmed = true;
-    order.note = Some(format!("Not sent · {reason}."));
+    let awaiting_quote = order
+        .note
+        .as_deref()
+        .is_some_and(|note| note.starts_with("Waiting for a passive quote"));
+    order.note = Some(if awaiting_quote {
+        format!("Not sent · was waiting for a passive quote. {reason}.")
+    } else {
+        format!("Not sent · {reason}.")
+    });
 }
 
 #[cfg(feature = "live-first-sweep-v2-entry-only")]
 fn skip_hybrid_add_ons(plan: &mut StageOnePlan, reason: &str) {
     if let Some(hybrid) = &mut plan.hybrid {
-        if plan.orders.len() == 1 && !matches!(hybrid, HybridEntry::FirstLimitOnly(_)) {
-            *hybrid = HybridEntry::FirstLimitOnly(reason.into());
+        if plan.orders.len() == 1 {
+            hybrid.skip_without_order(reason);
         }
         for order in plan
             .orders
@@ -2221,10 +2237,6 @@ fn entry_only_add_on(
     }
     let account = refreshed.unwrap_or(account);
     let initial_price = plan.orders[0].leg.price;
-    #[cfg(feature = "jack-product")]
-    let wait_for_passive = matches!(plan.hybrid, Some(HybridEntry::SweepDepth(_)));
-    #[cfg(not(feature = "jack-product"))]
-    let wait_for_passive = false;
     let is_passive = |price| {
         if plan.zone.buy {
             price < market.min(initial_price)
@@ -2238,8 +2250,8 @@ fn entry_only_add_on(
         .filter(|order| order.leg.status == Status::Planned)
     {
         if !is_passive(order.leg.price) {
-            if wait_for_passive {
-                order.note = Some("Waiting for a passive quote at the frozen sweep price.".into());
+            if PRODUCT {
+                order.note = Some(ADD_ON_PASSIVE_WAIT.into());
             } else {
                 skip_add_on(
                     order,
@@ -2259,7 +2271,7 @@ fn entry_only_add_on(
         if order.leg.status != Status::Planned || !is_passive(order.leg.price) {
             continue;
         }
-        if wait_for_passive {
+        if PRODUCT {
             order.note = None;
         }
         let leg = &mut order.leg;
@@ -3697,7 +3709,7 @@ fn receive(
             }
             check.position_at = now;
             if check.protection_checked {
-                return entry_only_add_on(
+                let request = entry_only_add_on(
                     runner,
                     c,
                     symbol,
@@ -3705,7 +3717,11 @@ fn receive(
                     check.position_at,
                     check.account.as_ref(),
                     now,
-                );
+                )?;
+                if request.is_some() {
+                    return Ok(request);
+                }
+                return product_take_profit_read(runner, c, symbol, check.position_at, now);
             }
             if let Some(take) = &plan.zone_take {
                 if !take_allows_add_ons(plan) {
@@ -3776,24 +3792,9 @@ fn receive(
             }
             if let Step::AddOnStop(mut check) = step {
                 if working && !plan.exiting {
-                    if plan.zone_take.as_ref().is_some_and(CloseOrder::working) {
-                        // The position may have closed while its two triggers were queried.
-                        check.protection_checked = true;
-                        return Ok(read(Step::AddOnPosition(check), POSITIONS));
-                    }
-                    let request = entry_only_add_on(
-                        runner,
-                        c,
-                        symbol,
-                        check.quote,
-                        check.position_at,
-                        check.account.as_ref(),
-                        now,
-                    )?;
-                    if request.is_some() {
-                        return Ok(request);
-                    }
-                    return product_take_profit_read(runner, c, symbol, check.position_at, now);
+                    // A trigger can execute while its exact order status is in flight.
+                    check.protection_checked = true;
+                    return Ok(read(Step::AddOnPosition(check), POSITIONS));
                 }
             } else if let Some(exact) = plan
                 .zone_take
@@ -3972,7 +3973,7 @@ fn receive(
             };
             #[cfg(not(feature = "jack-product"))]
             let close = "Manually closed";
-            runner.last_closed = Some(if first.filled > 0.0 {
+            let last_closed = if first.filled > 0.0 {
                 format!(
                     "{close} · entry {} · position and open orders cleared.",
                     first.id
@@ -3982,7 +3983,14 @@ fn receive(
                     "Entry ended with zero fill · {} · no residual position or orders.",
                     first.id
                 )
-            });
+            };
+            #[cfg(feature = "jack-product")]
+            let last_closed = if first.filled > 0.0 {
+                last_closed + &plan.closed_add_ons()
+            } else {
+                last_closed
+            };
+            runner.last_closed = Some(last_closed);
             runner.interrupt_observation();
             runner.note = "Waiting for a new entry opportunity.".into();
             Ok(None)

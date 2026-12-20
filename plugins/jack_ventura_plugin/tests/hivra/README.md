@@ -19,9 +19,11 @@ flutter test --no-pub --reporter expanded test/jack_product_workspace_test.dart
 
 The test checks the registered ZIP and WASM digests, the confirmed fill
 quantities, the take profit at the opposite zone and the closing receipt for
-each exit. After TP, an outstanding stop blocks the next entry. Following
-clearance, the next accepted order must appear with the same grant revision
-and settings.
+each exit. In the stop case, one add-on waits at its frozen price while the
+sibling rests. The waiting add-on posts when its price is passive again.
+After TP, an outstanding stop blocks the next entry. Following clearance,
+the next accepted order must appear with the same grant revision and settings
+and the previous add-on outcomes must remain visible.
 
 ## Historical test16 cold Start
 
