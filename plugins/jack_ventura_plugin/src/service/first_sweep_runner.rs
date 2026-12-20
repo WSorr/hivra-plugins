@@ -401,7 +401,7 @@ struct Pending {
 pub(super) fn schedule() -> Value {
     json!({"version":2,"action":CYCLE,"interval_seconds":5,"cadence":"fixed","access":access(true),
     "description":if PRODUCT {
-        "Jack rests a limit at the liquidity line. After a confirmed fill it can arm a position stop 0.1% beyond the zone. Once L1 fills, Jack can place up to two passive add-ons and a whole-position take profit at the nearest confirmed untouched opposite liquidity line. Stop leaves accepted orders on BingX."
+        "Jack rests a limit at the liquidity line. After a confirmed fill it can arm a position stop at the configured distance beyond the far edge of the zone. Once L1 fills, Jack can place up to two passive add-ons and a whole-position take profit at the nearest confirmed untouched opposite liquidity line. Stop leaves accepted orders on BingX."
     } else if MOCK || SANDBOX {
         "Jack uses the selected confirmed zone timeframe and submits orders to the offline exchange mock."
     } else if ENTRY_ONLY {
@@ -1270,6 +1270,11 @@ fn assignment_fields(settings: &Settings) -> Vec<Value> {
     }
     fields.push(json!({"id":"entry_margin", "label":"Entry margin (USDT)",
         "type":"number", "value":settings.entry_margin}));
+    #[cfg(feature = "jack-product")]
+    fields.push(json!({
+        "id":"zone_stop_percent", "label":"Stop loss beyond zone (%)",
+        "type":"number", "value":settings.zone_stop_percent
+    }));
     fields.extend(settings.zone_fields(PRODUCT));
     if !cfg!(feature = "live-first-sweep-v2-entry-only") {
         fields.push(
@@ -1285,7 +1290,11 @@ fn next_assignment_settings(current: &Settings, updates: &Value) -> R<Settings> 
         .as_object()
         .ok_or("Invalid next assignment settings")?;
     let mut configured = json!(current);
-    for key in ASSIGNMENT_FIELDS.into_iter().chain(["stop_percent"]) {
+    for key in ASSIGNMENT_FIELDS.into_iter().chain([
+        "stop_percent",
+        #[cfg(feature = "jack-product")]
+        "zone_stop_percent",
+    ]) {
         if let Some(value) = changes.get(key) {
             configured[key] = value.clone();
         }
@@ -1748,6 +1757,7 @@ fn product_position(
             .hybrid
             .as_mut()
             .and_then(|h| h.sweep_depth(&plan.zone, fill_at))
+            .filter(|depth| !depth.has_unsized_limit())
         {
             // A scheduled workspace has one public background slot.
             if let Some(read) = &runner.history_read {
@@ -3398,7 +3408,11 @@ fn receive(
                         .as_ref()
                         .expect("preflight account")
                         .price_precision;
-                    plan.stop_reference = zone_stop_trigger(&plan.zone, precision);
+                    plan.stop_reference =
+                        zone_stop_trigger(&plan.zone, precision, sizing.settings.zone_stop_percent)
+                            .ok_or(
+                                "Stop loss offset does not produce a valid price beyond the zone",
+                            )?;
                     plan.zone_stop = Some(zone_stop::ZoneStop::default());
                     let profile = runner
                         .pre_entry_profile
@@ -3771,7 +3785,9 @@ fn receive(
             let trigger = CloseTrigger::stop(plan, symbol);
             let stop = plan.zone_stop.as_mut().ok_or("Missing zone stop")?;
             let order = stop.order.as_mut().ok_or("Missing dispatched zone stop")?;
-            order.observe(&trigger, &response(result)?)?;
+            let observation = response(result).and_then(|raw| order.observe(&trigger, &raw));
+            stop.verification_error = observation.as_ref().err().cloned();
+            observation?;
             let executed = order.executed > 0.0;
             let working = stop.working();
             if executed {

@@ -59,7 +59,7 @@ class ProductVenue extends Venue {
     }
     assert.equal(frame, instrument === 'ETH-USDT' ? '15m' : '5m');
     const step = frame === '5m' ? STEP : 3 * STEP;
-    const anchor = frame === '5m' ? ANCHOR : Math.floor(this.now / step) * step;
+    const anchor = frame === '5m' ? this.anchor : Math.floor(this.now / step) * step;
     const start = Number(url.searchParams.get('startTime'));
     const limit = Number(url.searchParams.get('limit'));
     const end = Number(url.searchParams.get('endTime'));
@@ -150,6 +150,30 @@ class PostStopVenue extends ProductVenue {
     order.status = 'CANCELLED'; // The owner clears the remaining conditional order.
   }
 
+  amendShortStop(price) {
+    const stop = [...this.orders.values()].find(order => order.type === 'STOP_MARKET');
+    assert.equal(stop?.status, 'NEW');
+    assert.equal(this.openSide, 'SHORT');
+    assert(this.openQuantity > 0 && price > this.ask);
+    stop.stopPrice = price.toFixed(5);
+    stop.updateTime = this.now;
+    return stop;
+  }
+
+  placeManualShortExit(price) {
+    assert.equal(this.openSide, 'SHORT');
+    assert(this.openQuantity > 0 && price < this.ask);
+    const order = {
+      symbol: this.symbol, orderID: '91000000000000001', clientOrderId: 'owner-exit',
+      type: 'LIMIT', side: 'BUY', positionSide: 'SHORT', price: price.toFixed(5),
+      timeInForce: 'PostOnly', reduceOnly: true, closePosition: false, status: 'NEW',
+      origQty: String(this.openQuantity), executedQty: '0', avgPrice: '0',
+    };
+    assert(!this.orders.has(order.clientOrderId));
+    this.orders.set(order.clientOrderId, order);
+    return order;
+  }
+
   approachNextSetup() {
     if (this.buy) this.moveBook(0.05828, 0.05830);
     else this.moveBook(0.06650, 0.06652);
@@ -167,6 +191,35 @@ class PostStopVenue extends ProductVenue {
     this.residual.status = 'CANCELLED'; // The owner clears the remaining order.
     this.openQuantity = 12;
     this.openSide = 'SHORT';
+  }
+}
+
+class PartialProfileVenue extends ProductVenue {
+  constructor(deepSweep) {
+    super(false, true);
+    this.dualSidePosition = true;
+    this.deepSweep = deepSweep;
+  }
+
+  answer(request) {
+    const url = new URL(request.url);
+    const frame = url.searchParams.get('interval');
+    const reply = super.answer(request);
+    if (frame === '5m') {
+      const {data: bars} = JSON.parse(reply.body);
+      for (const bar of bars) {
+        if (bar.time === ANCHOR - 18 * STEP) bar.volume = 0;
+      }
+      return venueCode(request, bars);
+    }
+    if (frame === '1m') {
+      const {data: bars} = JSON.parse(reply.body);
+      return venueCode(request, bars.map(bar => ({
+        ...bar, open: 0.0649, close: 0.0649, low: 0.0649,
+        high: this.deepSweep ? 0.06615 : 0.06540, volume: 10000,
+      })));
+    }
+    return reply;
   }
 }
 
@@ -231,13 +284,15 @@ function workspace(venue, preferences = {}) {
     const settings = confirm(symbol);
     const next = {enabled:true,running:true,runner_generation:generation.repeat(64),scope:view.schedule};
     // VPS setup prepares the assignment in a separate process from the worker.
-    advance('start_jack',{settings,execution:{...next,runner_generation:'a'.repeat(64),preparing_start:true}});
+    const startAction = view.actions.find(action => action.host === 'workspace.start')?.id;
+    assert(startAction);
+    advance(startAction,{settings,execution:{...next,runner_generation:'a'.repeat(64),preparing_start:true}});
     execution = next;
     return advance('open');
   };
   return {
     call, advance, start, view:()=>view, state:()=>state, confirm,
-    run(){ venue.now += 5000; return advance('jack_limit_cycle'); },
+    run(){ venue.now += 5000; return advance(view.schedule.action); },
     stop(){ execution = {...execution,enabled:false,running:false,revoked:true}; return advance('open'); },
     processRestart(){ execution = {...execution,runner_generation:'f'.repeat(64)}; },
   };
@@ -251,13 +306,65 @@ function waitForCycles(s, predicate, limit) {
   assert(predicate(), JSON.stringify({message:s.view().message,details:s.view().details}));
 }
 
+function proveMissingFarBand(deepSweep, movedStop = false) {
+  const venue = new PartialProfileVenue(deepSweep);
+  const s = workspace(venue);
+  s.advance('open');
+  s.start();
+  waitForCycles(s, () => venue.singleLimits.length === 1, 150);
+  venue.fillFirst();
+  s.run();
+  assert.deepEqual(venue.singleLimits.map(id => +venue.orders.get(id).price), [0.06480, 0.06528]);
+  assert(!venue.calls.some(call => call.interval === '1m'), 'The confirmed near entry need not wait for sweep data');
+  const near = venue.orders.get(venue.singleLimits[1]);
+  const first = venue.orders.get(venue.singleLimits[0]);
+  assert.match(s.view().details, /Add-on 3 · Waiting for sweep volume/);
+
+  if (movedStop) {
+    const stop = [...venue.orders.values()].find(order => order.type === 'STOP_MARKET');
+    const original = +stop.stopPrice;
+    const writes = venue.orderWrites.length;
+    stop.stopPrice = '0.06500';
+    venue.now += 120_000;
+    for (let cycle = 0; cycle < 6; cycle++) s.run();
+    assert.equal(venue.orderWrites.length, writes);
+    assert.match(s.view().details, /SL verification blocked/);
+    assert(s.view().details.includes(`expected ${original.toFixed(8)}, BingX reports 0.06500000`));
+    assert(!s.view().details.includes('SL working at'));
+    console.log('PASS an amended stop blocks further writes and displays both trigger prices');
+    return;
+  }
+
+  venue.moveBook(0.06531, 0.06533);
+  assert.equal(near.status, 'FILLED');
+  if (deepSweep) {
+    waitForCycles(s, () => venue.singleLimits.length === 3, 30);
+    const far = venue.orders.get(venue.singleLimits[2]);
+    assert.equal(+far.price, 0.06592);
+    assert.equal(far.positionSide, 'SHORT');
+    const slotCap = (300 - first.price * first.origQty) / 2;
+    assert(near.price * near.origQty <= slotCap && far.price * far.origQty <= slotCap);
+    for (let cycle = 0; cycle < 4; cycle++) s.run();
+    assert.equal(venue.singleLimits.length, 3, 'The independently recovered far slot is posted once');
+  } else {
+    venue.now += 3_720_000;
+    waitForCycles(s, () => /Add-on 3 · No estimated volume in this pair/.test(s.view().details), 12);
+    assert.equal(venue.singleLimits.length, 2, 'Near-only volume cannot create a far order');
+  }
+  assert.equal(+near.price, 0.06528, 'The original near price remains fixed');
+  console.log(`PASS a near-only pre-entry profile ${deepSweep ? 'recovers the far limit from deep closed candles' : 'leaves the far slot empty without deep closed volume'}`);
+}
+
 function proveSweep(buy, depthVolume = true, profileFailure = false) {
   const venue = new ProductVenue(buy,depthVolume);
   venue.dualSidePosition = !buy;
   venue.profileFailure = profileFailure;
   const s = workspace(venue);
   let view = s.advance('open');
-  assert.deepEqual(view.fields.map(f=>f.id),['symbol','zone_timeframe','entry_margin','detection_length','margin']);
+  assert.deepEqual(view.fields.map(f=>f.id),['symbol','zone_timeframe','entry_margin','zone_stop_percent','detection_length','margin']);
+  assert.deepEqual(view.fields.find(f=>f.id==='zone_stop_percent'), {
+    id:'zone_stop_percent', label:'Stop loss beyond zone (%)', type:'number', value:0.1,
+  });
   assert(view.fields.every(f=>!f.change_notice),'A fresh workspace has no previous assignment to warn about');
   assert.deepEqual(view.actions.map(a=>a.id),['start_jack']);
   assert.match(view.schedule.description,/whole-position take profit at the nearest confirmed untouched opposite liquidity line/);
@@ -553,6 +660,56 @@ function proveNextEntryAfterLinkedClose(take = false, buy = true) {
     JSON.stringify({type,buy,closedQuantity:position,trigger:+closed.stopPrice,nextPrice:+next.price,nextOrderId:next.orderID}));
 }
 
+function proveNextEntryAfterManualLimitExit() {
+  const venue = new PostStopVenue(false, true);
+  const s = workspace(venue, {zone_stop_percent: 0.25});
+  s.advance('open');
+  s.start();
+  const revision = s.state().assignment_revision;
+  waitForCycles(s, () => venue.singleLimits.length === 1, 150);
+  venue.fillFirst();
+  waitForCycles(s, () => venue.singleLimits.length === 3 && venue.takeWrites.length === 1, 12);
+  const stop = [...venue.orders.values()].find(order => order.type === 'STOP_MARKET');
+  assert.equal(stop.stopPrice, '0.06658', 'Round 0.25% beyond the fixture far edge to the next tick');
+  const quantity = venue.fillAddOns();
+  waitForCycles(s, () => venue.singleLimits.every(id => s.view().details.includes(venue.orders.get(id).orderID)), 6);
+  assert.equal(s.view().fields.find(field => field.id === 'zone_stop_percent').value, 0.25);
+  const writes = venue.orderWrites.length;
+  venue.amendShortStop(0.06610);
+  s.run();
+  assert.match(s.view().details, /SL verification blocked.*expected 0.06658000, BingX reports 0.06610000/);
+  assert.equal(venue.orderWrites.length, writes);
+
+  const exit = venue.placeManualShortExit(0.06400);
+  venue.moveBook(0.06401, 0.06402);
+  assert.equal(exit.status, 'NEW');
+  assert.equal(venue.openQuantity, quantity);
+  venue.moveBook(0.06398, 0.06400);
+  assert.equal(exit.status, 'FILLED');
+  assert.equal(+exit.executedQty, quantity);
+  assert.equal(venue.openQuantity, 0);
+  venue.clearClosingOrder('STOP_MARKET');
+  stop.closePosition = false;
+  assert.equal(stop.executedQty, '0');
+  s.run();
+  assert.match(s.view().message, /Waiting for existing orders to be cleared manually/);
+  assert.equal(venue.orderWrites.length, writes, 'A remaining TP blocks re-entry');
+
+  venue.clearClosingOrder('TAKE_PROFIT_MARKET');
+  venue.approachNextSetup();
+  s.run();
+  assert.match(s.view().details, /Manually closed/);
+  waitForCycles(s, () => venue.singleLimits.length === 4, 12);
+  const next = venue.orders.get(venue.singleLimits[3]);
+  assert.deepEqual([next.status, next.side, next.price, next.timeInForce], ['NEW', 'SELL', '0.06780', 'PostOnly']);
+  assert.notEqual(next.orderID, venue.orders.get(venue.singleLimits[0]).orderID);
+  assert.equal(s.state().assignment_revision, revision);
+  for (let i = 0; i < 4; i++) s.run();
+  assert.equal(venue.orderWrites.length, writes + 1);
+  assert(s.view().details.includes(next.orderID));
+  console.log('PASS moved stop blocks writes while active, then a limit exit and clearance allow one next entry');
+}
+
 function proveTakeAfterPriceJump() {
   const cases = [
     {bid: 0.06481, ask: 0.06483, expected: [0.07000]},
@@ -665,6 +822,9 @@ if (require.main === module) {
   loadWasm(modulePath);
   proveSweep(true);
   proveSweep(false);
+  proveMissingFarBand(true);
+  proveMissingFarBand(false);
+  proveMissingFarBand(true, true);
   proveSweep(true,false);
   proveSweep(true,true,true);
   proveCrossedAddOnWaits(true);
@@ -675,6 +835,7 @@ if (require.main === module) {
   proveNextEntryAfterLinkedClose();
   proveNextEntryAfterLinkedClose(true);
   proveNextEntryAfterLinkedClose(true, false);
+  proveNextEntryAfterManualLimitExit();
   proveTakeAfterPriceJump();
   proveTakeRechecksPositionAndStop();
   proveLostTakeReceipt();

@@ -61,6 +61,8 @@ impl AddOn {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(in crate::service) struct SweepDepth {
     profile: EntryProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_entry_rows: Option<[f64; VOLUME_PROFILE_ROWS]>,
     start_ms: i64,
     pending: Option<CandlePage>,
     #[serde(default)]
@@ -85,6 +87,7 @@ impl SweepDepth {
         };
         Some(Self {
             profile: EntryProfile::new(&window, "1m")?,
+            pre_entry_rows: None,
             start_ms,
             pending: None,
             in_flight: false,
@@ -109,6 +112,13 @@ impl SweepDepth {
         };
         if self.pending.is_none() {
             self.pending = self.profile.next_page(&window, "1m");
+            if self.pending.is_none() && closed >= self.start_ms + Self::MAX_SWEEP_MS {
+                for level in &mut self.levels {
+                    if level.is_none() {
+                        *level = Some(AddOn::NoVolume);
+                    }
+                }
+            }
         }
         self.pending.clone()
     }
@@ -155,6 +165,13 @@ impl SweepDepth {
 
     pub(in crate::service) fn outstanding_page(&self) -> Option<CandlePage> {
         self.pending.clone().filter(|_| self.in_flight)
+    }
+
+    pub(in crate::service) fn has_unsized_limit(&self) -> bool {
+        self.levels
+            .iter()
+            .zip(self.sized)
+            .any(|(slot, sized)| !sized && matches!(slot, Some(AddOn::Limit { .. })))
     }
 
     fn size(
@@ -232,8 +249,27 @@ impl HybridEntry {
         zone: &EntryZone,
         fill_at: i64,
     ) -> Option<&mut SweepDepth> {
-        if matches!(self, Self::WaitingForClosedSweep) {
-            *self = Self::SweepDepth(SweepDepth::new(zone, fill_at)?);
+        match self {
+            Self::WaitingForClosedSweep => {
+                *self = Self::SweepDepth(SweepDepth::new(zone, fill_at)?);
+            }
+            Self::FrozenDepth { rows, selection }
+                if selection
+                    .slots
+                    .iter()
+                    .any(|slot| matches!(slot, AddOn::NoVolume)) =>
+            {
+                let mut depth = SweepDepth::new(zone, fill_at)?;
+                depth.pre_entry_rows = Some(*rows);
+                for (index, slot) in selection.slots.iter().enumerate() {
+                    if !matches!(slot, AddOn::NoVolume) {
+                        depth.levels[index] = Some(slot.clone());
+                        depth.sized[index] = selection.sized;
+                    }
+                }
+                *self = Self::SweepDepth(depth);
+            }
+            _ => {}
         }
         match self {
             Self::SweepDepth(depth) => Some(depth),
@@ -440,23 +476,19 @@ impl HybridEntry {
     }
 
     pub(in crate::service) fn may_add(&self, has_planned_orders: bool) -> bool {
-        let selection =
-            match self {
-                #[cfg(feature = "jack-product")]
-                Self::SweepDepth(depth) => {
-                    return has_planned_orders
-                        || depth.levels.iter().zip(depth.sized).any(|(slot, sized)| {
-                            !sized && matches!(slot, Some(AddOn::Limit { .. }))
-                        });
-                }
-                #[cfg(feature = "jack-product")]
-                Self::FrozenDepth { selection, .. } => selection,
-                Self::Confirmed {
-                    selection: Some(selection),
-                    ..
-                } => selection,
-                _ => return false,
-            };
+        let selection = match self {
+            #[cfg(feature = "jack-product")]
+            Self::SweepDepth(depth) => {
+                return has_planned_orders || depth.has_unsized_limit();
+            }
+            #[cfg(feature = "jack-product")]
+            Self::FrozenDepth { selection, .. } => selection,
+            Self::Confirmed {
+                selection: Some(selection),
+                ..
+            } => selection,
+            _ => return false,
+        };
         has_planned_orders
             || (!selection.sized
                 && selection
@@ -544,7 +576,11 @@ impl HybridEntry {
             }
             #[cfg(feature = "jack-product")]
             Self::SweepDepth(depth) => {
-                let mut status = "Using closed 1m sweep volume inside the zone.".to_owned();
+                let mut status = if let Some(rows) = depth.pre_entry_rows {
+                    format!("Pre-entry band volumes {rows:.4?}. Checking missing slots against closed 1m sweep volume.")
+                } else {
+                    "Using closed 1m sweep volume inside the zone.".to_owned()
+                };
                 for (i, slot) in depth.levels.iter().enumerate() {
                     let note = slot
                         .as_ref()

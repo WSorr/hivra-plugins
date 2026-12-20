@@ -131,20 +131,30 @@ impl EntryProfile {
 }
 
 #[cfg(feature = "jack-product")]
-pub(crate) fn zone_stop_trigger(zone: &EntryZone, price_dp: u32) -> f64 {
+pub(crate) fn zone_stop_trigger(zone: &EntryZone, price_dp: u32, percent: f64) -> Option<f64> {
     let scale = 10_f64.powi(price_dp as i32);
-    let ticks = zone.far * (if zone.buy { 0.999 } else { 1.001 }) * scale;
+    let offset = percent / 100.0;
+    let factor = if zone.buy { 1.0 - offset } else { 1.0 + offset };
+    let ticks = zone.far * factor * scale;
     let whole = ticks.round();
     let ticks = if (ticks - whole).abs() <= 4.0 * f64::EPSILON * ticks.abs() {
         whole
     } else {
         ticks
     };
-    (if zone.buy {
+    let price = (if zone.buy {
         ticks.floor()
     } else {
         ticks.ceil()
-    }) / scale
+    }) / scale;
+    (price.is_finite()
+        && price > 0.0
+        && if zone.buy {
+            price < zone.far
+        } else {
+            price > zone.far
+        })
+    .then_some(price)
 }
 
 #[cfg(feature = "paper-early-depth")]
