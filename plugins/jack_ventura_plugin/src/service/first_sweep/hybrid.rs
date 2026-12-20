@@ -22,9 +22,21 @@ pub(in crate::service) struct AddOnSelection {
 enum AddOn {
     NoVolume,
     FlatProfile,
-    NoTick { band: usize },
-    Limit { band: usize, price: f64 },
-    InsufficientMargin { band: usize },
+    NoTick {
+        band: usize,
+    },
+    Limit {
+        band: usize,
+        price: f64,
+    },
+    InsufficientMargin {
+        band: usize,
+    },
+    #[cfg(feature = "jack-product")]
+    NotSent {
+        price: f64,
+        reason: String,
+    },
 }
 
 impl AddOn {
@@ -39,6 +51,8 @@ impl AddOn {
             Self::InsufficientMargin { band } => {
                 format!("Band {band} cannot meet exchange minimums within its margin share")
             }
+            #[cfg(feature = "jack-product")]
+            Self::NotSent { price, ref reason } => format!("Not sent at {price:.8} · {reason}"),
         }
     }
 }
@@ -485,6 +499,41 @@ impl HybridEntry {
                 }
             }
         })
+    }
+
+    pub(in crate::service) fn skip_without_order(&mut self, reason: &str) {
+        #[cfg(feature = "jack-product")]
+        if let Self::FrozenDepth { selection, .. } = self {
+            for slot in &mut selection.slots {
+                if let AddOn::Limit { price, .. } = *slot {
+                    *slot = AddOn::NotSent {
+                        price,
+                        reason: reason.into(),
+                    };
+                }
+            }
+            return;
+        }
+        if !matches!(self, Self::FirstLimitOnly(_)) {
+            *self = Self::FirstLimitOnly(reason.into());
+        }
+    }
+
+    #[cfg(feature = "jack-product")]
+    pub(super) fn closed_slot_note(&self, index: usize) -> String {
+        let slot = match self {
+            Self::FrozenDepth { selection, .. } => Some(&selection.slots[index]),
+            Self::SweepDepth(depth) => depth.levels[index].as_ref(),
+            Self::FirstLimitOnly(reason) => return format!("Not sent · {reason}"),
+            _ => None,
+        };
+        match slot {
+            Some(AddOn::Limit { price, .. }) => {
+                format!("Not sent at {price:.8} before the position closed")
+            }
+            Some(outcome) => outcome.description(),
+            None => "No confirmed add-on level before the position closed".into(),
+        }
     }
 
     pub(in crate::service) fn description(&self, zone: &EntryZone) -> String {

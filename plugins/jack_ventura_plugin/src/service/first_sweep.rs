@@ -519,16 +519,57 @@ impl StageOnePlan {
                 .enumerate()
                 .filter_map(|(index, placement)| {
                     let (price, quantity) = placement?;
-                    let id = hash(&json!(["hybrid_add_on", first, index + 2]));
                     Some(StageOneOrder::new(
                         "LIMIT",
-                        id[..40].to_owned(),
+                        hybrid_add_on_id(&first, index),
                         price,
                         quantity,
                     ))
                 }),
         );
     }
+
+    #[cfg(feature = "jack-product")]
+    pub(super) fn closed_add_ons(&self) -> String {
+        let Some(hybrid) = &self.hybrid else {
+            return String::new();
+        };
+        let first = &self.orders[0].leg.id;
+        let mut details = String::new();
+        for index in 0..2 {
+            let id = hybrid_add_on_id(first, index);
+            let number = index + 2;
+            if let Some(order) = self.orders.iter().find(|order| order.leg.id == id) {
+                let leg = &order.leg;
+                let outcome = if let Some(exchange) = &leg.exchange_id {
+                    format!(
+                        "{:?} · order {exchange} · {} filled",
+                        leg.status, leg.filled
+                    )
+                } else {
+                    order
+                        .note
+                        .clone()
+                        .unwrap_or_else(|| format!("{:?}", leg.status))
+                };
+                details.push_str(&format!(
+                    "\nPrevious add-on {number} at {:.8} · {outcome}",
+                    leg.price
+                ));
+            } else {
+                details.push_str(&format!(
+                    "\nPrevious add-on {number} · {}",
+                    hybrid.closed_slot_note(index)
+                ));
+            }
+        }
+        details
+    }
+}
+
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
+fn hybrid_add_on_id(first: &str, index: usize) -> String {
+    hash(&json!(["hybrid_add_on", first, index + 2]))[..40].to_owned()
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

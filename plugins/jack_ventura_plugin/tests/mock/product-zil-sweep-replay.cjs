@@ -72,6 +72,11 @@ class RecordedVenue extends Venue {
   answer(request) {
     const url = new URL(request.url);
     const q = url.searchParams;
+    const stopOnlyRace = this.stopRace === 'sl-after-stop-snapshot';
+    if (stopOnlyRace && url.pathname.endsWith('/quote/ticker')) {
+      // The trade price is temporarily unavailable, so TP cannot be armed.
+      return venueCode(request, {}, 100500);
+    }
     if (this.stopRace && this.racedAt===null && this.windows.length) {
       if (url.pathname.endsWith(this.stopRace)) this.triggerExitBeforeAddOn();
       if (url.pathname.endsWith('/quote/bookTicker')) this.addOnQuoteSeen=true;
@@ -81,13 +86,13 @@ class RecordedVenue extends Venue {
         this.triggerExitBeforeAddOn();
         return reply;
       }
-      if (this.stopRace === 'tp-after-stop-snapshot' && this.addOnQuoteSeen &&
+      if ((stopOnlyRace || this.stopRace === 'tp-after-stop-snapshot') && this.addOnQuoteSeen &&
           request.method === 'GET' && url.pathname.endsWith('/trade/order')) {
         const order = [...this.orders.values()].find(o => o.orderID === q.get('orderId'));
         if (order?.type === 'TAKE_PROFIT_MARKET') this.addOnTakeSeen = true;
-        if (this.addOnTakeSeen && order?.type === 'STOP_MARKET') {
+        if ((stopOnlyRace || this.addOnTakeSeen) && order?.type === 'STOP_MARKET') {
           const reply = super.answer(request);
-          this.triggerExitBeforeAddOn('TAKE_PROFIT_MARKET');
+          this.triggerExitBeforeAddOn(stopOnlyRace ? 'STOP_MARKET' : 'TAKE_PROFIT_MARKET');
           return reply;
         }
       }
@@ -281,7 +286,8 @@ function run({missing=false, delay=0, loseStop=false, partial=false, stopRace=nu
 
 const results = [run(),run({missing:true,partial:true}),run({delay:60*minute}),run({loseStop:true}),
   run({stopRace:'/trade/openOrders'}),run({stopRace:'/quote/bookTicker'}),
-  run({stopRace:'after-add-on-position'}),run({stopRace:'tp-after-stop-snapshot'})];
+  run({stopRace:'after-add-on-position'}),run({stopRace:'sl-after-stop-snapshot'}),
+  run({stopRace:'tp-after-stop-snapshot'})];
 const proof = {symbol,timeframe:'15m',version:manifest.release_version,
   sha256:createHash('sha256').update(fs.readFileSync(zip)).digest('hex'),
   mode:'Recorded public candles; synthetic book, accepted orders and executions; no network',

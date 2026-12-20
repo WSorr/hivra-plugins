@@ -31,6 +31,10 @@
           venue.fillFirst();
           value = venue.now;
           break;
+        case 'move-book':
+          venue.moveBook(input.bid, input.ask);
+          value = venue.now;
+          break;
         case 'fill-add-ons':
           assert(linkedClose);
           value = venue.fillAddOns();
