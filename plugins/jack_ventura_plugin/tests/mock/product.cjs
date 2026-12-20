@@ -260,6 +260,7 @@ function proveSweep(buy, depthVolume = true, profileFailure = false) {
   assert.deepEqual(view.fields.map(f=>f.id),['symbol','zone_timeframe','entry_margin','detection_length','margin']);
   assert(view.fields.every(f=>!f.change_notice),'A fresh workspace has no previous assignment to warn about');
   assert.deepEqual(view.actions.map(a=>a.id),['start_jack']);
+  assert.match(view.schedule.description,/whole-position take profit at the nearest confirmed untouched opposite liquidity line/);
   assert.equal(venue.calls.length,0);
   for (const action of ['connect','entry_modes','start_first_sweep','observe','place_entry']) {
     assert.equal(s.call(action).status,'rejected',action);

@@ -23,22 +23,22 @@
       "sha256_hex": "522853ec85cd074f764e45d8a457cfc8a81c638bccc61a9f40ef9fcb71dfdc01"
     },
     {
-      "id": "jack-ventura-dev9-test",
+      "id": "jack-ventura-dev8-test",
       "plugin_id": "hivra.contract.jack-ventura.v1",
-      "display_name": "Jack Ventura 0.3.0-dev.9 (Test)",
-      "version": "0.3.0-dev.9",
+      "display_name": "Jack Ventura 0.3.0-dev.8 (Test)",
+      "version": "0.3.0-dev.8",
       "channel": "test",
-      "description": "Unsigned test prerelease. Sets one whole-position take profit at the nearest untouched opposite zone. Rechecks the position and working stop before dispatch. Installation does not start trading.",
+      "description": "Unsigned test prerelease. After a confirmed stop fill and exchange clearance, the same running assignment can place its next passive limit. Installation does not start trading.",
       "package_kind": "zip",
-      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/jack-ventura-0.3.0-dev.9/jack_ventura_plugin-0.3.0-dev.9.zip",
-      "sha256_hex": "dccc6740e4f6f5a76072b951c205c43d4ed1b36d0590022fa5b4f16422f43945"
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/jack-ventura-0.3.0-dev.8/jack_ventura_plugin-0.3.0-dev.8.zip",
+      "sha256_hex": "5e9092138e96a738d8f5c4c4031f291e85ee5df1fd8215eaf233f0dc2a626d9e"
     }
   ],
   "signatures": [
     {
       "algorithm": "ed25519",
       "key_id": "f4757da54ecb6f16431bcfb4fcc947633d6f68c9b4576b69ddb61fc4fe2de7a3",
-      "signature_hex": "308aa2e834e8e174f51dc8c0679aefd7321eadd3b8b9a971bbf9c545a906e0c249d768268db0870442da0410ee21147c57b4af69994655d5c32925147a385a01"
+      "signature_hex": "69d1f7fee9cd31dac7592447c01db667dbade0cd617eb7642bdf5b637080c4ebbe5f65da0a075d0cb2dc2fae2ab6ac5024d4d4bcd2bf363b2506cc4dd2ae9b0f"
     }
   ]
 }

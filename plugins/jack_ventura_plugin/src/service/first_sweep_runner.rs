@@ -401,7 +401,7 @@ struct Pending {
 pub(super) fn schedule() -> Value {
     json!({"version":2,"action":CYCLE,"interval_seconds":5,"cadence":"fixed","access":access(true),
     "description":if PRODUCT {
-        "Jack rests a limit at the liquidity line. After a confirmed fill it can arm a position stop 0.1% beyond the zone. After L1 fills, up to two passive add-ons use confirmed volume. TP is manual. Stop leaves accepted orders on BingX."
+        "Jack rests a limit at the liquidity line. After a confirmed fill it can arm a position stop 0.1% beyond the zone. Once L1 fills, Jack can place up to two passive add-ons and a whole-position take profit at the nearest confirmed untouched opposite liquidity line. Stop leaves accepted orders on BingX."
     } else if MOCK || SANDBOX {
         "Jack uses the selected confirmed zone timeframe and submits orders to the offline exchange mock."
     } else if ENTRY_ONLY {
