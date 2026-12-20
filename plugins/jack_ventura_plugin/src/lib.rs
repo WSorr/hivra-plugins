@@ -71,6 +71,9 @@ struct Settings {
     entry_margin: f64,
     #[serde(default = "default_stop_percent")]
     stop_percent: f64,
+    #[cfg(feature = "jack-product")]
+    #[serde(default = "default_zone_stop_percent")]
+    zone_stop_percent: f64,
     #[cfg(feature = "live-first-sweep")]
     #[serde(default)]
     entry_mode: EntryMode,
@@ -144,6 +147,11 @@ fn default_stop_percent() -> f64 {
     20.0
 }
 
+#[cfg(feature = "jack-product")]
+fn default_zone_stop_percent() -> f64 {
+    0.1
+}
+
 fn is_exchange_symbol(symbol: &str) -> bool {
     symbol.len() <= 64
         && symbol.split_once('-').is_some_and(|(base, quote)| {
@@ -165,6 +173,8 @@ impl Default for Settings {
             timeframes: all_timeframes(),
             entry_margin: default_entry_margin(),
             stop_percent: default_stop_percent(),
+            #[cfg(feature = "jack-product")]
+            zone_stop_percent: default_zone_stop_percent(),
             #[cfg(feature = "live-first-sweep")]
             entry_mode: EntryMode::default(),
             #[cfg(feature = "live-first-sweep")]
@@ -226,6 +236,10 @@ impl Settings {
                 "Margin must be positive; stop must be greater than 0 and at most 100% of margin"
                     .into(),
             );
+        }
+        #[cfg(feature = "jack-product")]
+        if !(self.zone_stop_percent > 0.0 && self.zone_stop_percent < 100.0) {
+            return Err("Stop loss beyond the zone must be greater than 0% and below 100%".into());
         }
         Ok(())
     }

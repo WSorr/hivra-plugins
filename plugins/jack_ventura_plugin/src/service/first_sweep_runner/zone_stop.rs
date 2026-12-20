@@ -7,6 +7,8 @@ use serde_json::Value;
 pub(in crate::service) struct ZoneStop {
     pub(super) fill_at: Option<i64>,
     pub(super) order: Option<CloseOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) verification_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -91,12 +93,15 @@ impl<'a> CloseTrigger<'a> {
 
 impl ZoneStop {
     pub(super) fn working(&self) -> bool {
-        self.order.as_ref().is_some_and(CloseOrder::working)
+        self.verification_error.is_none() && self.order.as_ref().is_some_and(CloseOrder::working)
     }
 
     pub(super) fn note(&self, trigger: f64) -> String {
+        if let Some(reason) = &self.verification_error {
+            return format!("SL verification blocked · {reason}.");
+        }
         match self.order.as_ref() {
-            None => "SL 0.1% beyond the zone · waiting for the first confirmed fill.".into(),
+            None => format!("SL planned at {trigger:.8} · waiting for the first confirmed fill."),
             Some(order) if self.working() => {
                 format!(
                     "SL working at {trigger:.8} · order {}",
@@ -137,14 +142,19 @@ impl CloseOrder {
     }
 
     pub(super) fn identifies(&self, trigger: &CloseTrigger<'_>, row: &Value) -> R<String> {
-        self.receipt_id(trigger, row, false)
+        self.receipt_id(trigger, row, None)
     }
 
-    fn receipt_id(&self, trigger: &CloseTrigger<'_>, row: &Value, filled: bool) -> R<String> {
+    fn receipt_id(
+        &self,
+        trigger: &CloseTrigger<'_>,
+        row: &Value,
+        execution: Option<(Status, f64)>,
+    ) -> R<String> {
         let id = text(row.get("orderID").unwrap_or(&row["orderId"]))?;
         // BingX can return an executed conditional as a reduce-only child.
         let filled_parent = self.exchange_id.as_ref().filter(|known| {
-            filled
+            matches!(execution, Some((Status::Filled, quantity)) if quantity > 0.0)
                 && known.as_str() != id.as_str()
                 && text(&row["triggerOrderId"]).is_ok_and(|parent| parent == known.as_str())
                 && (row["reduceOnly"] == true || row["reduceOnly"] == "true")
@@ -157,10 +167,29 @@ impl CloseOrder {
             || row["type"] != trigger.kind
             || row["positionSide"] != trigger.position_side.as_str()
             || row["side"] != trigger.side
-            || !crate::same_price(number(&row["stopPrice"])?, trigger.price)
-            || row
-                .get("workingType")
-                .is_some_and(|source| source != "CONTRACT_PRICE")
+        {
+            return Err(
+                "The closing order receipt does not match the owned position and trigger".into(),
+            );
+        }
+        // A cancelled, unfilled stop proves the known order is gone. It cannot
+        // prove protection or flatness even when the original trigger is present.
+        if trigger.kind == "STOP_MARKET"
+            && execution == Some((Status::Cancelled, 0.0))
+            && self.exchange_id.as_ref() == Some(&id)
+        {
+            return Ok(id);
+        }
+        let reported = number(&row["stopPrice"])?;
+        if !crate::same_price(reported, trigger.price) {
+            return Err(format!(
+                "The closing order receipt does not match the owned position and trigger · expected {:.8}, BingX reports {reported:.8}",
+                trigger.price
+            ));
+        }
+        if row
+            .get("workingType")
+            .is_some_and(|source| source != "CONTRACT_PRICE")
             || row.get("closePosition").is_some_and(|flag| {
                 flag != true && flag != "true" && !(filled_parent.is_some() && flag == "")
             })
@@ -176,7 +205,7 @@ impl CloseOrder {
         let row = raw.get("order").unwrap_or(raw);
         let status = order_status(row)?;
         let executed = number(&row["executedQty"])?;
-        let id = self.receipt_id(trigger, row, status == Status::Filled && executed > 0.0)?;
+        let id = self.receipt_id(trigger, row, Some((status, executed)))?;
         if executed < self.executed
             || (self.status.terminal() && (self.status != status || self.executed != executed))
             || (matches!(status, Status::Open | Status::Rejected) && executed != 0.0)
