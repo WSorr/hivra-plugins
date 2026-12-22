@@ -143,6 +143,16 @@ when its version becomes the default.
   replacement or Stop. The [offline acceptance scenario](plugins/jack_ventura_plugin/tests/mock/README.md)
   follows the first limit, both add-ons, triggered and manual exits, and the
   next entry in one assignment.
+- `hivra.contract.saint-julia.v1` (Saint Julia development candidate): choose
+  one BingX USDT perpetual, one timeframe and a total entry margin. Start on
+  an account already in Hedge Mode. The lower sellside line supplies the
+  long entry and the upper buyside line supplies the short entry. Each side
+  gets half the budget, with its own limit, volume add-ons, stop and whole-position
+  take profit at the nearest eligible opposite line. The workspace shows the
+  exchange order IDs for both sides. A side can start another setup once its
+  position and remaining orders have cleared. On a partial exit, Saint Julia
+  cancels the remaining entries on that side and keeps its protection. A new
+  Start grants cancellation of verified orders from the run.
 
 ### Verify Jack Ventura offline
 

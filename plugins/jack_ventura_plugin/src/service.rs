@@ -2749,7 +2749,11 @@ fn choices(input: &Invocation) -> R<PackageOutput> {
 }
 
 fn runner_generation(execution: &Value) -> Option<&str> {
-    execution["runner_generation"].as_str().filter(|value| {
+    workspace_identifier(&execution["runner_generation"])
+}
+
+fn workspace_identifier(value: &Value) -> Option<&str> {
+    value.as_str().filter(|value| {
         value.len() == 64
             && value
                 .bytes()

@@ -3,6 +3,7 @@ members = [
   "plugins/capsule_chat_test_plugin",
   "plugins/moltbook_ambassador_draft_plugin",
   "plugins/jack_ventura_plugin",
+  "plugins/saint_julia_plugin",
 ]
 resolver = "2"
 
@@ -16,4 +17,7 @@ codegen-units = 1
 
 # Protocol parsing and strategy chunks must share the existing sandbox fuel.
 [profile.release.package.hivra_jack_ventura_plugin]
+opt-level = 3
+
+[profile.release.package.hivra_saint_julia_plugin]
 opt-level = 3
