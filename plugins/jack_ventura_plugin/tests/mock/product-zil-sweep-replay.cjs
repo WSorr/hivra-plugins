@@ -142,18 +142,17 @@ class RecordedVenue extends Venue {
   }
 }
 
-function clearTakeAfterStop(v, w, expectTake) {
+function proveCleanupAfterStop(v, w, expectTake) {
   const take = [...v.orders.values()].find(order => order.type === 'TAKE_PROFIT_MARKET');
   if (expectTake) assert(take, 'Settled L1 with verified 15m candles must arm the opposite-zone TP');
-  if (!take) return;
-  assert.equal(+take.stopPrice,0.000608,'The recorded 15m opposite liquidity line');
-  assert.equal(take.status,'NEW','SL execution leaves the independent TP working');
-  assert.equal(w.state().first_sweep.stage_one.zone_take.status,'Open');
-  assert.match(w.view().message,/orders to be cleared/);
-  take.status = 'CANCELLED'; // The owner clears the remaining closing order.
   const priorWrites = v.accepted.length;
-  w.run();
+  for (let i=0;i<5 && w.state().first_sweep.stage_one;i++) w.run();
   assert.equal(v.accepted.length,priorWrites);
+  if (take) {
+    assert.equal(+take.stopPrice,0.000608,'The recorded 15m opposite liquidity line');
+    assert.equal(take.status,'CANCELLED');
+    assert.equal(v.calls.filter(call=>call.method==='DELETE' && call.orderId===take.orderID).length,1);
+  }
 }
 
 function run({missing=false, delay=0, loseStop=false, partial=false, stopRace=null}={}) {
@@ -209,6 +208,7 @@ function run({missing=false, delay=0, loseStop=false, partial=false, stopRace=nu
       assert.equal(+stop.stopPrice,0.0008843);
       assert.equal(+stop.origQty,+first.executedQty);
       assert.equal(v.windows.length,0,'The open 1m candle cannot supply add-on prices');
+      if (loseStop) assert.match(w.view().details,/SL delivery .*unconfirmed|SL delivery not confirmed/);
       if (partial) {
         assert(!v.calls.some(call=>call.method==='POST' && call.orderType==='TAKE_PROFIT_MARKET'),
           'A partial L1 fill must not submit TP');
@@ -226,14 +226,12 @@ function run({missing=false, delay=0, loseStop=false, partial=false, stopRace=nu
     const newLimits = () => v.calls.filter(call => call.method === 'POST' &&
       call.orderType === 'LIMIT' && call.now >= v.racedAt);
     assert.equal(newLimits().length,0,`${exit} during ${stopRace} must not allow a new LIMIT`);
-    for (let i=0;i<3 && w.state().first_sweep.stage_one;i++) w.run();
     if (takeRace) {
-      assert.equal(stop.status,'NEW','TP execution leaves the independent SL working');
-      assert.match(w.view().message,/orders to be cleared/);
-      stop.status = 'CANCELLED'; // The owner clears the remaining closing order.
-      w.run();
+      for (let i=0;i<6 && w.state().first_sweep.stage_one;i++) w.run();
+      assert.equal(stop.status,'CANCELLED');
+      assert.equal(v.calls.filter(call=>call.method==='DELETE' && call.orderId===stop.orderID).length,1);
     } else {
-      clearTakeAfterStop(v, w, false);
+      proveCleanupAfterStop(v, w, false);
     }
     assert.equal(newLimits().length,0);
     assert.equal(v.openQuantity,0);
@@ -262,13 +260,14 @@ function run({missing=false, delay=0, loseStop=false, partial=false, stopRace=nu
     [v.windows[0],v.windows[0]].map(({start,end})=>[start,end]),
   );
   if (!loseStop) {
-    clearTakeAfterStop(v, w, !delay && !partial);
+    proveCleanupAfterStop(v, w, !delay && !partial);
     assert.equal(w.state().first_sweep.stage_one ?? null,null,'No stale entry after the SL');
     assert.match(w.view().details,/Stop loss filled/);
   } else {
     assert(!v.calls.some(call=>call.method==='POST' && call.orderType==='TAKE_PROFIT_MARKET'),
       'An unverified SL must block even an attempted TP');
-    assert.match(w.view().message,/SL delivery is unverified/);
+    assert.equal(w.state().first_sweep.stage_one ?? null,null,'Flatness and empty orders settle the prior trade');
+    assert.match(w.view().details,/Position closed/);
   }
   if (delay) {
     assert(w.state().first_sweep.finished_sweep_read,'The old public read still owns the slot');

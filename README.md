@@ -101,9 +101,9 @@ In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog �
 Local ZIP installation remains a development path.
 
 For Jack testing, refresh Discovery and select
-**Jack Ventura 0.3.0-dev.12 (Test)**.
+**Jack Ventura 0.3.0-dev.14 (Test)**.
 The card installs the signed catalog's pinned
-[Jack Ventura 0.3.0-dev.12 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.12),
+[Jack Ventura 0.3.0-dev.14 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.14),
 an unsigned test prerelease and the only Jack card in Discovery. Installing it
 does not start trading.
 
@@ -123,7 +123,7 @@ when its version becomes the default.
   excerpts/file lists and stops visibly at its page budget. This repairs news
   preparation from large commits without increasing host limits or rebuilding
   Capsule. The signed catalog above binds its canonical 0.8.6 package.
-- `hivra.contract.jack-ventura.v1` (Jack Ventura 0.3.0-dev.12) lets you select a
+- `hivra.contract.jack-ventura.v1` (Jack Ventura) lets you select a
   symbol, timeframe, margin and stop loss offset before Start. Jack places one
   passive limit at the confirmed liquidity line. After a confirmed first fill,
   Jack submits the stop at the chosen percentage beyond the far edge of the
@@ -133,9 +133,12 @@ when its version becomes the default.
   The workspace retains the outcome for each add-on after a close. Once L1 settles,
   Jack checks the position and stop again before placing a take-profit trigger
   at the nearest untouched opposite zone. A working stop with changed terms
-  blocks further entries. A confirmed SL or TP fill or a manual close with
-  the old stop cancelled lets the same assignment look for the next eligible
-  zone once BingX confirms no position or open orders for the selected symbol.
+  blocks further entries. Starting with 0.3.0-dev.14, Jack can cancel unfilled
+  entry orders from that run after a partial exit and keeps protection for the
+  remaining position. After a full manual, SL or TP exit, Jack can also cancel
+  its remaining protection.
+  The same run looks for the next eligible zone once BingX confirms no position
+  or open orders for the symbol. Start grants cancellation for that run.
   Earlier orders and positions remain under manual management after
   replacement or Stop. The [offline acceptance scenario](plugins/jack_ventura_plugin/tests/mock/README.md)
   follows the first limit, both add-ons, triggered and manual exits, and the
@@ -144,7 +147,7 @@ when its version becomes the default.
 ### Verify Jack Ventura offline
 
 The published test ZIP uses the canonical Linux CI build of the
-`jack-ventura-0.3.0-dev.12` tagged source.
+`jack-ventura-0.3.0-dev.14` tagged source.
 Discovery pins the exact release ZIP by SHA-256; a local build does not
 replace those release bytes.
 
@@ -159,7 +162,7 @@ for Hivra acceptance. The existing `./scripts/build_plugin_zip.sh jack_ventura_p
 command produces the candidate.
 
 ```sh
-jack_zip=/path/to/the/isolated/candidate/jack_ventura_plugin-0.3.0-dev.12.zip
+jack_zip=/path/to/the/isolated/candidate/jack_ventura_plugin-0.3.0-dev.14.zip
 evidence_dir=/path/to/the/isolated/acceptance-directory
 unzip -p "$jack_zip" plugin/module.wasm |
   node plugins/jack_ventura_plugin/tests/mock/product.cjs /dev/stdin
@@ -168,9 +171,10 @@ node plugins/jack_ventura_plugin/tests/mock/product-zil-sweep-replay.cjs \
 ```
 
 The first passive entry is unchanged. For new attempts,
-the first confirmed fill arms a position stop 0.1% beyond the zone, rounded
-outward to the exchange tick. If the confirmed pre-entry profile has no usable
-volume, Jack estimates add-on prices from closed 1m candles inside the zone.
+the first confirmed fill arms a position stop at the configured offset beyond
+the zone, rounded outward to the exchange tick. If the confirmed pre-entry
+profile has no usable volume, Jack estimates add-on prices from closed 1m
+candles inside the zone.
 It posts those fixed prices only when the limits can rest passively and a
 fresh position check and exact closing-order lookups confirm the entry is protected.
 

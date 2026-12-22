@@ -160,14 +160,15 @@ class PostStopVenue extends ProductVenue {
     return stop;
   }
 
-  placeManualShortExit(price) {
+  placeManualShortExit(price, quantity = this.openQuantity) {
     assert.equal(this.openSide, 'SHORT');
-    assert(this.openQuantity > 0 && price < this.ask);
+    assert(quantity > 0 && quantity <= this.openQuantity && price < this.ask);
+    const id = String(91000000000000000n + BigInt(this.orders.size));
     const order = {
-      symbol: this.symbol, orderID: '91000000000000001', clientOrderId: 'owner-exit',
+      symbol: this.symbol, orderID: id, clientOrderId: `owner-exit-${id}`,
       type: 'LIMIT', side: 'BUY', positionSide: 'SHORT', price: price.toFixed(5),
       timeInForce: 'PostOnly', reduceOnly: true, closePosition: false, status: 'NEW',
-      origQty: String(this.openQuantity), executedQty: '0', avgPrice: '0',
+      origQty: String(quantity), executedQty: '0', avgPrice: '0',
     };
     assert(!this.orders.has(order.clientOrderId));
     this.orders.set(order.clientOrderId, order);
@@ -223,7 +224,7 @@ class PartialProfileVenue extends ProductVenue {
   }
 }
 
-function workspace(venue, preferences = {}) {
+function workspace(venue, preferences = {}, {legacyAccess = false} = {}) {
   const wasm = new WebAssembly.Instance(wasmModule).exports;
   assert.equal(wasm.hivra_plugin_abi_version(), 2);
   let state = null, context = null, view, execution = {};
@@ -255,16 +256,21 @@ function workspace(venue, preferences = {}) {
       const [request] = output.result.requests;
       if (request.method !== 'GET') {
         assert.equal(action, 'jack_limit_cycle');
-        assert.equal(request.method, 'POST');
         const url = new URL(request.url);
         assert(url.pathname.endsWith('/trade/order'));
-        if (['STOP_MARKET','TAKE_PROFIT_MARKET'].includes(url.searchParams.get('type'))) {
+        if (request.method === 'DELETE') {
+          assert.match(url.searchParams.get('orderId'), /^\d+$/);
+          assert(!url.searchParams.has('clientOrderId'));
+          assert(execution.scope.access.network.some(rule => rule.methods.includes('DELETE')));
+        } else if (['STOP_MARKET','TAKE_PROFIT_MARKET'].includes(url.searchParams.get('type'))) {
+          assert.equal(request.method, 'POST');
           assert.equal(url.searchParams.get('closePosition'),'true');
           assert.equal(url.searchParams.get('workingType'),'CONTRACT_PRICE');
           for (const key of ['clientOrderId','reduceOnly','takeProfit','stopLoss','timeInForce']) {
             assert(!url.searchParams.has(key));
           }
         } else {
+          assert.equal(request.method, 'POST');
           assert.equal(url.searchParams.get('type'),'LIMIT');
           assert.equal(url.searchParams.get('timeInForce'),'PostOnly');
           for (const key of ['stopLoss','takeProfit','reduceOnly','stopPrice','closePosition']) {
@@ -282,7 +288,11 @@ function workspace(venue, preferences = {}) {
   });
   const start = (symbol, generation = 'b') => {
     const settings = confirm(symbol);
-    const next = {enabled:true,running:true,runner_generation:generation.repeat(64),scope:view.schedule};
+    const scope = structuredClone(view.schedule);
+    if (legacyAccess) {
+      for (const rule of scope.access.network) rule.methods = rule.methods.filter(method => method !== 'DELETE');
+    }
+    const next = {enabled:true,running:true,runner_generation:generation.repeat(64),scope};
     // VPS setup prepares the assignment in a separate process from the worker.
     const startAction = view.actions.find(action => action.host === 'workspace.start')?.id;
     assert(startAction);
@@ -491,7 +501,9 @@ function proveDeferredAddOnsEndOnStop() {
   assert.equal(venue.singleLimits.length, 1, 'A retreat after the stop must place neither add-on');
   venue.linkCloseWithResidualOrder();
   venue.residual.status = 'CANCELLED';
-  venue.clearClosingOrder('TAKE_PROFIT_MARKET');
+  const take = [...venue.orders.values()].find(order => order.type === 'TAKE_PROFIT_MARKET');
+  waitForCycles(s, () => !s.state().first_sweep.stage_one, 8);
+  assert.equal(take.status, 'CANCELLED');
   venue.approachNextSetup();
   waitForCycles(s, () => venue.singleLimits.length === 2, 15);
   const next = venue.orders.get(venue.singleLimits[1]);
@@ -636,10 +648,10 @@ function proveNextEntryAfterLinkedClose(take = false, buy = true) {
   assert.equal(venue.orderWrites.length, writes, 'An existing position must block a new setup');
   venue.openQuantity = 0;
   if (take) {
-    s.run();
-    assert.equal(protection.status, 'NEW', 'The existing SL remains with the exchange');
-    assert.equal(venue.orderWrites.length, writes, 'The working SL blocks the next setup after TP');
-    venue.clearClosingOrder('STOP_MARKET');
+    waitForCycles(s, () => protection.status === 'CANCELLED', 6);
+    assert.equal(venue.orderWrites.length, writes, 'Jack clears the previous SL before a new entry');
+    assert.deepEqual(venue.calls.filter(call => call.method === 'DELETE').map(call => call.orderId),
+      [protection.orderID]);
     venue.approachNextSetup();
   }
 
@@ -660,7 +672,7 @@ function proveNextEntryAfterLinkedClose(take = false, buy = true) {
     JSON.stringify({type,buy,closedQuantity:position,trigger:+closed.stopPrice,nextPrice:+next.price,nextOrderId:next.orderID}));
 }
 
-function proveNextEntryAfterManualLimitExit() {
+function proveNextEntryAfterManualLimitExit(partial) {
   const venue = new PostStopVenue(false, true);
   const s = workspace(venue, {zone_stop_percent: 0.25});
   s.advance('open');
@@ -670,9 +682,13 @@ function proveNextEntryAfterManualLimitExit() {
   venue.fillFirst();
   waitForCycles(s, () => venue.singleLimits.length === 3 && venue.takeWrites.length === 1, 12);
   const stop = [...venue.orders.values()].find(order => order.type === 'STOP_MARKET');
+  const take = [...venue.orders.values()].find(order => order.type === 'TAKE_PROFIT_MARKET');
+  const [, near, far] = venue.singleLimits.map(id => venue.orders.get(id));
   assert.equal(stop.stopPrice, '0.06658', 'Round 0.25% beyond the fixture far edge to the next tick');
-  const quantity = venue.fillAddOns();
-  waitForCycles(s, () => venue.singleLimits.every(id => s.view().details.includes(venue.orders.get(id).orderID)), 6);
+  if (partial) venue.fill(near.clientOrderId, Math.floor(Number(near.origQty) / 2));
+  else venue.fillAddOns();
+  const quantity = venue.openQuantity;
+  waitForCycles(s, () => s.state().first_sweep.stage_one.confirmed_position?.quantity === quantity, 6);
   assert.equal(s.view().fields.find(field => field.id === 'zone_stop_percent').value, 0.25);
   const writes = venue.orderWrites.length;
   venue.amendShortStop(0.06610);
@@ -680,25 +696,35 @@ function proveNextEntryAfterManualLimitExit() {
   assert.match(s.view().details, /SL verification blocked.*expected 0.06658000, BingX reports 0.06610000/);
   assert.equal(venue.orderWrites.length, writes);
 
-  const exit = venue.placeManualShortExit(0.06400);
+  const closedQuantity = partial ? Math.floor(quantity / 2) : quantity;
+  const exit = venue.placeManualShortExit(0.06400, closedQuantity);
   venue.moveBook(0.06401, 0.06402);
   assert.equal(exit.status, 'NEW');
   assert.equal(venue.openQuantity, quantity);
   venue.moveBook(0.06398, 0.06400);
   assert.equal(exit.status, 'FILLED');
-  assert.equal(+exit.executedQty, quantity);
+  assert.equal(+exit.executedQty, closedQuantity);
+  assert.equal(venue.openQuantity, quantity - closedQuantity);
+  if (partial) {
+    waitForCycles(s, () => near.status === 'CANCELLED' && far.status === 'CANCELLED', 8);
+    assert.equal(venue.openQuantity, quantity - closedQuantity);
+    assert.match(s.view().message, /Exit (in progress|reconciliation)/);
+    assert.equal(stop.status, 'NEW');
+    assert.equal(take.status, 'NEW');
+    assert.equal(venue.orderWrites.length, writes);
+    const remainder = venue.placeManualShortExit(0.06395);
+    venue.moveBook(0.06393, 0.06395);
+    assert.equal(remainder.status, 'FILLED');
+  }
   assert.equal(venue.openQuantity, 0);
-  venue.clearClosingOrder('STOP_MARKET');
-  stop.closePosition = false;
-  assert.equal(stop.executedQty, '0');
-  s.run();
-  assert.match(s.view().message, /Waiting for existing orders to be cleared manually/);
-  assert.equal(venue.orderWrites.length, writes, 'A remaining TP blocks re-entry');
-
-  venue.clearClosingOrder('TAKE_PROFIT_MARKET');
+  waitForCycles(s, () => !s.state().first_sweep.stage_one, 12);
+  assert.equal(stop.status, 'CANCELLED');
+  assert.equal(take.status, 'CANCELLED');
+  assert.deepEqual(venue.calls.filter(call => call.method === 'DELETE').map(call => call.orderId),
+    [...(partial ? [near.orderID, far.orderID] : []), stop.orderID, take.orderID]);
+  assert.match(s.view().details, /Position closed/);
+  assert.equal(venue.orderWrites.length, writes);
   venue.approachNextSetup();
-  s.run();
-  assert.match(s.view().details, /Manually closed/);
   waitForCycles(s, () => venue.singleLimits.length === 4, 12);
   const next = venue.orders.get(venue.singleLimits[3]);
   assert.deepEqual([next.status, next.side, next.price, next.timeInForce], ['NEW', 'SELL', '0.06780', 'PostOnly']);
@@ -707,7 +733,181 @@ function proveNextEntryAfterManualLimitExit() {
   for (let i = 0; i < 4; i++) s.run();
   assert.equal(venue.orderWrites.length, writes + 1);
   assert(s.view().details.includes(next.orderID));
-  console.log('PASS moved stop blocks writes while active, then a limit exit and clearance allow one next entry');
+  console.log(`PASS ${partial ? 'partial then full' : 'full'} manual exit clears Jack orders and allows one next entry`);
+}
+
+function proveStopAfterOneAddOn({lateFill = false, legacyAccess = false, omitOpenOrders = false} = {}) {
+  const venue = new PostStopVenue(false, true);
+  const s = workspace(venue, {}, {legacyAccess});
+  s.advance('open');
+  s.start();
+  const revision = s.state().assignment_revision;
+  waitForCycles(s, () => venue.singleLimits.length === 1, 150);
+  venue.fillFirst();
+  waitForCycles(s, () => venue.singleLimits.length === 3 && venue.takeWrites.length === 1, 12);
+  const [first, near, far] = venue.singleLimits.map(id => venue.orders.get(id));
+  venue.moveBook(0.06531, 0.06533);
+  assert.equal(near.status, 'FILLED');
+  assert.equal(far.status, 'NEW');
+  const quantity = Number(first.executedQty) + Number(near.executedQty);
+  assert.equal(venue.openQuantity, quantity);
+
+  const stop = venue.amendShortStop(0.06550);
+  const take = [...venue.orders.values()].find(order => order.type === 'TAKE_PROFIT_MARKET');
+  venue.moveBook(0.06548, 0.06550, 0.06549);
+  s.run();
+  assert.equal(stop.status, 'NEW');
+  assert.match(s.view().details, /SL verification blocked/);
+  const writes = venue.orderWrites.length;
+  venue.linkMatches = true;
+  venue.moveBook(0.06549, 0.06551, 0.06550);
+  assert.equal(stop.status, 'FILLED');
+  assert.equal(+stop.executedQty, quantity);
+  assert.equal(venue.openQuantity, 0);
+  assert.equal(far.status, 'NEW');
+  assert.equal(take.status, 'NEW');
+
+  if (omitOpenOrders) {
+    const answer = venue.answer.bind(venue);
+    venue.answer = request => {
+      const actual = answer(request);
+      return new URL(request.url).pathname.endsWith('/trade/openOrders')
+        ? venueCode(request, []) : actual;
+    };
+    s.run();
+    assert(s.state().first_sweep.stage_one, 'The empty inventory contradicts exact open receipts');
+    assert.match(s.view().message, /open-order list disagree/);
+    assert.equal(venue.calls.filter(call => call.method === 'DELETE').length, 0);
+    venue.answer = answer;
+  }
+  if (legacyAccess) {
+    s.run();
+    assert.match(s.view().message, /Start did not grant cancellation/);
+    assert.equal(far.status, 'NEW');
+    assert.equal(take.status, 'NEW');
+    assert.equal(venue.orderWrites.length, writes);
+    far.status = 'CANCELLED';
+    venue.clearClosingOrder('TAKE_PROFIT_MARKET');
+  }
+  if (lateFill) {
+    venue.lateFill = Math.floor(Number(far.origQty) / 3);
+    waitForCycles(s, () => far.status === 'CANCELLED', 6);
+    assert(Number(far.executedQty) > 0);
+    assert.equal(venue.openQuantity, Number(far.executedQty));
+    for (let cycle = 0; cycle < 4; cycle++) s.run();
+    assert.equal(take.status, 'NEW');
+    assert.equal(venue.orderWrites.length, writes);
+    assert.match(s.view().message, /position \d+ remains/);
+    const exit = venue.placeManualShortExit(0.06400);
+    venue.moveBook(0.06398, 0.06400);
+    assert.equal(exit.status, 'FILLED');
+  }
+  waitForCycles(s, () => !s.state().first_sweep.stage_one, 12);
+  assert.equal(far.status, 'CANCELLED');
+  assert.equal(take.status, 'CANCELLED');
+  assert.deepEqual(venue.calls.filter(call => call.method === 'DELETE').map(call => call.orderId),
+    legacyAccess ? [] : [far.orderID, take.orderID]);
+  assert.match(s.view().details, /Stop loss filled/);
+  assert.equal(venue.orderWrites.length, writes);
+  venue.approachNextSetup();
+  waitForCycles(s, () => venue.singleLimits.length === 4, 12);
+  for (let cycle = 0; cycle < 4; cycle++) s.run();
+  assert.equal(s.state().assignment_revision, revision);
+  assert.equal(venue.orderWrites.length, writes + 1);
+  console.log(`PASS amended stop after one add-on resumes once${lateFill ? ' after the late fill is flat' : legacyAccess ? ' after clearance under the old read/place grant' : ' after clearing the remaining add-on and TP'}`);
+}
+
+function proveNextEntryAfterUnconfirmedAddOn(accepted) {
+  const venue = new PostStopVenue(false, true);
+  const answer = venue.answer.bind(venue);
+  let addOnId;
+  let addOnSubmissions = 0;
+  venue.answer = request => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/trade/order')) {
+      const clientId = url.searchParams.get('clientOrderId');
+      if (request.method === 'POST' && url.searchParams.get('type') === 'LIMIT'
+          && (clientId === addOnId || (addOnId === undefined && venue.singleLimits.length === 1))) {
+        addOnId = clientId;
+        addOnSubmissions++;
+        if (accepted) {
+          answer(request);
+          return {id: request.id, outcome: 'unknown'};
+        }
+        venue.calls.push({method: 'POST', path: url.pathname, orderType: 'LIMIT'});
+        return venueCode(request, {}, 101204);
+      }
+      if (request.method === 'GET' && clientId === addOnId) {
+        venue.calls.push({method: 'GET', path: url.pathname, clientOrderId: clientId});
+        return venueCode(request, {}, 109421);
+      }
+      if (accepted && addOnId && request.method === 'DELETE'
+          && url.searchParams.get('orderId') === venue.orders.get(addOnId).orderID) {
+        answer(request);
+        return {id: request.id, outcome: 'unknown'};
+      }
+    }
+    return answer(request);
+  };
+
+  const surface = workspace(venue);
+  surface.advance('open');
+  surface.start();
+  const revision = surface.state().assignment_revision;
+  waitForCycles(surface, () => venue.singleLimits.length === 1, 150);
+  const entryId = venue.singleLimits[0];
+  venue.fillFirstPartially();
+  surface.run();
+  venue.fillFirst();
+  waitForCycles(surface, () => addOnId !== undefined, 12);
+  assert.equal(surface.state().first_sweep.stage_one.orders[1].leg.status, 'DeliveryUnknown');
+  const writes = venue.orderWrites.length;
+
+  const beforePositionRead = venue.calls.length;
+  surface.run();
+  assert(venue.calls.slice(beforePositionRead).some(call => call.path.endsWith('/user/positions')),
+    'An unavailable add-on must not block reading the current position');
+  assert.equal(venue.orderWrites.length, writes);
+
+  if (accepted) {
+    const exit = venue.placeManualShortExit(0.06400);
+    venue.moveBook(0.06398, 0.06400);
+    assert.equal(exit.status, 'FILLED');
+    assert.equal(venue.openQuantity, 0);
+    assert.equal(venue.orders.get(addOnId).status, 'NEW');
+  } else {
+    venue.linkMatches = true;
+    venue.fireClose('STOP_MARKET');
+  }
+  assert.equal(venue.openQuantity, 0);
+  venue.evidence = 'incomplete';
+  surface.run();
+  assert(surface.state().first_sweep.stage_one, 'An incomplete inventory must never clear the setup');
+  assert.equal(venue.orderWrites.length, writes);
+  assert.equal(venue.calls.filter(call => call.method === 'DELETE').length, 0);
+  venue.evidence = undefined;
+
+  waitForCycles(surface, () => !surface.state().first_sweep.stage_one, 8);
+  if (accepted) {
+    assert.equal(venue.orders.get(addOnId).status, 'CANCELLED');
+    assert.equal(venue.calls.filter(call => call.method === 'DELETE'
+      && call.orderId === venue.orders.get(addOnId).orderID).length, 1);
+  }
+  assert.match(surface.view().details, accepted ? /Position closed/ : /Stop loss filled/);
+  assert.match(surface.view().details, /Previous add-on 2.*Delivery unconfirmed/);
+  assert.equal(venue.orderWrites.length, writes);
+  venue.approachNextSetup();
+  waitForCycles(surface, () => venue.orderWrites.length > writes, 12);
+  const nextId = venue.singleLimits.at(-1);
+  assert.notEqual(nextId, entryId);
+  assert.notEqual(nextId, addOnId);
+  const next = venue.orders.get(nextId);
+  assert.deepEqual([next.status, next.side, next.price], ['NEW', 'SELL', '0.06780']);
+  assert.equal(surface.state().assignment_revision, revision);
+  for (let cycle = 0; cycle < 4; cycle++) surface.run();
+  assert.equal(addOnSubmissions, 1, 'Never repeat the unknown submission');
+  assert.equal(venue.orderWrites.length, writes + 1, 'Place the next entry exactly once');
+  console.log(`PASS ${accepted ? 'cancelled add-on with a lost receipt' : 'rejected add-on'} allows one next entry after clearance`);
 }
 
 function proveTakeAfterPriceJump() {
@@ -799,14 +999,17 @@ function proveLostTakeReceipt() {
   assert.match(s.view().details,/TP delivery .* is unverified/);
   const owned = [...venue.orders.values()].filter(order => order.type === 'TAKE_PROFIT_MARKET');
   assert.equal(owned.length, 1);
-  venue.fireClose('TAKE_PROFIT_MARKET');
-  venue.clearClosingOrder('STOP_MARKET');
-  for (const id of venue.singleLimits.slice(1)) venue.orders.get(id).status = 'CANCELLED';
+  venue.openQuantity = 0; // A manual close leaves the unidentified conditional order live.
+  for (let i=0;i<5;i++) s.run();
+  assert.equal(owned[0].status, 'NEW');
+  assert.equal(venue.orderWrites.length, writes, 'A remaining unidentified TP blocks a new setup');
+  assert(!venue.calls.some(call => call.method === 'DELETE' && call.orderId === owned[0].orderID));
+  venue.clearClosingOrder('TAKE_PROFIT_MARKET');
+  waitForCycles(s, () => !s.state().first_sweep.stage_one, 8);
   venue.approachNextSetup();
-  for (let i=0;i<8;i++) s.run();
-  assert.equal(venue.orderWrites.length, writes, 'Unidentified TP delivery still blocks a new setup when flat');
-  assert.match(s.view().message,/delivery is unverified/);
-  console.log('PASS lost TP receipt preserves one accepted order and blocks reentry');
+  waitForCycles(s, () => venue.orderWrites.length === writes + 1, 15);
+  assert.equal(venue.takeWrites.length, 1, 'No TP was resubmitted');
+  console.log('PASS unidentified TP holds re-entry while open; a verified empty inventory releases the next setup');
 }
 
 function loadWasm(modulePath) {
@@ -835,7 +1038,13 @@ if (require.main === module) {
   proveNextEntryAfterLinkedClose();
   proveNextEntryAfterLinkedClose(true);
   proveNextEntryAfterLinkedClose(true, false);
-  proveNextEntryAfterManualLimitExit();
+  proveNextEntryAfterManualLimitExit(false);
+  proveNextEntryAfterManualLimitExit(true);
+  proveStopAfterOneAddOn({omitOpenOrders: true});
+  proveStopAfterOneAddOn({lateFill: true});
+  proveStopAfterOneAddOn({legacyAccess: true});
+  proveNextEntryAfterUnconfirmedAddOn(false);
+  proveNextEntryAfterUnconfirmedAddOn(true);
   proveTakeAfterPriceJump();
   proveTakeRechecksPositionAndStop();
   proveLostTakeReceipt();

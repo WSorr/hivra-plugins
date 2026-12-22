@@ -375,10 +375,17 @@ fn contract_precision(value: &Value) -> R<u32> {
 }
 
 fn access(write: bool) -> Value {
+    let cancel = cfg!(feature = "jack-product")
+        || (!(SWEEP_EXECUTION && !cfg!(feature = "live-first-sweep"))
+            && !cfg!(feature = "live-first-sweep-v2-entry-only"));
+    trade_access(write, cancel)
+}
+
+fn trade_access(write: bool, cancel: bool) -> Value {
     let mut access = market_access();
     access["network"].as_array_mut().unwrap().push(json!({
         "origin":TRADE_ORIGIN,
-        "methods":if !write {json!(["GET"])} else if (SWEEP_EXECUTION && !cfg!(feature = "live-first-sweep")) || cfg!(feature = "live-first-sweep-v2-entry-only") {json!(["GET","POST"])} else {json!(["GET","POST","DELETE"])},
+        "methods":if !write {json!(["GET"])} else if cancel {json!(["GET","POST","DELETE"])} else {json!(["GET","POST"])},
         "credential":CREDENTIAL
     }));
     access["credentials"] = json!({(CREDENTIAL):[

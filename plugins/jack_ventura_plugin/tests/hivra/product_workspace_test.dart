@@ -360,6 +360,7 @@ void testProduct({String? linkedExit}) {
         expect(outstanding['quantity'], 0);
         expect(outstanding['sent'], hasLength(armedCount));
         expect(outstanding['writeCount'], armedCount);
+        expect(outstanding['cancelled'], isEmpty);
         expect(
           (outstanding['orders'] as List).singleWhere(
             (o) => o['orderID'] == residualId,
@@ -375,16 +376,17 @@ void testProduct({String? linkedExit}) {
         expect(await exchange({'op': 'clear-position'}), 0);
         if (linkedTake) {
           await tick();
-          final stillOpen = await status();
-          expect(stillOpen['sent'], hasLength(armedCount));
-          expect(stillOpen['writeCount'], armedCount);
+          final cleaned = await status();
+          expect(cleaned['sent'], hasLength(armedCount));
+          expect(cleaned['writeCount'], armedCount);
+          expect(cleaned['cancelled'], [firstStopId]);
           expect(
-            (stillOpen['orders'] as List).singleWhere(
+            (cleaned['orders'] as List).singleWhere(
               (order) => order['orderID'] == firstStopId,
             )['status'],
-            'NEW',
+            'CANCELLED',
           );
-          now = await exchange({'op': 'clear-remaining-stop'}) as int;
+          now = await exchange({'op': 'approach-next-setup'}) as int;
         }
         final cleared = await tick();
         expect(cleared['details'], contains(closeLabel));
