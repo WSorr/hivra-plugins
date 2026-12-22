@@ -710,6 +710,95 @@ function proveNextEntryAfterManualLimitExit() {
   console.log('PASS moved stop blocks writes while active, then a limit exit and clearance allow one next entry');
 }
 
+function proveNextEntryAfterUnconfirmedAddOn(accepted) {
+  const venue = new PostStopVenue(false, true);
+  const answer = venue.answer.bind(venue);
+  let addOnId;
+  let addOnSubmissions = 0;
+  venue.answer = request => {
+    const url = new URL(request.url);
+    if (url.pathname.endsWith('/trade/order')) {
+      const clientId = url.searchParams.get('clientOrderId');
+      if (request.method === 'POST' && url.searchParams.get('type') === 'LIMIT'
+          && (clientId === addOnId || (addOnId === undefined && venue.singleLimits.length === 1))) {
+        addOnId = clientId;
+        addOnSubmissions++;
+        if (accepted) {
+          answer(request);
+          return {id: request.id, outcome: 'unknown'};
+        }
+        venue.calls.push({method: 'POST', path: url.pathname, orderType: 'LIMIT'});
+        return venueCode(request, {}, 101204);
+      }
+      if (request.method === 'GET' && clientId === addOnId) {
+        venue.calls.push({method: 'GET', path: url.pathname, clientOrderId: clientId});
+        return venueCode(request, {}, 109421);
+      }
+    }
+    return answer(request);
+  };
+
+  const surface = workspace(venue);
+  surface.advance('open');
+  surface.start();
+  const revision = surface.state().assignment_revision;
+  waitForCycles(surface, () => venue.singleLimits.length === 1, 150);
+  const entryId = venue.singleLimits[0];
+  venue.fillFirstPartially();
+  surface.run();
+  venue.fillFirst();
+  waitForCycles(surface, () => addOnId !== undefined, 12);
+  assert.equal(surface.state().first_sweep.stage_one.orders[1].leg.status, 'DeliveryUnknown');
+  const writes = venue.orderWrites.length;
+
+  const beforePositionRead = venue.calls.length;
+  surface.run();
+  assert(venue.calls.slice(beforePositionRead).some(call => call.path.endsWith('/user/positions')),
+    'An unavailable add-on must not block reading the current position');
+  assert.equal(venue.orderWrites.length, writes);
+
+  if (accepted) {
+    const exit = venue.placeManualShortExit(0.06400);
+    venue.moveBook(0.06398, 0.06400);
+    assert.equal(exit.status, 'FILLED');
+    assert.equal(venue.openQuantity, 0);
+    venue.clearClosingOrder('STOP_MARKET');
+    surface.run();
+    assert.equal(venue.orders.get(addOnId).status, 'NEW');
+    assert(surface.state().first_sweep.stage_one, 'The surviving add-on must keep the previous setup active');
+    assert.equal(venue.orderWrites.length, writes);
+    venue.orders.get(addOnId).status = 'CANCELLED';
+  } else {
+    venue.linkMatches = true;
+    venue.fireClose('STOP_MARKET');
+  }
+  assert.equal(venue.openQuantity, 0);
+  assert(![...venue.orders.values()].some(order => ['NEW', 'PARTIALLYFILLED'].includes(order.status)));
+  venue.evidence = 'incomplete';
+  surface.run();
+  assert(surface.state().first_sweep.stage_one, 'An incomplete inventory must never clear the setup');
+  assert.equal(venue.orderWrites.length, writes);
+  venue.evidence = undefined;
+
+  surface.run();
+  assert(!surface.state().first_sweep.stage_one, 'A verified flat position and empty inventory retire the old setup');
+  assert.match(surface.view().details, accepted ? /Manually closed/ : /Stop loss filled/);
+  assert.match(surface.view().details, /Previous add-on 2.*Delivery unconfirmed/);
+  assert.equal(venue.orderWrites.length, writes);
+  venue.approachNextSetup();
+  waitForCycles(surface, () => venue.orderWrites.length > writes, 12);
+  const nextId = venue.singleLimits.at(-1);
+  assert.notEqual(nextId, entryId);
+  assert.notEqual(nextId, addOnId);
+  const next = venue.orders.get(nextId);
+  assert.deepEqual([next.status, next.side, next.price], ['NEW', 'SELL', '0.06780']);
+  assert.equal(surface.state().assignment_revision, revision);
+  for (let cycle = 0; cycle < 4; cycle++) surface.run();
+  assert.equal(addOnSubmissions, 1, 'Never repeat the unknown submission');
+  assert.equal(venue.orderWrites.length, writes + 1, 'Place the next entry exactly once');
+  console.log(`PASS ${accepted ? 'cancelled add-on with a lost receipt' : 'rejected add-on'} allows one next entry after clearance`);
+}
+
 function proveTakeAfterPriceJump() {
   const cases = [
     {bid: 0.06481, ask: 0.06483, expected: [0.07000]},
@@ -836,6 +925,8 @@ if (require.main === module) {
   proveNextEntryAfterLinkedClose(true);
   proveNextEntryAfterLinkedClose(true, false);
   proveNextEntryAfterManualLimitExit();
+  proveNextEntryAfterUnconfirmedAddOn(false);
+  proveNextEntryAfterUnconfirmedAddOn(true);
   proveTakeAfterPriceJump();
   proveTakeRechecksPositionAndStop();
   proveLostTakeReceipt();

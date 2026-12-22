@@ -529,6 +529,15 @@ impl StageOnePlan {
         );
     }
 
+    #[cfg(feature = "live-first-sweep-v2-entry-only")]
+    pub(super) fn can_reconcile_unconfirmed_add_ons(&self) -> bool {
+        cfg!(feature = "jack-product")
+            && self.position_confirmed
+            && self.orders.first().is_some_and(|first| {
+                first.leg.terminal_confirmed && first.leg.status == Status::Filled
+            })
+    }
+
     #[cfg(feature = "jack-product")]
     pub(super) fn closed_add_ons(&self) -> String {
         let Some(hybrid) = &self.hybrid else {
@@ -541,7 +550,12 @@ impl StageOnePlan {
             let number = index + 2;
             if let Some(order) = self.orders.iter().find(|order| order.leg.id == id) {
                 let leg = &order.leg;
-                let outcome = if let Some(exchange) = &leg.exchange_id {
+                let outcome = if leg.status == Status::DeliveryUnknown {
+                    match &leg.exchange_id {
+                        Some(id) => format!("Delivery unconfirmed at clearance · order {id}"),
+                        None => "Delivery unconfirmed at clearance".into(),
+                    }
+                } else if let Some(exchange) = &leg.exchange_id {
                     format!(
                         "{:?} · order {exchange} · {} filled",
                         leg.status, leg.filled

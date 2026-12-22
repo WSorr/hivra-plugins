@@ -2008,9 +2008,20 @@ fn entry_only_position(
     let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
     let quantity = entry_position_quantity(plan, symbol, raw)?;
     let filled: f64 = plan.orders.iter().map(|order| order.leg.filled).sum();
+    let reconcile_unconfirmed_add_ons = plan.can_reconcile_unconfirmed_add_ons();
     if quantity > 0.0 {
         if filled <= 0.0 || !crate::same_price(quantity, filled) {
             runner.note = "Blocked · position does not match the confirmed quantity of this entry. Checking exact orders again.".into();
+            return Ok(None);
+        }
+        if reconcile_unconfirmed_add_ons
+            && plan
+                .orders
+                .iter()
+                .skip(1)
+                .any(|order| order.leg.status == Status::DeliveryUnknown)
+        {
+            runner.note = "Add-on delivery unconfirmed · checking the existing position.".into();
             return Ok(None);
         }
         plan.position_confirmed = true;
@@ -2072,8 +2083,14 @@ fn entry_only_position(
             }
         }
     }
-    if plan.orders.iter().any(|order| {
+    if plan.orders.iter().enumerate().any(|(index, order)| {
+        // An unconfirmed add-on can outlive its exact lookup. Clearance still
+        // requires a complete open-order inventory and a second flat snapshot.
+        let unconfirmed_add_on = reconcile_unconfirmed_add_ons
+            && index > 0
+            && order.leg.status == Status::DeliveryUnknown;
         order.leg.status != Status::Planned
+            && !unconfirmed_add_on
             && !(order.leg.terminal_confirmed && order.leg.status.terminal())
     }) {
         runner.note = if plan.position_confirmed {
@@ -3571,16 +3588,26 @@ fn receive(
         Step::StageOneExact(index) => {
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
             let total = plan.orders.len() + plan.stops.len() + plan.takes.len();
-            let order = plan
-                .orders
-                .get_mut(index)
-                .ok_or("Unknown staged entry leg")?;
-            let raw = response(result).map_err(|error| {
-                format!(
-                    "Exact order evidence is unavailable for {} ({error})",
-                    order.leg.id
-                )
-            })?;
+            let order = plan.orders.get(index).ok_or("Unknown staged entry leg")?;
+            let raw = match response(result) {
+                Ok(raw) => raw,
+                #[cfg(feature = "jack-product")]
+                Err(_)
+                    if index > 0
+                        && order.leg.status == Status::DeliveryUnknown
+                        && plan.can_reconcile_unconfirmed_add_ons() =>
+                {
+                    plan.reconcile_cursor = (index + 1) % total;
+                    return Ok(Some(entry_only_position_read(plan, symbol, now)));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Exact order evidence is unavailable for {} ({error})",
+                        order.leg.id
+                    ));
+                }
+            };
+            let order = &mut plan.orders[index];
             let side = if plan.zone.buy { "BUY" } else { "SELL" };
             let mut observed = order.leg.clone();
             observe_order(
