@@ -101,9 +101,9 @@ In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog �
 Local ZIP installation remains a development path.
 
 For Jack testing, refresh Discovery and select
-**Jack Ventura 0.3.0-dev.12 (Test)**.
+**Jack Ventura 0.3.0-dev.14 (Test)**.
 The card installs the signed catalog's pinned
-[Jack Ventura 0.3.0-dev.12 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.12),
+[Jack Ventura 0.3.0-dev.14 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.14),
 an unsigned test prerelease and the only Jack card in Discovery. Installing it
 does not start trading.
 
@@ -147,7 +147,7 @@ when its version becomes the default.
 ### Verify Jack Ventura offline
 
 The published test ZIP uses the canonical Linux CI build of the
-`jack-ventura-0.3.0-dev.12` tagged source.
+`jack-ventura-0.3.0-dev.14` tagged source.
 Discovery pins the exact release ZIP by SHA-256; a local build does not
 replace those release bytes.
 
@@ -162,7 +162,7 @@ for Hivra acceptance. The existing `./scripts/build_plugin_zip.sh jack_ventura_p
 command produces the candidate.
 
 ```sh
-jack_zip=/path/to/the/isolated/candidate/jack_ventura_plugin-0.3.0-dev.12.zip
+jack_zip=/path/to/the/isolated/candidate/jack_ventura_plugin-0.3.0-dev.14.zip
 evidence_dir=/path/to/the/isolated/acceptance-directory
 unzip -p "$jack_zip" plugin/module.wasm |
   node plugins/jack_ventura_plugin/tests/mock/product.cjs /dev/stdin
@@ -171,9 +171,10 @@ node plugins/jack_ventura_plugin/tests/mock/product-zil-sweep-replay.cjs \
 ```
 
 The first passive entry is unchanged. For new attempts,
-the first confirmed fill arms a position stop 0.1% beyond the zone, rounded
-outward to the exchange tick. If the confirmed pre-entry profile has no usable
-volume, Jack estimates add-on prices from closed 1m candles inside the zone.
+the first confirmed fill arms a position stop at the configured offset beyond
+the zone, rounded outward to the exchange tick. If the confirmed pre-entry
+profile has no usable volume, Jack estimates add-on prices from closed 1m
+candles inside the zone.
 It posts those fixed prices only when the limits can rest passively and a
 fresh position check and exact closing-order lookups confirm the entry is protected.
 
