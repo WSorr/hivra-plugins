@@ -32,13 +32,24 @@
       "package_kind": "zip",
       "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/jack-ventura-0.3.0-dev.14/jack_ventura_plugin-0.3.0-dev.14.zip",
       "sha256_hex": "945080af5924e8caffeb06a7310c9805cc1d73e6f659a4a4763fbb5674577905"
+    },
+    {
+      "id": "saint-julia-dev5-test",
+      "plugin_id": "hivra.contract.saint-julia.v1",
+      "display_name": "Saint Julia 0.1.0-dev.5 (Test)",
+      "version": "0.1.0-dev.5",
+      "channel": "test",
+      "description": "Manage long and short setups independently in BingX Hedge Mode. After a confirmed exit, Saint Julia clears remaining orders from its run on that side. A new Start grants cancellation authority.",
+      "package_kind": "zip",
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/saint-julia-0.1.0-dev.5/saint_julia_plugin-0.1.0-dev.5.zip",
+      "sha256_hex": "aafe1bbf45f1bcfcbd39f4d4c5aca1ff3337a699b41f7d0d12084e2056a550fc"
     }
   ],
   "signatures": [
     {
       "algorithm": "ed25519",
       "key_id": "f4757da54ecb6f16431bcfb4fcc947633d6f68c9b4576b69ddb61fc4fe2de7a3",
-      "signature_hex": "7830971725e638d6bae1aa896ba8eb290f5eef5c35caad71449921a7458c1028d31b2bf44aeced9003755b42220b95346ca1b105862a1874d8e95aa926130107"
+      "signature_hex": "671a97464435c5d32821d1d5761abdd4d942bac9d8de3ccf3c1b1033027e62c1d58923772b9c3bac2cdc466134c3bf5917fe1d550d300eef9f3f7ac9539cdd08"
     }
   ]
 }
