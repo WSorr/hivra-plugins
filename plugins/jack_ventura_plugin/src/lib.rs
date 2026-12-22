@@ -16,6 +16,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 
 const SWEEP_EXECUTION: bool = cfg!(feature = "live-sweep");
+const SAINT_JULIA: bool = matches!(
+    env!("CARGO_PKG_NAME").as_bytes(),
+    b"hivra_saint_julia_plugin"
+);
+const PRODUCT_NAME: &str = if SAINT_JULIA {
+    "Saint Julia"
+} else {
+    "Jack Ventura"
+};
 #[cfg(not(any(
     feature = "live-first-sweep-mock",
     feature = "live-first-sweep-v2-sandbox"
@@ -30,7 +39,11 @@ const ENVIRONMENT: &str = "MOCK";
     feature = "live-first-sweep-mock",
     feature = "live-first-sweep-v2-sandbox"
 )))]
-pub const PLUGIN_ID: &str = "hivra.contract.jack-ventura.v1";
+pub const PLUGIN_ID: &str = if SAINT_JULIA {
+    "hivra.contract.saint-julia.v1"
+} else {
+    "hivra.contract.jack-ventura.v1"
+};
 #[cfg(feature = "live-first-sweep-mock")]
 pub const PLUGIN_ID: &str = "hivra.contract.jack-ventura-first-sweep-mock.v1";
 #[cfg(all(

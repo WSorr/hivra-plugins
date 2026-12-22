@@ -224,14 +224,17 @@ class PartialProfileVenue extends ProductVenue {
   }
 }
 
-function workspace(venue, preferences = {}, {legacyAccess = false} = {}) {
+function workspace(venue, preferences = {}, {
+  legacyAccess = false, pluginId = 'hivra.contract.jack-ventura.v1',
+} = {}) {
   const wasm = new WebAssembly.Instance(wasmModule).exports;
   assert.equal(wasm.hivra_plugin_abi_version(), 2);
   let state = null, context = null, view, execution = {};
+  let assignment = 0;
   function call(action, more = {}) {
     const input = {
       api_version:2, schema_version:1, host_method:'workspace',
-      plugin_id:'hivra.contract.jack-ventura.v1', action, observed_at_ms:venue.now,
+      plugin_id:pluginId, action, observed_at_ms:venue.now,
       execution, state, context, ...more,
     };
     const bytes = Buffer.from(JSON.stringify(input));
@@ -255,7 +258,7 @@ function workspace(venue, preferences = {}, {legacyAccess = false} = {}) {
       if (!output.result.requests.length) return view;
       const [request] = output.result.requests;
       if (request.method !== 'GET') {
-        assert.equal(action, 'jack_limit_cycle');
+        assert.equal(action, execution.scope.action);
         const url = new URL(request.url);
         assert(url.pathname.endsWith('/trade/order'));
         if (request.method === 'DELETE') {
@@ -292,10 +295,14 @@ function workspace(venue, preferences = {}, {legacyAccess = false} = {}) {
     if (legacyAccess) {
       for (const rule of scope.access.network) rule.methods = rule.methods.filter(method => method !== 'DELETE');
     }
-    const next = {enabled:true,running:true,runner_generation:generation.repeat(64),scope};
     // VPS setup prepares the assignment in a separate process from the worker.
     const startAction = view.actions.find(action => action.host === 'workspace.start')?.id;
     assert(startAction);
+    const next = {
+      enabled:true, running:true, runner_generation:generation.repeat(64),
+      runner_assignment:(++assignment).toString(16).padStart(64, '0'),
+      scope:{...scope, start_action:startAction},
+    };
     advance(startAction,{settings,execution:{...next,runner_generation:'a'.repeat(64),preparing_start:true}});
     execution = next;
     return advance('open');
@@ -304,7 +311,10 @@ function workspace(venue, preferences = {}, {legacyAccess = false} = {}) {
     call, advance, start, view:()=>view, state:()=>state, confirm,
     run(){ venue.now += 5000; return advance(view.schedule.action); },
     stop(){ execution = {...execution,enabled:false,running:false,revoked:true}; return advance('open'); },
-    processRestart(){ execution = {...execution,runner_generation:'f'.repeat(64)}; },
+    processRestart(grant = execution.runner_assignment) {
+      execution = {...execution, runner_generation:'f'.repeat(64), runner_assignment:grant};
+      venue.backgroundSlot = null;
+    },
   };
 }
 

@@ -18,13 +18,15 @@ use crate::paper::PaperTarget;
 use crate::paper::{
     CandlePage, Configuration, EntryZone, Review, LADDER_TARGET_FRAMES, VENUE_CLOCK_URL,
 };
-use crate::{EntryMode, Settings};
+use crate::{EntryMode, Settings, PRODUCT_NAME, SAINT_JULIA};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::to_raw_value, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod entry_journal;
 use entry_journal::{EntryJournal, Market};
+#[cfg(feature = "jack-product")]
+mod dual_side;
 #[cfg(feature = "jack-product")]
 pub(super) mod zone_stop;
 #[cfg(feature = "jack-product")]
@@ -45,7 +47,9 @@ pub(super) const START_LABEL: &str = if MOCK {
 } else {
     "Start Jack LIVE"
 };
-pub(super) const START: &str = if PRODUCT {
+pub(super) const START: &str = if SAINT_JULIA {
+    "start_saint_julia"
+} else if PRODUCT {
     "start_jack"
 } else {
     "start_first_sweep"
@@ -54,7 +58,9 @@ const CHECK_MANUAL: &str = "check_manual_close";
 const PREPARE_SWITCH: &str = "prepare_first_sweep_instrument";
 const START_SWITCH_PREFIX: &str = "switch_first_sweep_";
 const CANCEL_SWITCH: &str = "cancel_first_sweep_instrument";
-const CYCLE: &str = if PRODUCT {
+const CYCLE: &str = if SAINT_JULIA {
+    "saint_julia_limit_cycle"
+} else if PRODUCT {
     "jack_limit_cycle"
 } else {
     "first_sweep_cycle"
@@ -87,6 +93,8 @@ const PRODUCT_MANUAL: &str = "Earlier orders and positions remain manual. You ca
 pub(super) struct Runner {
     review: Review,
     generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vps_assignment: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(
         feature = "live-first-sweep-v2-entry-only",
@@ -102,6 +110,9 @@ pub(super) struct Runner {
     #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stage_one: Option<StageOnePlan>,
+    #[cfg(feature = "jack-product")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dual_side: Option<dual_side::OppositeSide>,
     note: String,
     last_closed: Option<String>,
     context_errors: BTreeMap<String, String>,
@@ -421,7 +432,9 @@ struct ExitOrder {
 
 pub(super) fn schedule() -> Value {
     json!({"version":2,"action":CYCLE,"interval_seconds":5,"cadence":"fixed","access":access(true),
-    "description":if PRODUCT {
+    "description":if SAINT_JULIA {
+        "Saint Julia uses BingX Hedge Mode. The entry margin is split between independent long and short setups. Each side has its own entry, add-ons, stop and take profit. After an exit, Saint Julia can cancel the remaining orders from this run on that side. Stop leaves accepted orders on BingX."
+    } else if PRODUCT {
         "Jack can place a passive entry, then a stop, up to two add-ons and a whole-position take profit at the nearest confirmed untouched opposite liquidity line. After an exit, Jack can cancel remaining orders from this run. Stop leaves accepted orders on BingX."
     } else if MOCK || SANDBOX {
         "Jack uses the selected confirmed zone timeframe and submits orders to the offline exchange mock."
@@ -537,6 +550,7 @@ impl Runner {
         Ok(Self {
             review,
             generation: generation.map(str::to_owned),
+            vps_assignment: None,
             zone_watches: Vec::new(),
             last_quote: None,
             entry_journal: EntryJournal::default(),
@@ -544,6 +558,8 @@ impl Runner {
             managed: None,
             #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
             stage_one: None,
+            #[cfg(feature = "jack-product")]
+            dual_side: SAINT_JULIA.then(|| dual_side::OppositeSide::new(note.clone())),
             note,
             last_closed: None,
             context_errors: BTreeMap::new(),
@@ -561,12 +577,19 @@ impl Runner {
         })
     }
 
+    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
+    fn stages(&self) -> impl Iterator<Item = &StageOnePlan> {
+        let plans = self.stage_one.iter();
+        #[cfg(feature = "jack-product")]
+        let plans = plans.chain(self.dual_side.iter().filter_map(|side| side.plan.as_ref()));
+        plans
+    }
+
     pub(super) fn has_open_authority(&self) -> bool {
         #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
         if self
-            .stage_one
-            .as_ref()
-            .is_some_and(|plan| plan.orders.iter().any(|o| o.leg.status != Status::Planned))
+            .stages()
+            .any(|plan| plan.orders.iter().any(|o| o.leg.status != Status::Planned))
         {
             return true;
         }
@@ -756,6 +779,12 @@ impl Runner {
             .entry_zones_for(&settings.zone_timeframe, clock)
             .into_iter()
             .filter(|zone| !self.consumed.contains(&key(zone)) && quote.at >= zone.known_ms);
+        #[cfg(feature = "jack-product")]
+        let zones = zones.filter(|zone| {
+            self.dual_side
+                .as_ref()
+                .is_none_or(|side| side.buy == zone.buy)
+        });
         if settings.entry_mode.rests_in_zone() {
             let candidates = zones.filter(|zone| quote.can_rest(zone, settings.entry_mode));
             #[cfg(feature = "live-first-sweep-v2-entry-only")]
@@ -939,9 +968,16 @@ impl Runner {
         let price_dp = limits.map_or(8, |account| account.price_precision as usize);
         let qty_dp = limits.map_or(8, |account| account.quantity_precision as usize);
         let frame = timeframe_label(&settings.zone_timeframe);
-        let mut view = json!({"title":"Jack Ventura","summary":format!(
+        let strategy = if SAINT_JULIA {
+            "Long and short line limits + volume add-ons"
+        } else if PRODUCT {
+            "Line limit + volume add-ons"
+        } else {
+            settings.entry_mode.label()
+        };
+        let mut view = json!({"title":PRODUCT_NAME,"summary":format!(
             "{} · {frame} {} · {}\nDetection length {} · Cluster margin {}",
-            settings.symbol, if PRODUCT { "Line limit + volume add-ons" } else { settings.entry_mode.label() },
+            settings.symbol, strategy,
             if MOCK || SANDBOX { "Offline exchange mock" } else { "BingX LIVE" },
             settings.detection_length, settings.margin),
             "message":message,"details":"","details_title":if ENTRY_ONLY { "Entry orders" } else { "Orders and protection" },"fields":[],"actions":[],
@@ -956,7 +992,9 @@ impl Runner {
             }
             view["fields"] = json!(fields);
             view["actions"] = json!([{
-                "id":START, "label":if running { "Restart Jack" } else { "Start Jack" }, "host":"workspace.start"
+                "id":START, "label":if SAINT_JULIA {
+                    if running { "Restart Saint Julia" } else { "Start Saint Julia" }
+                } else if running { "Restart Jack" } else { "Start Jack" }, "host":"workspace.start"
             }]);
             if running {
                 view["actions"].as_array_mut().unwrap().push(json!({
@@ -1078,10 +1116,14 @@ impl Runner {
                 }
                 format!("\n{}", lines.join("\n"))
             });
-            view["details"] = json!(format!(
-                "{snapshot}\n{progress}\n\n{}{quote_status}{last_closed}",
-                self.note
-            ));
+            view["details"] = json!(if SAINT_JULIA {
+                format!("{snapshot}\n{progress}{quote_status}")
+            } else {
+                format!(
+                    "{snapshot}\n{progress}\n\n{}{quote_status}{last_closed}",
+                    self.note
+                )
+            });
         }
         if let Some(run) = &self.managed {
             let (stop, target) = run.confirmed_coverage();
@@ -1103,7 +1145,7 @@ impl Runner {
                 .collect::<Vec<_>>());
         }
         #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
-        if let Some(plan) = &self.stage_one {
+        if let Some(plan) = self.stage_one.as_ref().filter(|_| !SAINT_JULIA) {
             #[cfg(feature = "jack-product")]
             let protected_entry = plan.zone_stop.is_some();
             #[cfg(not(feature = "jack-product"))]
@@ -1235,6 +1277,10 @@ impl Runner {
                     .join(", ")
             ));
         }
+        #[cfg(feature = "jack-product")]
+        if let Some(side) = &self.dual_side {
+            side.present(self, &mut view, qty_dp, price_dp, manual_management);
+        }
         self.entry_journal.append_to_view(&mut view);
         view
     }
@@ -1289,7 +1335,11 @@ fn assignment_fields(settings: &Settings) -> Vec<Value> {
     } else {
         fields.extend(entry_fields(settings, true));
     }
-    fields.push(json!({"id":"entry_margin", "label":"Entry margin (USDT)",
+    fields.push(json!({"id":"entry_margin", "label":if SAINT_JULIA {
+        "Total entry margin (USDT)"
+    } else {
+        "Entry margin (USDT)"
+    },
         "type":"number", "value":settings.entry_margin}));
     #[cfg(feature = "jack-product")]
     fields.push(json!({
@@ -1687,7 +1737,7 @@ fn take_profit_note(plan: &StageOnePlan) -> String {
         format!("TP at {price:.8} is no longer working. Check remaining exposure on BingX.")
     } else {
         format!(
-            "TP delivery at {price:.8} is unverified. Check BingX; Jack will not send a duplicate."
+            "TP delivery at {price:.8} is unverified. Check BingX; {PRODUCT_NAME} will not send a duplicate."
         )
     }
 }
@@ -1790,7 +1840,11 @@ fn product_position(
             if let Some(page) = depth.page(&plan.zone, now) {
                 return Ok(Some((
                     Step::SweepDepth(now),
-                    background_candle_request(&page, symbol, now),
+                    if SAINT_JULIA {
+                        candle_request(&page, symbol, now)
+                    } else {
+                        background_candle_request(&page, symbol, now)
+                    },
                 )));
             }
         }
@@ -1993,8 +2047,10 @@ fn product_position_exit(runner: &mut Runner, reason: &str) -> R<()> {
     let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
     plan.exiting = true;
     runner.add_on_preflight_quote = None;
-    if let Some(HybridEntry::SweepDepth(depth)) = &plan.hybrid {
-        runner.finished_sweep_read = depth.outstanding_page();
+    if !SAINT_JULIA {
+        if let Some(HybridEntry::SweepDepth(depth)) = &plan.hybrid {
+            runner.finished_sweep_read = depth.outstanding_page();
+        }
     }
     skip_hybrid_add_ons(plan, reason);
     Ok(())
@@ -2007,6 +2063,13 @@ fn entry_position(
     raw: &Value,
 ) -> R<Option<crate::PositionObservation>> {
     let expected_side = (!plan.position_side.is_both()).then(|| plan.position_side.as_str());
+    #[cfg(feature = "jack-product")]
+    let positions = if SAINT_JULIA {
+        dual_side::positions_for(raw, symbol, plan.position_side)?
+    } else {
+        scoped_positions(raw, symbol, expected_side)?
+    };
+    #[cfg(not(feature = "jack-product"))]
     let positions = scoped_positions(raw, symbol, expected_side)?;
     let direction = if plan.zone.buy { "long" } else { "short" };
     match positions.as_array().unwrap().as_slice() {
@@ -2019,6 +2082,18 @@ fn entry_position(
         }
         _ => Err("Conflicting position on this contract".into()),
     }
+}
+
+#[cfg(feature = "live-first-sweep-v2-entry-only")]
+fn exit_position_is_flat(runner: &Runner, symbol: &str, raw: &Value) -> R<bool> {
+    if SAINT_JULIA {
+        let plan = runner.stage_one.as_ref().ok_or("Missing staged entry")?;
+        return Ok(entry_position(plan, symbol, raw)?.is_none());
+    }
+    Ok(scoped_positions(raw, symbol, None)?
+        .as_array()
+        .unwrap()
+        .is_empty())
 }
 
 #[cfg(feature = "live-first-sweep-v2-entry-only")]
@@ -2041,11 +2116,15 @@ fn entry_only_position(
     if plan.position_confirmed {
         let flat = position.is_none();
         let position_reduced_or_replaced = position.as_ref().is_some_and(|current| {
-            plan.confirmed_position.as_ref().is_some_and(|previous| {
-                current.position_id != previous.position_id
-                    || (current.quantity < previous.quantity
-                        && !crate::same_price(current.quantity, previous.quantity))
-            })
+            let previous_quantity = match &plan.confirmed_position {
+                Some(previous) if current.position_id != previous.position_id => return true,
+                Some(previous) => previous.quantity,
+                // Earlier Julia checkpoints confirmed the fills without saving a position ID.
+                None if SAINT_JULIA => filled,
+                None => return false,
+            };
+            current.quantity < previous_quantity
+                && !crate::same_price(current.quantity, previous_quantity)
         });
         if flat || position_reduced_or_replaced || plan.exiting {
             product_position_exit(runner, "The position closed or was reduced")?;
@@ -3280,8 +3359,15 @@ fn receive(
             Ok(read(Step::CheckPosition(profile_read.candidate), POSITIONS))
         }
         Step::CheckPosition(mut candidate) => {
-            let positions = scoped_positions(&response(result)?, symbol, None)?;
-            if !positions.as_array().unwrap().is_empty() {
+            let raw = response(result)?;
+            #[cfg(feature = "jack-product")]
+            let flat = runner.side_entry_is_flat(&raw, symbol)?;
+            #[cfg(not(feature = "jack-product"))]
+            let flat = scoped_positions(&raw, symbol, None)?
+                .as_array()
+                .unwrap()
+                .is_empty();
+            if !flat {
                 return Err(
                     "An existing position on this contract remains under manual management".into(),
                 );
@@ -3292,6 +3378,8 @@ fn receive(
         Step::CheckOrders(quote) => {
             let raw = response(result)?;
             let orders = scoped_open_orders(&raw, symbol)?;
+            #[cfg(feature = "jack-product")]
+            let orders = runner.side_open_orders(orders, symbol);
             #[cfg(feature = "jack-product")]
             let is_working_stop = |row: &Value| {
                 runner.stage_one.as_ref().is_some_and(|plan| {
@@ -3351,6 +3439,9 @@ fn receive(
         Step::CheckMode(mut candidate) => {
             let mode = response(result)?;
             candidate.position_side = match &mode["dualSidePosition"] {
+                flag if SAINT_JULIA && (flag == false || flag == "false") => {
+                    return Err("Saint Julia requires BingX Hedge Mode for independent long and short setups".into());
+                }
                 flag if flag == false || flag == "false" => PositionSide::Both,
                 #[cfg(feature = "live-first-sweep-v2-entry-only")]
                 flag if (flag == true || flag == "true")
@@ -3554,6 +3645,23 @@ fn receive(
                 .as_deref()
                 .ok_or("Runner identity is unavailable")?;
             let mut sizing = crate::State::new(c.engine.settings.clone());
+            #[cfg(feature = "jack-product")]
+            if SAINT_JULIA {
+                if runner.stages().next().is_some()
+                    && c.engine.account.as_ref().is_some_and(|saved| {
+                        saved.long_leverage != account.long_leverage
+                            || saved.short_leverage != account.short_leverage
+                            || saved.price_precision != account.price_precision
+                            || saved.quantity_precision != account.quantity_precision
+                    })
+                {
+                    return Err(
+                        "Contract precision or leverage changed while the opposite setup is active"
+                            .into(),
+                    );
+                }
+                sizing.settings.entry_margin /= 2.0;
+            }
             sizing.account = Some(account);
             #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
             if ENTRY_ONLY || c.engine.settings.entry_mode == EntryMode::FirstSweep {
@@ -4178,7 +4286,7 @@ fn receive(
             }
             let plan = runner.stage_one.as_ref().ok_or("Missing staged entry")?;
             let data = response(result)?;
-            let orders = scoped_open_orders(&data, symbol)?;
+            let orders = runner.side_open_orders(scoped_open_orders(&data, symbol)?, symbol);
             if plan.recent_open_orders.iter().any(|(id, at)| {
                 (*at..=at + 15_000).contains(&now)
                     && !orders.iter().any(|row| {
@@ -4213,8 +4321,8 @@ fn receive(
             if !(checked_at..=checked_at + 15_000).contains(&now) {
                 return Err("Cancellation evidence is stale".into());
             }
-            let positions = scoped_positions(&response(result)?, symbol, None)?;
-            if !target.entry && !positions.as_array().unwrap().is_empty() {
+            let flat = exit_position_is_flat(runner, symbol, &response(result)?)?;
+            if !target.entry && !flat {
                 runner.note =
                     "A position appeared during exit reconciliation · keeping its protection."
                         .into();
@@ -4249,7 +4357,11 @@ fn receive(
             if !(requested_at..=requested_at + 15_000).contains(&now) {
                 return Err("Open-order evidence is stale".into());
             }
-            if !scoped_open_orders(&response(result)?, symbol)?.is_empty() {
+            let raw = response(result)?;
+            let orders = scoped_open_orders(&raw, symbol)?;
+            #[cfg(feature = "jack-product")]
+            let orders = runner.side_open_orders(orders, symbol);
+            if !orders.is_empty() {
                 runner.note = "Waiting for existing orders to be cleared manually.".into();
                 return Ok(None);
             }
@@ -4260,11 +4372,8 @@ fn receive(
             if !(requested_at..=requested_at + 15_000).contains(&now) {
                 return Err("Final order and position evidence is stale".into());
             }
-            if !scoped_positions(&response(result)?, symbol, None)?
-                .as_array()
-                .unwrap()
-                .is_empty()
-            {
+            let flat = exit_position_is_flat(runner, symbol, &response(result)?)?;
+            if !flat {
                 return Err("The position changed during final reconciliation".into());
             }
             let plan = runner.stage_one.take().ok_or("Missing staged entry")?;
@@ -4843,6 +4952,11 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     let generation = runner_generation(execution);
     let granted_access = &execution["scope"]["access"];
     let current_access = granted_access == &access(true);
+    let vps_assignment = if SAINT_JULIA {
+        super::workspace_identifier(&execution["runner_assignment"])
+    } else {
+        None
+    };
     let active = execution["running"] == true
         && execution["scope"]["action"] == CYCLE
         && (current_access || (PRODUCT && granted_access == &super::trade_access(true, false)));
@@ -4851,7 +4965,8 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     let now = input.observed_at_ms;
     if PRODUCT && action == "open" && c.first_sweep.is_none() {
         let mut runner = Runner::new(&c, None)?;
-        runner.note = "Choose an instrument, timeframe and margin, then Start Jack.".into();
+        runner.note =
+            format!("Choose an instrument, timeframe and margin, then Start {PRODUCT_NAME}.");
         c.first_sweep = Some(runner);
     }
     if action == START || switching {
@@ -4971,6 +5086,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         // VPS setup prepares Start before the serving process exists.
         // Only the first authorized cycle binds a fresh product assignment.
         let mut runner = Runner::new(&c, if PRODUCT { None } else { generation })?;
+        runner.vps_assignment = vps_assignment.map(str::to_owned);
         runner.entry_journal = journal.unwrap_or_default();
         if let Some(review) = review.filter(|review| {
             // A Present/3 or different-timeframe snapshot cannot supply the
@@ -4989,6 +5105,8 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         .first_sweep
         .take()
         .ok_or("First Sweep has not been started")?;
+    let different_assignment = vps_assignment != runner.vps_assignment.as_deref();
+    let same_vps_assignment = active && vps_assignment.is_some() && !different_assignment;
     let expected_legs = if c.engine.settings.entry_mode == EntryMode::OneLimit {
         1
     } else {
@@ -5002,7 +5120,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         return Err("The saved order count differs from the active entry mode".into());
     }
     #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
-    if runner.stage_one.as_ref().is_some_and(|plan| {
+    if runner.stages().any(|plan| {
         #[cfg(feature = "live-first-sweep-v2-entry-only")]
         {
             if c.engine.settings.entry_mode == EntryMode::Hybrid {
@@ -5019,10 +5137,20 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     }) {
         return Err("The saved entry count differs from the active entry mode".into());
     }
+    #[cfg(feature = "jack-product")]
+    {
+        if SAINT_JULIA != runner.dual_side.is_some() {
+            return Err("The saved assignment uses a different trading strategy".into());
+        }
+        if let Some(side) = &runner.dual_side {
+            side.validate(runner.stage_one.as_ref())?;
+        }
+    }
     let mut managed_book_at = None;
     let mut settling_switch = false;
     let can_prepare = (active || execution["enabled"] == true)
         && generation.is_some()
+        && !different_assignment
         && runner.generation.as_deref() == generation;
     // The local host commits the assignment and grant together after Start.
     // Confirm limits for a different contract only in the authorized cycle.
@@ -5076,7 +5204,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             if execution["enabled"] != true {
                 return Err("Allow read-only account verification first".into());
             }
-            bind_generation(&mut c, &mut runner, generation)?;
+            bind_generation(&mut c, &mut runner, generation, false)?;
             if !c.blocked_symbols.contains(&c.engine.settings.symbol) {
                 return Err("This contract is not waiting for manual close".into());
             }
@@ -5101,9 +5229,14 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             runner.note = "Blocked · runner authority is unavailable.".into();
             None
         }
+        CYCLE if different_assignment => {
+            runner.note = "Blocked · the VPS permission differs from the saved Start.".into();
+            None
+        }
         CYCLE => {
             #[cfg(feature = "jack-product")]
             {
+                runner.rotate_side();
                 runner.add_on_preflight_quote = None;
             }
             if runner.pending_id.is_some() {
@@ -5111,7 +5244,13 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                     .entry_journal
                     .not_sent("The next cycle started before the checks completed".into());
             }
-            if bind_generation(&mut c, &mut runner, generation.unwrap())?
+            let released_to_manual = bind_generation(
+                &mut c,
+                &mut runner,
+                generation.unwrap(),
+                same_vps_assignment,
+            )?;
+            if released_to_manual
                 || (!c.new_entries && runner.managed.is_none() && {
                     #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
                     {
@@ -5252,6 +5391,9 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             }
         }
         RESULT => {
+            if different_assignment {
+                return Err("The receipt belongs to a different VPS assignment".into());
+            }
             let context: Pending = serde_json::from_str(
                 input
                     .context
@@ -5452,7 +5594,9 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         .is_some_and(|(current, previous)| current != previous);
     let manual_management = c.blocked_symbols.contains(symbol)
         || (action == "open"
-            && (previous_runner || PRODUCT && !active)
+            && (different_assignment
+                || previous_runner && !same_vps_assignment
+                || PRODUCT && !active)
             && runner.has_open_authority());
     let mut view = runner.status(
         &c.engine.settings,
@@ -5499,66 +5643,16 @@ fn remember_manual_handoff(c: &mut Checkpoint, runner: &Runner) {
     let symbol = &c.engine.settings.symbol;
     c.blocked_symbols.insert(symbol.clone());
     #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
-    if let (Some(account), Some(plan)) = (&c.engine.account, &runner.stage_one) {
-        let mut unresolved: Vec<UnresolvedOrder> = plan
-            .orders
-            .iter()
-            .filter_map(|order| {
-                (order.leg.status != Status::Planned
-                    && !(order.leg.status.terminal() && order.leg.terminal_confirmed))
-                    .then(|| UnresolvedOrder {
-                        leg: order.leg.clone(),
-                        kind: order.kind.clone(),
-                        side: if plan.zone.buy { "BUY" } else { "SELL" }.into(),
-                        position_side: plan.position_side,
-                        #[cfg(feature = "jack-product")]
-                        close_position: false,
-                    })
-            })
+    if let Some(account) = c
+        .engine
+        .account
+        .as_ref()
+        .filter(|_| runner.stages().next().is_some())
+    {
+        let unresolved = runner
+            .stages()
+            .flat_map(|plan| manual_stage_orders(plan, symbol))
             .collect();
-        for (kind, legs) in [
-            ("STOP_MARKET", &plan.stops),
-            ("TAKE_PROFIT_MARKET", &plan.takes),
-        ] {
-            unresolved.extend(legs.iter().filter_map(|leg| {
-                (!leg.status.terminal()).then(|| UnresolvedOrder {
-                    leg: leg.clone(),
-                    kind: kind.into(),
-                    side: if plan.zone.buy { "SELL" } else { "BUY" }.into(),
-                    position_side: PositionSide::Both,
-                    #[cfg(feature = "jack-product")]
-                    close_position: false,
-                })
-            }));
-        }
-        #[cfg(feature = "jack-product")]
-        for (trigger, order) in [
-            (
-                Some(CloseTrigger::stop(plan, symbol)),
-                zone_stop::known_stop(plan),
-            ),
-            (CloseTrigger::take(plan, symbol), plan.zone_take.as_ref()),
-        ] {
-            if let (Some(trigger), Some(order)) =
-                (trigger, order.filter(|order| !order.status.terminal()))
-            {
-                unresolved.push(UnresolvedOrder {
-                    leg: Leg {
-                        id: trigger.kind.into(),
-                        exchange_id: order.exchange_id.clone(),
-                        terminal_confirmed: false,
-                        price: trigger.price,
-                        quantity: order.quantity,
-                        filled: order.executed,
-                        status: order.status,
-                    },
-                    kind: trigger.kind.into(),
-                    side: trigger.side.into(),
-                    position_side: trigger.position_side,
-                    close_position: true,
-                });
-            }
-        }
         c.first_sweep_manual
             .entry(symbol.clone())
             .or_insert_with(|| ManualHandoff {
@@ -5590,9 +5684,91 @@ fn remember_manual_handoff(c: &mut Checkpoint, runner: &Runner) {
     }
 }
 
-fn bind_generation(c: &mut Checkpoint, runner: &mut Runner, generation: &str) -> R<bool> {
+#[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
+fn manual_stage_orders(plan: &StageOnePlan, _symbol: &str) -> Vec<UnresolvedOrder> {
+    let mut unresolved: Vec<_> = plan
+        .orders
+        .iter()
+        .filter_map(|order| {
+            (order.leg.status != Status::Planned
+                && !(order.leg.status.terminal() && order.leg.terminal_confirmed))
+                .then(|| UnresolvedOrder {
+                    leg: order.leg.clone(),
+                    kind: order.kind.clone(),
+                    side: if plan.zone.buy { "BUY" } else { "SELL" }.into(),
+                    position_side: plan.position_side,
+                    #[cfg(feature = "jack-product")]
+                    close_position: false,
+                })
+        })
+        .collect();
+    for (kind, legs) in [
+        ("STOP_MARKET", &plan.stops),
+        ("TAKE_PROFIT_MARKET", &plan.takes),
+    ] {
+        unresolved.extend(legs.iter().filter_map(|leg| {
+            (!leg.status.terminal()).then(|| UnresolvedOrder {
+                leg: leg.clone(),
+                kind: kind.into(),
+                side: if plan.zone.buy { "SELL" } else { "BUY" }.into(),
+                position_side: PositionSide::Both,
+                #[cfg(feature = "jack-product")]
+                close_position: false,
+            })
+        }));
+    }
+    #[cfg(feature = "jack-product")]
+    for (trigger, order) in [
+        (
+            Some(CloseTrigger::stop(plan, _symbol)),
+            zone_stop::known_stop(plan),
+        ),
+        (CloseTrigger::take(plan, _symbol), plan.zone_take.as_ref()),
+    ] {
+        if let (Some(trigger), Some(order)) =
+            (trigger, order.filter(|order| !order.status.terminal()))
+        {
+            unresolved.push(UnresolvedOrder {
+                leg: Leg {
+                    id: trigger.kind.into(),
+                    exchange_id: order.exchange_id.clone(),
+                    terminal_confirmed: false,
+                    price: trigger.price,
+                    quantity: order.quantity,
+                    filled: order.executed,
+                    status: order.status,
+                },
+                kind: trigger.kind.into(),
+                side: trigger.side.into(),
+                position_side: trigger.position_side,
+                close_position: true,
+            });
+        }
+    }
+    unresolved
+}
+
+fn bind_generation(
+    c: &mut Checkpoint,
+    runner: &mut Runner,
+    generation: &str,
+    same_vps_assignment: bool,
+) -> R<bool> {
     let previous = runner.generation.replace(generation.into());
     if previous.as_deref().is_none_or(|value| value == generation) {
+        return Ok(false);
+    }
+    if same_vps_assignment {
+        // A new serving process must reconcile saved deliveries with fresh
+        // reads. Keep both sides and their order identities in the checkpoint.
+        runner.pending_id = None;
+        runner.history_read = None;
+        runner.last_quote = None;
+        runner.interrupt_observation();
+        #[cfg(feature = "jack-product")]
+        {
+            runner.finished_sweep_read = None;
+        }
         return Ok(false);
     }
     runner.entry_journal.end_assignment();
@@ -5613,6 +5789,9 @@ fn bind_generation(c: &mut Checkpoint, runner: &mut Runner, generation: &str) ->
     runner.history_read = None;
     #[cfg(feature = "jack-product")]
     {
+        if let Some(side) = &mut runner.dual_side {
+            side.plan = None;
+        }
         runner.pre_entry_profile = None;
         runner.add_on_preflight_quote = None;
         runner.finished_sweep_read = None;

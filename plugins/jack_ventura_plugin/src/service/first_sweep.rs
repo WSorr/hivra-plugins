@@ -466,7 +466,11 @@ impl StageOnePlan {
             .enumerate()
             .map(|(index, (price, quantity))| {
                 let id = hash(&json!([
-                    "entry_v2",
+                    if crate::SAINT_JULIA {
+                        crate::PLUGIN_ID
+                    } else {
+                        "entry_v2"
+                    },
                     generation,
                     revision,
                     state.settings.symbol,
@@ -599,7 +603,7 @@ impl StageOnePlan {
 }
 
 #[cfg(feature = "live-first-sweep-v2-entry-only")]
-fn hybrid_add_on_id(first: &str, index: usize) -> String {
+pub(super) fn hybrid_add_on_id(first: &str, index: usize) -> String {
     hash(&json!(["hybrid_add_on", first, index + 2]))[..40].to_owned()
 }
 

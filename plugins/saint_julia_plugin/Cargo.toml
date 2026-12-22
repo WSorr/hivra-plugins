@@ -1,0 +1,29 @@
+[package]
+name = "hivra_saint_julia_plugin"
+version = "0.1.0-dev.5"
+edition = "2021"
+license.workspace = true
+publish = false
+
+[features]
+default = ["jack-product"]
+jack-product = ["live-first-sweep-v2-entry-only"]
+live-first-sweep-v2-entry-only = ["live-first-sweep-v2"]
+live-first-sweep-v2 = ["live-first-sweep"]
+live-first-sweep = ["live-sweep"]
+live-sweep = []
+
+[lib]
+path = "../jack_ventura_plugin/src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+test = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+  'cfg(feature, values("paper-workspace", "paper-early-depth", "live-first-sweep-mock", "live-first-sweep-v2-sandbox"))',
+] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+sha2 = "0.10"

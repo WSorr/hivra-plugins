@@ -101,6 +101,13 @@ jobs:
           node plugins/jack_ventura_plugin/tests/mock/product.cjs "$RUNNER_TEMP/jack-product.wasm"
           node plugins/jack_ventura_plugin/tests/mock/product-zil-sweep-replay.cjs "$1" "$RUNNER_TEMP/jack-zil-15m.json"
 
+      - name: Replay Saint Julia with the exact candidate ZIP
+        run: |
+          set -- dist/candidate-a/saint_julia_plugin-*.zip
+          test "$#" -eq 1
+          unzip -p "$1" plugin/module.wasm > "$RUNNER_TEMP/saint-julia.wasm"
+          node plugins/saint_julia_plugin/tests/mock.cjs "$RUNNER_TEMP/saint-julia.wasm"
+
       - name: Require catalog binding for release tag
         if: startsWith(github.ref, 'refs/tags/')
         run: |

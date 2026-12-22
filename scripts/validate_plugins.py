@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import json
 import re
 import sys
@@ -10,22 +12,18 @@ def fail(message: str) -> None:
     raise SystemExit(1)
 
 
-def cargo_package_version(cargo_path: Path) -> str:
-    """Read the package version without requiring a Python TOML dependency."""
-    cargo = cargo_path.read_text(encoding="utf-8")
-    package_match = re.search(
-        r"(?ms)^\[package\]\s*(.*?)(?=^\[|\Z)",
+def cargo_string(cargo: str, section: str, key: str) -> str | None:
+    section_match = re.search(
+        rf"(?ms)^\[{section}\]\s*(.*?)(?=^\[|\Z)",
         cargo,
     )
-    if package_match is None:
-        fail(f"{cargo_path.parent.name}: Cargo.toml has no [package] section")
-    version_match = re.search(
-        r'(?m)^version\s*=\s*"([^"\n]+)"\s*$',
-        package_match.group(1),
+    if section_match is None:
+        return None
+    value = re.search(
+        rf'(?m)^{key}\s*=\s*"([^"\n]+)"\s*$',
+        section_match.group(1),
     )
-    if version_match is None:
-        fail(f"{cargo_path.parent.name}: Cargo package version is required")
-    return version_match.group(1).strip()
+    return value.group(1).strip() if value else None
 
 
 root = Path(__file__).resolve().parent.parent
@@ -57,9 +55,12 @@ allowed_capabilities = {
 for plugin_dir in plugin_dirs:
     manifest_path = plugin_dir / "manifest.json"
     cargo_path = plugin_dir / "Cargo.toml"
-    source_path = plugin_dir / "src" / "lib.rs"
-    if not manifest_path.is_file() or not cargo_path.is_file() or not source_path.is_file():
+    if not manifest_path.is_file() or not cargo_path.is_file():
         fail(f"{plugin_dir.name}: plugin unit is incomplete")
+    cargo = cargo_path.read_text(encoding="utf-8")
+    source_path = (plugin_dir / (cargo_string(cargo, "lib", "path") or "src/lib.rs")).resolve()
+    if not source_path.is_relative_to(root / "plugins") or not source_path.is_file():
+        fail(f"{plugin_dir.name}: library source must exist inside plugins/")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("schema") != "hivra.plugin.manifest":
@@ -77,7 +78,7 @@ for plugin_dir in plugin_dirs:
     release_version = str(manifest.get("release_version", "")).strip()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?", release_version):
         fail(f"{plugin_dir.name}: invalid release_version")
-    cargo_version = cargo_package_version(cargo_path)
+    cargo_version = cargo_string(cargo, "package", "version")
     if cargo_version != release_version:
         fail(
             f"{plugin_dir.name}: manifest release_version {release_version} "
