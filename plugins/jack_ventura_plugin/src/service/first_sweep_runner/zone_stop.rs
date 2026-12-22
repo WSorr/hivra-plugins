@@ -17,6 +17,8 @@ pub(in crate::service) struct CloseOrder {
     pub(super) status: Status,
     pub(super) quantity: f64,
     pub(super) executed: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) observed_trigger: Option<f64>,
 }
 
 pub(super) struct CloseTrigger<'a> {
@@ -86,6 +88,7 @@ impl<'a> CloseTrigger<'a> {
             status: Status::DeliveryUnknown,
             quantity,
             executed: 0.0,
+            observed_trigger: None,
         };
         Ok((order, io(ORDER, "POST", &fields, true, now)))
     }
@@ -109,6 +112,7 @@ impl ZoneStop {
                 )
             }
             Some(order) if order.executed > 0.0 => {
+                let trigger = order.observed_trigger.unwrap_or(trigger);
                 format!(
                     "SL executed quantity {} at trigger {trigger:.8}.",
                     order.executed
@@ -145,12 +149,19 @@ impl CloseOrder {
         self.receipt_id(trigger, row, None)
     }
 
-    fn receipt_id(
+    pub(super) fn known_identity(&self, trigger: &CloseTrigger<'_>, row: &Value) -> Option<String> {
+        self.exchange_id.as_ref()?;
+        self.order_identity(trigger, row, None)
+            .ok()
+            .map(|(id, _)| id)
+    }
+
+    fn order_identity(
         &self,
         trigger: &CloseTrigger<'_>,
         row: &Value,
         execution: Option<(Status, f64)>,
-    ) -> R<String> {
+    ) -> R<(String, bool)> {
         let id = text(row.get("orderID").unwrap_or(&row["orderId"]))?;
         // BingX can return an executed conditional as a reduce-only child.
         let filled_parent = self.exchange_id.as_ref().filter(|known| {
@@ -172,11 +183,23 @@ impl CloseOrder {
                 "The closing order receipt does not match the owned position and trigger".into(),
             );
         }
-        // A cancelled, unfilled stop proves the known order is gone. It cannot
-        // prove protection or flatness even when the original trigger is present.
-        if trigger.kind == "STOP_MARKET"
-            && execution == Some((Status::Cancelled, 0.0))
-            && self.exchange_id.as_ref() == Some(&id)
+        Ok((
+            filled_parent.cloned().unwrap_or(id),
+            filled_parent.is_some(),
+        ))
+    }
+
+    fn receipt_id(
+        &self,
+        trigger: &CloseTrigger<'_>,
+        row: &Value,
+        execution: Option<(Status, f64)>,
+    ) -> R<String> {
+        let (id, filled_child) = self.order_identity(trigger, row, execution)?;
+        // A terminal receipt for a known order establishes its disposition.
+        // Any still-working protection must match the configured terms.
+        if self.exchange_id.as_ref() == Some(&id)
+            && execution.is_some_and(|(status, _)| status.terminal())
         {
             return Ok(id);
         }
@@ -190,15 +213,15 @@ impl CloseOrder {
         if row
             .get("workingType")
             .is_some_and(|source| source != "CONTRACT_PRICE")
-            || row.get("closePosition").is_some_and(|flag| {
-                flag != true && flag != "true" && !(filled_parent.is_some() && flag == "")
-            })
+            || row
+                .get("closePosition")
+                .is_some_and(|flag| flag != true && flag != "true" && !(filled_child && flag == ""))
         {
             return Err(
                 "The closing order receipt does not match the owned position and trigger".into(),
             );
         }
-        Ok(filled_parent.cloned().unwrap_or(id))
+        Ok(id)
     }
 
     pub(super) fn observe(&mut self, trigger: &CloseTrigger<'_>, raw: &Value) -> R<()> {
@@ -217,6 +240,7 @@ impl CloseOrder {
         self.executed = executed;
         self.status = status;
         self.exchange_id = Some(id);
+        self.observed_trigger = number(&row["stopPrice"]).ok().filter(|price| *price > 0.0);
         Ok(())
     }
 
@@ -226,6 +250,7 @@ impl CloseOrder {
             status: leg.status,
             quantity: leg.quantity,
             executed: leg.filled,
+            observed_trigger: None,
         }
     }
 

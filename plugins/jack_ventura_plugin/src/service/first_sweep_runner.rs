@@ -338,6 +338,20 @@ enum Step {
     StageOnePosition,
     #[cfg(feature = "live-first-sweep-v2-entry-only")]
     EntryOnlyPosition(i64),
+    #[cfg(feature = "jack-product")]
+    PositionAfterLookupFailure(i64),
+    #[cfg(feature = "jack-product")]
+    ExitOpen {
+        checked_at: i64,
+        flat: bool,
+    },
+    #[cfg(feature = "jack-product")]
+    ExitCancelCheck {
+        checked_at: i64,
+        target: ExitOrder,
+    },
+    #[cfg(feature = "jack-product")]
+    ExitCancelled,
     #[cfg(feature = "live-first-sweep-v2-entry-only")]
     EntryOnlyAddQuote(i64),
     #[cfg(feature = "live-first-sweep-v2-entry-only")]
@@ -398,10 +412,17 @@ struct Pending {
     managed_book_at: Option<i64>,
 }
 
+#[cfg(feature = "jack-product")]
+#[derive(Clone, Serialize, Deserialize)]
+struct ExitOrder {
+    id: String,
+    entry: bool,
+}
+
 pub(super) fn schedule() -> Value {
     json!({"version":2,"action":CYCLE,"interval_seconds":5,"cadence":"fixed","access":access(true),
     "description":if PRODUCT {
-        "Jack rests a limit at the liquidity line. After a confirmed fill it can arm a position stop at the configured distance beyond the far edge of the zone. Once L1 fills, Jack can place up to two passive add-ons and a whole-position take profit at the nearest confirmed untouched opposite liquidity line. Stop leaves accepted orders on BingX."
+        "Jack can place a passive entry, then a stop, up to two add-ons and a whole-position take profit at the nearest confirmed untouched opposite liquidity line. After an exit, Jack can cancel remaining orders from this run. Stop leaves accepted orders on BingX."
     } else if MOCK || SANDBOX {
         "Jack uses the selected confirmed zone timeframe and submits orders to the offline exchange mock."
     } else if ENTRY_ONLY {
@@ -1972,23 +1993,30 @@ fn product_position_exit(runner: &mut Runner, reason: &str) -> R<()> {
     let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
     plan.exiting = true;
     runner.add_on_preflight_quote = None;
-    if plan.orders.len() == 1 {
-        if let Some(HybridEntry::SweepDepth(depth)) = &plan.hybrid {
-            runner.finished_sweep_read = depth.outstanding_page();
-        }
+    if let Some(HybridEntry::SweepDepth(depth)) = &plan.hybrid {
+        runner.finished_sweep_read = depth.outstanding_page();
     }
     skip_hybrid_add_ons(plan, reason);
     Ok(())
 }
 
 #[cfg(feature = "live-first-sweep-v2-entry-only")]
-fn entry_position_quantity(plan: &StageOnePlan, symbol: &str, raw: &Value) -> R<f64> {
+fn entry_position(
+    plan: &StageOnePlan,
+    symbol: &str,
+    raw: &Value,
+) -> R<Option<crate::PositionObservation>> {
     let expected_side = (!plan.position_side.is_both()).then(|| plan.position_side.as_str());
     let positions = scoped_positions(raw, symbol, expected_side)?;
     let direction = if plan.zone.buy { "long" } else { "short" };
     match positions.as_array().unwrap().as_slice() {
-        [] => Ok(0.0),
-        [row] if row["side"] == direction => number(&row["quantity"]),
+        [] => Ok(None),
+        [row] if row["side"] == direction => {
+            let position: crate::PositionObservation = serde_json::from_value(row.clone())
+                .map_err(|_| "Invalid current position evidence")?;
+            position.validate()?;
+            Ok(Some(position))
+        }
         _ => Err("Conflicting position on this contract".into()),
     }
 }
@@ -2001,20 +2029,60 @@ fn entry_only_position(
     raw: &Value,
     requested_at: i64,
     now: i64,
+    lookup_failed: bool,
 ) -> R<Option<(Step, Value)>> {
     if !(requested_at..=requested_at + 15_000).contains(&now) {
         return Err("Position evidence is stale".into());
     }
     let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
-    let quantity = entry_position_quantity(plan, symbol, raw)?;
+    let position = entry_position(plan, symbol, raw)?;
     let filled: f64 = plan.orders.iter().map(|order| order.leg.filled).sum();
-    let reconcile_unconfirmed_add_ons = plan.can_reconcile_unconfirmed_add_ons();
-    if quantity > 0.0 {
+    #[cfg(feature = "jack-product")]
+    if plan.position_confirmed {
+        let flat = position.is_none();
+        let position_reduced_or_replaced = position.as_ref().is_some_and(|current| {
+            plan.confirmed_position.as_ref().is_some_and(|previous| {
+                current.position_id != previous.position_id
+                    || (current.quantity < previous.quantity
+                        && !crate::same_price(current.quantity, previous.quantity))
+            })
+        });
+        if flat || position_reduced_or_replaced || plan.exiting {
+            product_position_exit(runner, "The position closed or was reduced")?;
+            runner.note = match position {
+                Some(ref remaining) => format!(
+                    "Exit in progress · position {} remains. Checking outstanding entries.",
+                    remaining.quantity
+                ),
+                None => "Position closed · checking remaining orders.".into(),
+            };
+            return Ok(Some((
+                Step::ExitOpen {
+                    checked_at: requested_at,
+                    flat,
+                },
+                open_orders_request(symbol, now),
+            )));
+        }
+    }
+    if lookup_failed {
+        #[cfg(feature = "jack-product")]
+        if plan.position_confirmed {
+            if let Some(position) =
+                position.filter(|position| crate::same_price(position.quantity, filled))
+            {
+                plan.confirmed_position = Some(position);
+            }
+        }
+        return Ok(None);
+    }
+    if let Some(position) = position {
+        let quantity = position.quantity;
         if filled <= 0.0 || !crate::same_price(quantity, filled) {
             runner.note = "Blocked · position does not match the confirmed quantity of this entry. Checking exact orders again.".into();
             return Ok(None);
         }
-        if reconcile_unconfirmed_add_ons
+        if plan.can_reconcile_unconfirmed_add_ons()
             && plan
                 .orders
                 .iter()
@@ -2025,6 +2093,10 @@ fn entry_only_position(
             return Ok(None);
         }
         plan.position_confirmed = true;
+        #[cfg(feature = "jack-product")]
+        {
+            plan.confirmed_position = Some(position);
+        }
         runner.note = format!("Entry confirmed · position {quantity}. Manage exits manually.");
         if !c.new_entries {
             return Ok(None);
@@ -2069,11 +2141,6 @@ fn entry_only_position(
         return Ok(None);
     }
     if plan.position_confirmed {
-        #[cfg(feature = "jack-product")]
-        if let Some(HybridEntry::SweepDepth(depth)) = &plan.hybrid {
-            // Poll and discard the old GET before a fresh setup needs the slot.
-            runner.finished_sweep_read = depth.outstanding_page();
-        }
         if plan.orders.len() == 1 {
             skip_hybrid_add_ons(plan, "The confirmed position is now flat");
         }
@@ -2083,14 +2150,8 @@ fn entry_only_position(
             }
         }
     }
-    if plan.orders.iter().enumerate().any(|(index, order)| {
-        // An unconfirmed add-on can outlive its exact lookup. Clearance still
-        // requires a complete open-order inventory and a second flat snapshot.
-        let unconfirmed_add_on = reconcile_unconfirmed_add_ons
-            && index > 0
-            && order.leg.status == Status::DeliveryUnknown;
+    if plan.orders.iter().any(|order| {
         order.leg.status != Status::Planned
-            && !unconfirmed_add_on
             && !(order.leg.terminal_confirmed && order.leg.status.terminal())
     }) {
         runner.note = if plan.position_confirmed {
@@ -2950,6 +3011,94 @@ fn scoped_open_orders<'a>(data: &'a Value, symbol: &str) -> R<Vec<&'a Value>> {
     Ok(scoped)
 }
 
+#[cfg(feature = "jack-product")]
+fn record_exact_status(
+    open_orders: &mut BTreeMap<String, i64>,
+    id: Option<&str>,
+    status: Status,
+    now: i64,
+) {
+    if let Some(id) = id {
+        if matches!(status, Status::Open | Status::Partial) {
+            open_orders.insert(id.to_owned(), now);
+        } else if status.terminal() {
+            open_orders.remove(id);
+        }
+    }
+}
+
+#[cfg(feature = "jack-product")]
+fn recognize_protection(
+    open_orders: &mut BTreeMap<String, i64>,
+    order: &CloseOrder,
+    trigger: &CloseTrigger<'_>,
+    raw: &Value,
+    now: i64,
+) -> bool {
+    let row = raw.get("order").unwrap_or(raw);
+    let Some(id) = order.known_identity(trigger, row) else {
+        return false;
+    };
+    if let Ok(status @ (Status::Open | Status::Partial)) = order_status(row) {
+        record_exact_status(open_orders, Some(&id), status, now);
+    }
+    true
+}
+
+#[cfg(feature = "jack-product")]
+fn exit_cancel_target(
+    plan: &StageOnePlan,
+    symbol: &str,
+    orders: &[&Value],
+    flat: bool,
+) -> Option<ExitOrder> {
+    let entry_side = if plan.zone.buy { "BUY" } else { "SELL" };
+    let stop = zone_stop::known_stop(plan).map(|order| (order, CloseTrigger::stop(plan, symbol)));
+    let take = plan
+        .zone_take
+        .as_ref()
+        .zip(CloseTrigger::take(plan, symbol));
+    let mut protection = None;
+    let mut foreign_order = false;
+    for row in orders {
+        if !matches!(order_status(row), Ok(Status::Open | Status::Partial)) {
+            foreign_order = true;
+            continue;
+        }
+        let entry = plan.orders.iter().find_map(|order| {
+            if order.leg.status == Status::Planned || order.leg.terminal_confirmed {
+                return None;
+            }
+            receipt_identity(
+                &order.leg,
+                symbol,
+                &order.kind,
+                entry_side,
+                plan.position_side,
+                row,
+            )
+            .ok()
+        });
+        if let Some(id) = entry {
+            return Some(ExitOrder { id, entry: true });
+        }
+        let closing = stop.iter().chain(&take).find_map(|(order, trigger)| {
+            (!order.status.terminal())
+                .then(|| order.known_identity(trigger, row))
+                .flatten()
+        });
+        if let Some(id) = closing {
+            protection.get_or_insert(id);
+        } else {
+            foreign_order = true;
+        }
+    }
+    // Keep protection while any position or a possible independent entry remains.
+    protection
+        .filter(|_| flat && !foreign_order)
+        .map(|id| ExitOrder { id, entry: false })
+}
+
 fn scoped_positions(data: &Value, symbol: &str, expected_position_side: Option<&str>) -> R<Value> {
     if !data
         .as_array()
@@ -3600,6 +3749,13 @@ fn receive(
                     plan.reconcile_cursor = (index + 1) % total;
                     return Ok(Some(entry_only_position_read(plan, symbol, now)));
                 }
+                #[cfg(feature = "jack-product")]
+                Err(_) if plan.position_confirmed => {
+                    plan.reconcile_cursor = (index + 1) % total;
+                    runner.note =
+                        "Checking the position while an entry lookup is unavailable.".into();
+                    return Ok(read(Step::PositionAfterLookupFailure(now), POSITIONS));
+                }
                 Err(error) => {
                     return Err(format!(
                         "Exact order evidence is unavailable for {} ({error})",
@@ -3627,6 +3783,13 @@ fn receive(
                 order.average_fill = Some(price);
             }
             observed.terminal_confirmed = observed.status.terminal();
+            #[cfg(feature = "jack-product")]
+            record_exact_status(
+                &mut plan.recent_open_orders,
+                observed.exchange_id.as_deref(),
+                observed.status,
+                now,
+            );
             order.leg = observed;
             plan.reconcile_cursor = (index + 1) % total;
             #[cfg(feature = "live-first-sweep-v2-entry-only")]
@@ -3673,9 +3836,25 @@ fn receive(
             }
         }
         #[cfg(feature = "live-first-sweep-v2-entry-only")]
-        Step::EntryOnlyPosition(requested_at) => {
-            entry_only_position(runner, c, symbol, &response(result)?, requested_at, now)
-        }
+        Step::EntryOnlyPosition(requested_at) => entry_only_position(
+            runner,
+            c,
+            symbol,
+            &response(result)?,
+            requested_at,
+            now,
+            false,
+        ),
+        #[cfg(feature = "jack-product")]
+        Step::PositionAfterLookupFailure(requested_at) => entry_only_position(
+            runner,
+            c,
+            symbol,
+            &response(result)?,
+            requested_at,
+            now,
+            true,
+        ),
         #[cfg(feature = "jack-product")]
         Step::ZoneStopPosted => {
             let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
@@ -3702,7 +3881,8 @@ fn receive(
         #[cfg(feature = "jack-product")]
         Step::TakeProfitPosition(check) => {
             let plan = runner.stage_one.as_ref().ok_or("Missing staged entry")?;
-            let quantity = entry_position_quantity(plan, symbol, &response(result)?)?;
+            let quantity = entry_position(plan, symbol, &response(result)?)?
+                .map_or(0.0, |position| position.quantity);
             if quantity <= 0.0 || !crate::same_price(quantity, check.quantity) {
                 runner.note = "The position changed during TP checks. Reconciling fills.".into();
                 return Ok(None);
@@ -3742,7 +3922,8 @@ fn receive(
                 return Err("Position evidence expired before add-on submission".into());
             }
             let plan = runner.stage_one.as_ref().ok_or("Missing staged entry")?;
-            let quantity = entry_position_quantity(plan, symbol, &response(result)?)?;
+            let quantity = entry_position(plan, symbol, &response(result)?)?
+                .map_or(0.0, |position| position.quantity);
             let filled = plan.orders.iter().map(|order| order.leg.filled).sum();
             if quantity <= 0.0 || !crate::same_price(quantity, filled) {
                 runner.note = "Position changed during add-on checks · no limit sent.".into();
@@ -3787,7 +3968,30 @@ fn receive(
                 .zone_take
                 .as_mut()
                 .ok_or("Missing dispatched take profit")?;
-            take.observe(&trigger, &response(result)?)?;
+            let raw = match response(result) {
+                Ok(raw) => raw,
+                Err(_) if matches!(step, Step::TakeProfitExact) => {
+                    runner.note =
+                        "Checking the position while the TP lookup is unavailable.".into();
+                    return Ok(read(Step::PositionAfterLookupFailure(now), POSITIONS));
+                }
+                Err(error) => return Err(error),
+            };
+            if let Err(error) = take.observe(&trigger, &raw) {
+                if matches!(step, Step::TakeProfitExact)
+                    && recognize_protection(&mut plan.recent_open_orders, take, &trigger, &raw, now)
+                {
+                    runner.note = format!("TP verification blocked · {error}.");
+                    return Ok(read(Step::PositionAfterLookupFailure(now), POSITIONS));
+                }
+                return Err(error);
+            }
+            record_exact_status(
+                &mut plan.recent_open_orders,
+                take.exchange_id.as_deref(),
+                take.status,
+                now,
+            );
             let executed = take.executed > 0.0;
             runner.note = take_profit_note(plan);
             if executed {
@@ -3812,9 +4016,27 @@ fn receive(
             let trigger = CloseTrigger::stop(plan, symbol);
             let stop = plan.zone_stop.as_mut().ok_or("Missing zone stop")?;
             let order = stop.order.as_mut().ok_or("Missing dispatched zone stop")?;
-            let observation = response(result).and_then(|raw| order.observe(&trigger, &raw));
+            let raw = response(result);
+            let observation = raw
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|raw| order.observe(&trigger, raw));
             stop.verification_error = observation.as_ref().err().cloned();
+            if observation.is_err() && matches!(step, Step::ZoneStopExact) {
+                if raw.as_ref().map_or(true, |raw| {
+                    recognize_protection(&mut plan.recent_open_orders, order, &trigger, raw, now)
+                }) {
+                    runner.note = stop.note(plan.stop_reference);
+                    return Ok(read(Step::PositionAfterLookupFailure(now), POSITIONS));
+                }
+            }
             observation?;
+            record_exact_status(
+                &mut plan.recent_open_orders,
+                order.exchange_id.as_deref(),
+                order.status,
+                now,
+            );
             let executed = order.executed > 0.0;
             let working = stop.working();
             if executed {
@@ -3949,6 +4171,79 @@ fn receive(
                 Ok(None)
             }
         }
+        #[cfg(feature = "jack-product")]
+        Step::ExitOpen { checked_at, flat } => {
+            if !(checked_at..=checked_at + 15_000).contains(&now) {
+                return Err("Open-order evidence is stale".into());
+            }
+            let plan = runner.stage_one.as_ref().ok_or("Missing staged entry")?;
+            let data = response(result)?;
+            let orders = scoped_open_orders(&data, symbol)?;
+            if plan.recent_open_orders.iter().any(|(id, at)| {
+                (*at..=at + 15_000).contains(&now)
+                    && !orders.iter().any(|row| {
+                        text(row.get("orderID").unwrap_or(&row["orderId"]))
+                            .is_ok_and(|listed| listed == *id)
+                    })
+            }) {
+                runner.note =
+                    "Exact status and the open-order list disagree · checking BingX again.".into();
+                return Ok(None);
+            }
+            if c.new_entries {
+                if let Some(target) = exit_cancel_target(plan, symbol, &orders, flat) {
+                    return Ok(read(
+                        Step::ExitCancelCheck { checked_at, target },
+                        POSITIONS,
+                    ));
+                }
+            }
+            if !flat {
+                return Ok(None);
+            }
+            if !orders.is_empty() {
+                runner.note =
+                    "Position closed · waiting for remaining orders on BingX to clear.".into();
+                return Ok(None);
+            }
+            Ok(read(Step::EntryOnlyFlat(checked_at), POSITIONS))
+        }
+        #[cfg(feature = "jack-product")]
+        Step::ExitCancelCheck { checked_at, target } => {
+            if !(checked_at..=checked_at + 15_000).contains(&now) {
+                return Err("Cancellation evidence is stale".into());
+            }
+            let positions = scoped_positions(&response(result)?, symbol, None)?;
+            if !target.entry && !positions.as_array().unwrap().is_empty() {
+                runner.note =
+                    "A position appeared during exit reconciliation · keeping its protection."
+                        .into();
+                return Ok(None);
+            }
+            runner.note = format!(
+                "Exit reconciliation · cancelling order {} from this run.",
+                target.id
+            );
+            Ok(Some((
+                Step::ExitCancelled,
+                io(
+                    ORDER,
+                    "DELETE",
+                    &[("symbol", symbol.into()), ("orderId", target.id)],
+                    true,
+                    now,
+                ),
+            )))
+        }
+        #[cfg(feature = "jack-product")]
+        Step::ExitCancelled => {
+            if response(result).is_err() {
+                runner.note =
+                    "Cancellation not confirmed · checking the order again on BingX.".into();
+            }
+            // Read fresh order and position evidence before the next cancellation or entry.
+            Ok(None)
+        }
         #[cfg(feature = "live-first-sweep-v2-entry-only")]
         Step::EntryOnlyOpen(requested_at) => {
             if !(requested_at..=requested_at + 15_000).contains(&now) {
@@ -3957,28 +4252,6 @@ fn receive(
             if !scoped_open_orders(&response(result)?, symbol)?.is_empty() {
                 runner.note = "Waiting for existing orders to be cleared manually.".into();
                 return Ok(None);
-            }
-            #[cfg(feature = "jack-product")]
-            if let Some(plan) = &runner.stage_one {
-                let stop = zone_stop::known_stop(plan);
-                if let Some((kind, _)) = [("SL", stop), ("TP", plan.zone_take.as_ref())]
-                    .into_iter()
-                    .find(|(_, order)| order.is_some_and(CloseOrder::unidentified))
-                {
-                    runner.note = format!(
-                        "Position is flat, but {kind} delivery is unverified. Check BingX."
-                    );
-                    return Ok(None);
-                }
-                if plan.zone_take.is_some()
-                    && stop
-                        .into_iter()
-                        .chain(&plan.zone_take)
-                        .any(|order| !order.status.terminal())
-                {
-                    runner.note = "Waiting for final SL and TP order status from BingX.".into();
-                    return Ok(None);
-                }
             }
             Ok(read(Step::EntryOnlyFlat(requested_at), POSITIONS))
         }
@@ -4003,7 +4276,8 @@ fn receive(
                 .is_some_and(|take| take.status == Status::Filled)
             {
                 "Take profit filled"
-            } else if zone_stop::known_stop(&plan).is_some_and(|stop| stop.executed > 0.0) {
+            } else if zone_stop::known_stop(&plan).is_some_and(|stop| stop.status == Status::Filled)
+            {
                 "Stop loss filled"
             } else if plan
                 .zone_take
@@ -4011,8 +4285,10 @@ fn receive(
                 .is_some_and(|take| take.executed > 0.0)
             {
                 "Position closed after a partial take profit"
+            } else if zone_stop::known_stop(&plan).is_some_and(|stop| stop.executed > 0.0) {
+                "Position closed after a partial stop loss"
             } else {
-                "Manually closed"
+                "Position closed"
             };
             #[cfg(not(feature = "jack-product"))]
             let close = "Manually closed";
@@ -4040,7 +4316,7 @@ fn receive(
         }
         #[cfg(feature = "live-first-sweep-v2-entry-only")]
         Step::StageOnePosition => {
-            entry_only_position(runner, c, symbol, &response(result)?, now, now)
+            entry_only_position(runner, c, symbol, &response(result)?, now, now, false)
         }
         #[cfg(all(
             not(feature = "live-first-sweep-v2-entry-only"),
@@ -4565,9 +4841,11 @@ pub(super) fn handles(action: &str, c: &Checkpoint) -> bool {
 pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutput> {
     let execution = input.execution.as_ref().unwrap_or(&Value::Null);
     let generation = runner_generation(execution);
+    let granted_access = &execution["scope"]["access"];
+    let current_access = granted_access == &access(true);
     let active = execution["running"] == true
         && execution["scope"]["action"] == CYCLE
-        && execution["scope"]["access"] == access(true);
+        && (current_access || (PRODUCT && granted_access == &super::trade_access(true, false)));
     let action = input.action.as_str();
     let switching = action.starts_with(START_SWITCH_PREFIX);
     let now = input.observed_at_ms;
@@ -5071,6 +5349,14 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         }
         _ => return Err("Unsupported First Sweep runner action".into()),
     };
+    #[cfg(feature = "jack-product")]
+    let request = request.filter(|(step, _)| {
+        if matches!(step, Step::ExitCancelled) && !current_access {
+            runner.note = "Waiting for earlier orders to clear on BingX · this Start did not grant cancellation.".into();
+            return false;
+        }
+        true
+    });
     #[cfg(feature = "live-first-sweep-v2-entry-only")]
     if let Some((step, request)) = &request {
         if request["method"] != "GET" {
@@ -5100,7 +5386,15 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 });
             #[cfg(not(feature = "jack-product"))]
             let protection = false;
-            if request["method"] != "POST" || !(entry || protection) {
+            #[cfg(feature = "jack-product")]
+            let cancellation = request["method"] == "DELETE"
+                && matches!(step, Step::ExitCancelled)
+                && current_access
+                && c.new_entries
+                && runner.stage_one.as_ref().is_some_and(|plan| plan.exiting);
+            #[cfg(not(feature = "jack-product"))]
+            let cancellation = false;
+            if !(cancellation || (request["method"] == "POST" && (entry || protection))) {
                 return Err("Unexpected staged entry or protection mutation".into());
             }
         }

@@ -21,7 +21,8 @@ The test checks the registered ZIP and WASM digests, the confirmed fill
 quantities, the take profit at the opposite zone and the closing receipt for
 each exit. In the stop case, one add-on waits at its frozen price while the
 sibling rests. The waiting add-on posts when its price is passive again.
-After TP, an outstanding stop blocks the next entry. Following clearance,
+After TP, Jack checks that the account is flat and cancels its own outstanding stop.
+Following clearance,
 the next accepted order must appear with the same grant revision and settings
 and the previous add-on outcomes must remain visible.
 

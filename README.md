@@ -123,7 +123,7 @@ when its version becomes the default.
   excerpts/file lists and stops visibly at its page budget. This repairs news
   preparation from large commits without increasing host limits or rebuilding
   Capsule. The signed catalog above binds its canonical 0.8.6 package.
-- `hivra.contract.jack-ventura.v1` (Jack Ventura 0.3.0-dev.12) lets you select a
+- `hivra.contract.jack-ventura.v1` (Jack Ventura) lets you select a
   symbol, timeframe, margin and stop loss offset before Start. Jack places one
   passive limit at the confirmed liquidity line. After a confirmed first fill,
   Jack submits the stop at the chosen percentage beyond the far edge of the
@@ -133,9 +133,12 @@ when its version becomes the default.
   The workspace retains the outcome for each add-on after a close. Once L1 settles,
   Jack checks the position and stop again before placing a take-profit trigger
   at the nearest untouched opposite zone. A working stop with changed terms
-  blocks further entries. A confirmed SL or TP fill or a manual close with
-  the old stop cancelled lets the same assignment look for the next eligible
-  zone once BingX confirms no position or open orders for the selected symbol.
+  blocks further entries. Starting with 0.3.0-dev.14, Jack can cancel unfilled
+  entry orders from that run after a partial exit and keeps protection for the
+  remaining position. After a full manual, SL or TP exit, Jack can also cancel
+  its remaining protection.
+  The same run looks for the next eligible zone once BingX confirms no position
+  or open orders for the symbol. Start grants cancellation for that run.
   Earlier orders and positions remain under manual management after
   replacement or Stop. The [offline acceptance scenario](plugins/jack_ventura_plugin/tests/mock/README.md)
   follows the first limit, both add-ons, triggered and manual exits, and the

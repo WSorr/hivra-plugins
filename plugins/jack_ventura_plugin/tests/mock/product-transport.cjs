@@ -16,6 +16,7 @@
         case 'status':
           value = {now:venue.now,orders:[...venue.orders.values()],sent:venue.sent,quantity:venue.openQuantity,
             writeCount:venue.orderWrites.length,
+            cancelled:venue.calls.filter(call=>call.method==='DELETE').map(call=>call.orderId),
             historyReads:venue.calls.filter(call=>call.path.endsWith('/quote/klines')).length};
           break;
         case 'advance':
@@ -58,9 +59,8 @@
           venue.openQuantity=0;
           value = venue.openQuantity;
           break;
-        case 'clear-remaining-stop':
+        case 'approach-next-setup':
           assert(linkedTake && venue.openQuantity===0);
-          venue.clearClosingOrder('STOP_MARKET');
           venue.approachNextSetup();
           value = venue.now;
           break;
@@ -68,13 +68,17 @@
           const url = new URL(input.url);
           assert.equal(url.origin,'https://open-api.bingx.com');
           if (input.method !== 'GET') {
-            assert.equal(input.method,'POST');
             assert(url.pathname.endsWith('/trade/order'));
-            if (['STOP_MARKET','TAKE_PROFIT_MARKET'].includes(url.searchParams.get('type'))) {
+            if (input.method === 'DELETE') {
+              assert.match(url.searchParams.get('orderId'), /^\d+$/);
+              assert(input.signed);
+            } else if (['STOP_MARKET','TAKE_PROFIT_MARKET'].includes(url.searchParams.get('type'))) {
+              assert.equal(input.method,'POST');
               assert.equal(url.searchParams.get('closePosition'),'true');
               assert(!url.searchParams.has('clientOrderId'));
               assert(!url.searchParams.has('reduceOnly'));
             } else {
+              assert.equal(input.method,'POST');
               assert.equal(url.searchParams.get('type'),'LIMIT');
               assert.equal(url.searchParams.get('timeInForce'),'PostOnly');
             }

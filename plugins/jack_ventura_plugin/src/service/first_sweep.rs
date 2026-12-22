@@ -370,6 +370,12 @@ pub(super) struct StageOnePlan {
     pub(super) crossing: Option<(Quote, Quote)>,
     #[serde(default)]
     pub(super) position_confirmed: bool,
+    #[cfg(feature = "jack-product")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) confirmed_position: Option<crate::PositionObservation>,
+    #[cfg(feature = "jack-product")]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(super) recent_open_orders: std::collections::BTreeMap<String, i64>,
     #[serde(default)]
     pub(super) stops: Vec<Leg>,
     #[serde(default)]
@@ -496,6 +502,10 @@ impl StageOnePlan {
             zone_take: None,
             crossing: None,
             position_confirmed: false,
+            #[cfg(feature = "jack-product")]
+            confirmed_position: None,
+            #[cfg(feature = "jack-product")]
+            recent_open_orders: std::collections::BTreeMap::new(),
             stops: Vec::new(),
             takes: Vec::new(),
             target: None,
@@ -555,6 +565,13 @@ impl StageOnePlan {
                         Some(id) => format!("Delivery unconfirmed at clearance · order {id}"),
                         None => "Delivery unconfirmed at clearance".into(),
                     }
+                } else if !leg.terminal_confirmed
+                    && matches!(leg.status, Status::Open | Status::Partial)
+                {
+                    format!(
+                        "No longer open · final status unconfirmed · {} confirmed filled",
+                        leg.filled
+                    )
                 } else if let Some(exchange) = &leg.exchange_id {
                     format!(
                         "{:?} · order {exchange} · {} filled",
