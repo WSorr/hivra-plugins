@@ -1,9 +1,10 @@
 {
   "schema": "hivra.plugin.manifest",
   "version": 1,
-  "release_version": "0.1.0-dev.5",
+  "release_version": "0.1.0-dev.6",
   "plugin_id": "hivra.contract.saint-julia.v1",
   "display_name": "Saint Julia",
+  "icon_path": "plugin/icon.png",
   "wasm_module": "hivra_saint_julia_plugin.wasm",
   "capabilities": [
     "credentials.use",

@@ -173,10 +173,16 @@ def _read_canonical_artifact(artifact_path: Path) -> tuple[dict, str, str, str]:
     try:
         with zipfile.ZipFile(artifact_path) as archive:
             archive_entries = archive.infolist()
-            if [item.filename for item in archive_entries] != [
-                "plugin/manifest.json",
-                "plugin/module.wasm",
-            ]:
+            manifest_bytes = archive.read("plugin/manifest.json")
+            manifest = json.loads(manifest_bytes)
+            if not isinstance(manifest, dict):
+                fail(f"{artifact_path.name}: manifest must be an object")
+            expected = ["plugin/manifest.json", "plugin/module.wasm"]
+            if "icon_path" in manifest:
+                if manifest["icon_path"] != "plugin/icon.png":
+                    fail(f"{artifact_path.name}: invalid icon path")
+                expected.append("plugin/icon.png")
+            if [item.filename for item in archive_entries] != expected:
                 fail(f"{artifact_path.name}: archive entry order is not canonical")
             for item in archive_entries:
                 if (
@@ -188,13 +194,11 @@ def _read_canonical_artifact(artifact_path: Path) -> tuple[dict, str, str, str]:
                     or item.comment
                 ):
                     fail(f"{artifact_path.name}: archive metadata is not canonical")
-            manifest_bytes = archive.read("plugin/manifest.json")
-            manifest = json.loads(manifest_bytes)
+            if "icon_path" in manifest:
+                archive.read("plugin/icon.png")  # Verify the icon CRC too.
             module_digest = hashlib.sha256(archive.read("plugin/module.wasm")).hexdigest()
     except (KeyError, UnicodeDecodeError, json.JSONDecodeError, zipfile.BadZipFile) as error:
         fail(f"{artifact_path.name}: invalid plugin archive: {error}")
-    if not isinstance(manifest, dict):
-        fail(f"{artifact_path.name}: manifest must be an object")
     plugin_id = str(manifest.get("plugin_id", "")).strip()
     version = str(manifest.get("release_version", "")).strip()
     if not plugin_id or not version:

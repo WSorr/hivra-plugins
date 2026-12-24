@@ -1,9 +1,10 @@
 {
   "schema": "hivra.plugin.manifest",
   "version": 1,
-  "release_version": "0.8.6",
+  "release_version": "0.8.7",
   "plugin_id": "hivra.contract.moltbook-ambassador.v1",
   "display_name": "Moltbook Ambassador",
+  "icon_path": "plugin/icon.png",
   "wasm_module": "hivra_moltbook_ambassador_draft_plugin.wasm",
   "capabilities": [
     "credentials.use",
