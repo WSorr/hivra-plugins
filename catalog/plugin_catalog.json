@@ -10,7 +10,7 @@
       "display_name": "Capsule Chat",
       "version": "0.2.3",
       "package_kind": "zip",
-      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.20-plugins/capsule_chat_test_plugin-0.2.3.zip",
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.21-plugins/capsule_chat_test_plugin-0.2.3.zip",
       "sha256_hex": "72b06bf290536c85b2a57fc17bfe64099e7907c9620cc68a755796abc530225f"
     },
     {
@@ -19,37 +19,37 @@
       "display_name": "Moltbook Ambassador",
       "version": "0.8.7",
       "package_kind": "zip",
-      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.20-plugins/moltbook_ambassador_draft_plugin-0.8.7.zip",
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.21-plugins/moltbook_ambassador_draft_plugin-0.8.7.zip",
       "sha256_hex": "87cf60d92174f5a27a919eb02505113fffbe08e86cf0845f1d9dbb89784b03d9"
     },
     {
-      "id": "jack-ventura-dev15-test",
+      "id": "jack-ventura-dev16-test",
       "plugin_id": "hivra.contract.jack-ventura.v1",
-      "display_name": "Jack Ventura 0.3.0-dev.15 (Test)",
-      "version": "0.3.0-dev.15",
+      "display_name": "Jack Ventura 0.3.0-dev.16 (Test)",
+      "version": "0.3.0-dev.16",
       "channel": "test",
-      "description": "Resume the same run after a confirmed manual, stop-loss, or take-profit exit. Confirm a new Start to let Jack cancel remaining orders from its run. Trading begins after you confirm Start.",
+      "description": "Hivra v1.0.7-test7 and its executor required. Reconciles existing orders on confirmed continuation. Verify earlier orders manually before a new Start.",
       "package_kind": "zip",
-      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.20-plugins/jack_ventura_plugin-0.3.0-dev.15.zip",
-      "sha256_hex": "55b25be548a84654df4727e1d6a5e44e85abcc26c6db1f6ab6cc3bf9cff405fe"
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.21-plugins/jack_ventura_plugin-0.3.0-dev.16.zip",
+      "sha256_hex": "f9882b7688d0c5680ce9f901f1a4bb4e6fe650800dc81df7ea62ce1e67df7617"
     },
     {
-      "id": "saint-julia-dev6-test",
+      "id": "saint-julia-dev7-test",
       "plugin_id": "hivra.contract.saint-julia.v1",
-      "display_name": "Saint Julia 0.1.0-dev.6 (Test)",
-      "version": "0.1.0-dev.6",
+      "display_name": "Saint Julia 0.1.0-dev.7 (Test)",
+      "version": "0.1.0-dev.7",
       "channel": "test",
-      "description": "Manage long and short setups independently in BingX Hedge Mode. After a confirmed exit, Saint Julia clears remaining orders from its run on that side. A new Start grants cancellation authority.",
+      "description": "Hivra v1.0.7-test7 and its executor required. Checks both sides after restart. A new Start leaves earlier orders and positions under manual management.",
       "package_kind": "zip",
-      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.20-plugins/saint_julia_plugin-0.1.0-dev.6.zip",
-      "sha256_hex": "910aa08d98cfebad1d3e24ad65f65443bc9cccc13cbd1d671dc478fb8f042950"
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.21-plugins/saint_julia_plugin-0.1.0-dev.7.zip",
+      "sha256_hex": "84a8d89798d2072a089cb437ba891fe7040f07a6c689a0f2283ee509c49f2760"
     }
   ],
   "signatures": [
     {
       "algorithm": "ed25519",
       "key_id": "f4757da54ecb6f16431bcfb4fcc947633d6f68c9b4576b69ddb61fc4fe2de7a3",
-      "signature_hex": "7db16cc2dce8920ff815768a95eba4344c9efe4a14f3df4bab59d4f3ba9418136d9c3e96c3a34b49027e1ac1b21cdddace4e19b5a38403ca9ba2e33b8a0d560b"
+      "signature_hex": "f09607c45445d7f671a39cd539e2c992aca4f6e67eb717bf68679a5cedda57a8f02509f59205b8c83875c3398473f9229fe90a12ab88c7bf60d3f60995112b0f"
     }
   ]
 }

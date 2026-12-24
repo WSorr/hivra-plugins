@@ -402,6 +402,7 @@ function proveRestart() {
   assert.equal(venue.orderWrites.length, 2);
   assert(firstAssignment.every(order => order.status === 'NEW'));
 
+  const earlier = firstAssignment.map(order => JSON.stringify(order));
   const evidence = surface.state().first_sweep;
   assert(!('vps_assignment' in evidence) && !('generation' in evidence));
 
