@@ -7,16 +7,18 @@ const modulePath = process.argv[2];
 assert(modulePath, 'Pass the mock WASM module');
 const wasm = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(modulePath))).exports;
 const pluginId = process.env.JACK_PLUGIN_ID ?? 'hivra.contract.jack-ventura-first-sweep-mock.v1';
-const generation = 'a'.repeat(64);
 const venue = new Venue();
 venue.rejectFrame = '15m';
 const entryOnly = process.env.JACK_ENTRY_ONLY === '1';
 
+let invocation = 0;
 function invoke(action, current, now, execution = {}, more = {}) {
+  if (!more.result) invocation++;
   const input = Buffer.from(JSON.stringify({
     api_version: 2, schema_version: 1, host_method: 'workspace',
     plugin_id: pluginId, action, state: current?.state ?? null,
-    context: current?.context ?? null, observed_at_ms: now, execution, ...more,
+    context: current?.context ?? null, observed_at_ms: now, ...more,
+    execution: {...(more.execution ?? execution), invocation_id:invocation.toString(16).padStart(64,'0')},
   }));
   const ptr = wasm.hivra_alloc_v1(input.length);
   assert(ptr);
@@ -53,9 +55,9 @@ const settings = {
 let output = invoke('open', null, venue.now);
 output = drain(invoke('connect', output, venue.now, {}, {settings}), {});
 assert(output.view.schedule.access.network.every(rule => rule.origin === origin));
-const execution = {running:true, runner_generation:generation, scope:output.view.schedule};
+const execution = {running:true, continuing:true, scope:output.view.schedule};
 output = invoke('start_first_sweep', output, venue.now,
-  {...execution, preparing_start:true}, {settings});
+  {...execution, continuing:false, preparing_start:true}, {settings});
 
 for (let i=0; i<35 && !armedZone(output.state.first_sweep); i++) {
   venue.now += 5000;
@@ -64,7 +66,12 @@ for (let i=0; i<35 && !armedZone(output.state.first_sweep); i++) {
 const watched = armedZone(output.state.first_sweep, true);
 assert(watched && watched.buy, JSON.stringify(output.view));
 assert.equal(venue.sent.length, 0, 'No order before the first crossing');
-assert.equal(output.state.first_sweep.review.frames['15m'].calculation.last_open, null);
+const rejectedFrame = output.state.first_sweep.review.frames['15m'];
+if (entryOnly) {
+  assert.equal(rejectedFrame, undefined, 'Entry-only uses only the selected entry timeframe');
+} else {
+  assert.equal(rejectedFrame.calculation.last_open, null);
+}
 const line = watched.line;
 if (process.env.JACK_STAGE_ONE_CANDLE_LAG === '1') {
   const span = 4 * 3600000;
@@ -205,11 +212,11 @@ if (process.env.JACK_STAGE_ONE_EXIT === '1') {
   console.log('PASS: two staged trades in one Start: partial entry → SL, then new crossing → TP; residual orders cancelled');
   process.exit(0);
 }
-const restarted = {...execution, runner_generation:'b'.repeat(64)};
+const restarted = {...execution, continuing:true, reconcile:true};
 venue.now += 5000;
 output = drain(invoke('first_sweep_cycle', output, venue.now, restarted), restarted);
 assert.equal(venue.sent.length, 7, 'Restart must not mutate old orders');
-assert(output.state.blocked_symbols.includes(symbol));
-assert.equal(output.state.first_sweep.stage_one, undefined);
-assert.match(output.view.message, /manual management/i);
-console.log(`PASS: MARKET and two limits, exact reconciliation, no duplicate, manual ownership after restart; lost replies=${venue.mode === 'lost'}`);
+assert(!output.state.blocked_symbols.includes(symbol));
+assert(output.state.first_sweep.stage_one);
+assert.doesNotMatch(output.view.message, /manual management/i);
+console.log(`PASS: MARKET and two limits, exact reconciliation, no duplicate, confirmed resume after replacement; lost replies=${venue.mode === 'lost'}`);

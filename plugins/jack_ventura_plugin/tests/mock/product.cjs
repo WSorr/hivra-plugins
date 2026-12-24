@@ -230,12 +230,13 @@ function workspace(venue, preferences = {}, {
   const wasm = new WebAssembly.Instance(wasmModule).exports;
   assert.equal(wasm.hivra_plugin_abi_version(), 2);
   let state = null, context = null, view, execution = {};
-  let assignment = 0;
+  let invocation = 0;
   function call(action, more = {}) {
     const input = {
       api_version:2, schema_version:1, host_method:'workspace',
       plugin_id:pluginId, action, observed_at_ms:venue.now,
-      execution, state, context, ...more,
+      state, context, ...more,
+      execution:{...(more.execution ?? execution), invocation_id:invocation.toString(16).padStart(64,'0')},
     };
     const bytes = Buffer.from(JSON.stringify(input));
     const ptr = wasm.hivra_alloc_v1(bytes.length);
@@ -250,6 +251,7 @@ function workspace(venue, preferences = {}, {
     finally { wasm.hivra_dealloc_v1(out,size); }
   }
   function advance(action, more) {
+    invocation++;
     let output = call(action, more);
     for (let i=0;;i++) {
       assert(i<100);
@@ -289,30 +291,33 @@ function workspace(venue, preferences = {}, {
     ...Object.fromEntries(view.fields.map(field => [field.id,field.value])),
     zone_timeframe:'5m',entry_margin:1,...preferences,symbol,
   });
-  const start = (symbol, generation = 'b') => {
+  const start = symbol => {
     const settings = confirm(symbol);
     const scope = structuredClone(view.schedule);
     if (legacyAccess) {
       for (const rule of scope.access.network) rule.methods = rule.methods.filter(method => method !== 'DELETE');
     }
-    // VPS setup prepares the assignment in a separate process from the worker.
     const startAction = view.actions.find(action => action.host === 'workspace.start')?.id;
     assert(startAction);
     const next = {
-      enabled:true, running:true, runner_generation:generation.repeat(64),
-      runner_assignment:(++assignment).toString(16).padStart(64, '0'),
+      enabled:true, running:true, continuing:true,
       scope:{...scope, start_action:startAction},
     };
-    advance(startAction,{settings,execution:{...next,runner_generation:'a'.repeat(64),preparing_start:true}});
+    advance(startAction,{settings,execution:{...next,continuing:false,preparing_start:true}});
     execution = next;
     return advance('open');
   };
   return {
     call, advance, start, view:()=>view, state:()=>state, confirm,
-    run(){ venue.now += 5000; return advance(view.schedule.action); },
-    stop(){ execution = {...execution,enabled:false,running:false,revoked:true}; return advance('open'); },
-    processRestart(grant = execution.runner_assignment) {
-      execution = {...execution, runner_generation:'f'.repeat(64), runner_assignment:grant};
+    run(){
+      venue.now += 5000;
+      const result = advance(view.schedule.action);
+      delete execution.reconcile;
+      return result;
+    },
+    stop(){ execution = {...execution,enabled:false,running:false,revoked:true,continuing:false}; return advance('open'); },
+    processRestart(continuing = true) {
+      execution = {...execution, continuing, reconcile:true};
       venue.backgroundSlot = null;
     },
   };
@@ -453,11 +458,11 @@ function proveSweep(buy, depthVolume = true, profileFailure = false) {
   s.advance('open');
   assert(s.view().actions.some(a=>a.id==='start_jack'));
   assert(s.view().fields.some(f=>f.id==='symbol'));
-  s.start('DOGE-USDT', 'e');
+  s.start('DOGE-USDT');
   for (let i=0;i<3;i++) s.run();
   assert.match(s.view().message,/An earlier order still requires manual management/);
   assert.equal(venue.sent.length,sent,'Start on the same contract cannot adopt old exposure');
-  s.start('ETH-USDT','c');
+  s.start('ETH-USDT');
   assert.match(s.view().summary,/ETH-USDT/);
   assert.doesNotMatch(s.view().message,/DOGE-USDT|Earlier assignments/);
   assert.equal(venue.sent.length,sent);
@@ -556,13 +561,20 @@ function proveRestartAndSameContractClear() {
   waitForCycles(s,()=>venue.sent.length===1,150);
   const first = venue.orders.get(venue.sent[0]);
   const firstBefore = JSON.stringify(first);
+  const atRestart = venue.calls.length;
   s.processRestart();
   for(let i=0;i<5;i++) s.run();
   assert.equal(venue.sent.length,1);
   assert.equal(JSON.stringify(first),firstBefore);
-  assert.match(s.view().message,/remain manual/);
+  assert.doesNotMatch(s.view().message,/remain manual/);
+  assert(venue.calls.slice(atRestart).some(call => call.path.endsWith('/trade/order') && call.orderId === first.orderID));
+  const reads = venue.calls.length;
+  s.processRestart(false);
+  s.run();
+  assert.equal(venue.calls.length,reads);
+  assert.match(s.view().message,/saved Start could not be confirmed/);
 
-  s.start('DOGE-USDT','f');
+  s.start('DOGE-USDT');
   s.run();
   assert.match(s.view().message,/earlier order still requires manual management/i);
   assert.equal(venue.sent.length,1);
