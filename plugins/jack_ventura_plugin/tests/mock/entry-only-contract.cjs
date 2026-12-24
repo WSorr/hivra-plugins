@@ -23,11 +23,14 @@ function session({mode = sweep, tf = '4h', instrument = symbol, savedSymbol = in
     margin:6.9, entry_margin:1, entry_mode:mode};
   let state, context, view, execution = {};
 
+  let invocation = 0;
   function invoke(action, more = {}) {
+    if (!more.result) invocation++;
     const input = {
       api_version:2, schema_version:1, host_method:'workspace', plugin_id:pluginId,
       action, state:state ?? null, context:context ?? null,
-      observed_at_ms:venue.now, execution, ...more,
+      observed_at_ms:venue.now, ...more,
+      execution: {...(more.execution ?? execution), invocation_id:invocation.toString(16).padStart(64,'0')},
     };
     const bytes = Buffer.from(JSON.stringify(input));
     const ptr = wasm.hivra_alloc_v1(bytes.length);
@@ -74,9 +77,9 @@ function session({mode = sweep, tf = '4h', instrument = symbol, savedSymbol = in
   run('open');
   run('connect', {settings:{...settings, symbol:savedSymbol}});
   const beforeStart = view;
-  execution = {enabled:true, running:true, runner_generation:'b'.repeat(64), scope:view.schedule};
+  execution = {enabled:true, running:true, continuing:true, scope:view.schedule};
   const preparation = invoke('start_first_sweep', {
-    execution:{runner_generation:execution.runner_generation, preparing_start:true},
+    execution:{preparing_start:true},
     settings:{...settings, ...startGeometry}
   });
   assert.deepEqual(accept(preparation), [], 'Local Start must finish without capability requests');
@@ -86,9 +89,10 @@ function session({mode = sweep, tf = '4h', instrument = symbol, savedSymbol = in
     venue, tick, frame, beforeStart, state:() => state.first_sweep, view:() => view,
     invoke, run, checkpoint:() => state,
     reload() { run('open'); },
-    restart() {
-      execution = {...execution, runner_generation:'c'.repeat(64)};
+    restart(continuing = true) {
+      execution = {...execution, continuing, reconcile:true};
       tick();
+      delete execution.reconcile;
     },
     ready() {
       for (let i = 0; i < 80; i++) {
@@ -303,11 +307,11 @@ test('DOGE 5m 18:28 preserves the expired preflight and the quote after it', () 
   assert.deepEqual(entry.outside, episode.outside);
   assert.deepEqual(entry.inside, episode.inside);
   assert.equal(entry.market.status, 'not_sent');
-  assert.match(entry.market.reason, /Final quote and order sizing check.*Preflight outlived/);
+  assert.match(entry.market.reason, /Final quote and order sizing check.*The entry evidence expired during preflight/);
   replayQuote(s, episode.after);
   s.reload();
   assert.match(s.view().message, /Waiting/);
-  assert.match(s.view().details, /MARKET not sent.*Preflight outlived/);
+  assert.match(s.view().details, /MARKET not sent.*The entry evidence expired during preflight/);
   assert.deepEqual(lastEntry(s).after, [episode.after]);
 });
 
@@ -354,10 +358,13 @@ test('DOGE 5m 18:36 records a first observation inside and keeps the reason on r
   assert.match(entry.market.reason, /first observed quote.*already inside/);
   assert.equal(s.state().entry_journal.decisions.length, 1);
   assert.deepEqual(types(s), []);
+  const history = structuredClone(s.state().entry_journal.quotes);
   s.restart();
   s.reload();
-  assert.deepEqual(s.state().entry_journal.quotes, []);
-  assert.deepEqual(lastEntry(s), entry);
+  const latest = {at:s.venue.now, bid:s.venue.bid, ask:s.venue.ask};
+  assert.deepEqual(s.state().entry_journal.quotes, [...history, latest]);
+  assert.deepEqual(lastEntry(s), {...entry, after:[episode.after, latest]});
+  assert.deepEqual(types(s), []);
   assert.match(s.view().details, /MARKET not sent.*already inside/);
 });
 
@@ -423,7 +430,7 @@ test('Start replaces a saved Present / 3 snapshot on the same symbol and timefra
       {buy, origin_ms, known_ms, line, far}, {previous:saved.quotes[index], entered},
     ]
   );
-  s.run('start_first_sweep', {execution:{preparing_start:true, runner_generation:'e'.repeat(64)}});
+  s.run('start_first_sweep', {execution:{preparing_start:true, continuing:false}});
   assert.equal(s.state().review.config.visible_levels, 50);
   assert.equal(s.state().review.config.historical, true);
   assert.equal(s.frame().calculation.last_open, null);
@@ -484,7 +491,7 @@ test('Start and same-symbol Restart apply the displayed zone calculation setting
   assert.match(view.message, /Detection length 7 · Cluster margin 6\.9/);
   for (const [id, value] of Object.entries(saved)) assert.equal(confirmed[id], value);
   const execution = {running:true, enabled:true, preparing_start:true,
-    runner_generation:'e'.repeat(64), scope:view.schedule};
+    continuing:false, scope:view.schedule};
   assert.notEqual(s.invoke(action.id, {execution, settings:{...confirmed, margin:8.2}}).status, 'executed');
   s.run(action.id, {execution, settings:confirmed});
   assertGeometry(saved);
@@ -753,7 +760,7 @@ test('Restart carries the reviewed settings in the host confirmation', () => {
   );
   for (const [key, value] of Object.entries(draft)) assert.equal(confirmed[key], value, key);
   const execution = {running:true, enabled:true, preparing_start:true,
-    runner_generation:'e'.repeat(64), scope:view.schedule};
+    continuing:false, scope:view.schedule};
   for (const settings of [{}, {...confirmed, zone_timeframe:'4h'}, {...confirmed, entry_mode:'One limit'}]) {
     const denied = s.invoke(action.id, {execution, settings});
     assert.notEqual(denied.status, 'executed');
@@ -784,7 +791,7 @@ test('manual cleanup permits a second entry without replacing the runner', () =>
   assert(orders(s).slice(3).every(order => order.side === 'SELL'));
 });
 
-test('new runner generation takes no authority over a partial old entry', () => {
+test('confirmed continuity retains the partial entry across recovery', () => {
   const s = session();
   buy(s, s.ready().lower.line);
   const before = JSON.stringify(orders(s));
@@ -792,5 +799,5 @@ test('new runner generation takes no authority over a partial old entry', () => 
   s.reload();
   for (let i=0; i<3; i++) s.tick();
   assert.equal(JSON.stringify(orders(s)), before);
-  assert.match(s.view().message, /manual management/);
+  assert.doesNotMatch(s.view().message, /manual management/);
 });

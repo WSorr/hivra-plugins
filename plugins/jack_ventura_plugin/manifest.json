@@ -1,7 +1,7 @@
 {
   "schema": "hivra.plugin.manifest",
   "version": 1,
-  "release_version": "0.3.0-dev.15",
+  "release_version": "0.3.0-dev.16",
   "plugin_id": "hivra.contract.jack-ventura.v1",
   "display_name": "Jack Ventura",
   "icon_path": "plugin/icon.png",

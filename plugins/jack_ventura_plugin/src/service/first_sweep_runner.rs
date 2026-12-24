@@ -8,8 +8,8 @@ use super::first_sweep::round_entry_price;
 use super::first_sweep::StageOnePlan;
 use super::first_sweep::{Crossing, Ladder, Leg, Managed, PositionSide, Quote, Status};
 use super::{
-    access, hash, number, runner_generation, service_response, text, uri, Checkpoint, Invocation,
-    PackageOutput, CONTRACT, ENTRY_BOOK, OPEN, ORDER, POSITIONS, R,
+    access, hash, number, service_response, text, uri, Checkpoint, Invocation, PackageOutput,
+    CONTRACT, ENTRY_BOOK, OPEN, ORDER, POSITIONS, R,
 };
 #[cfg(feature = "jack-product")]
 use crate::paper::early_depth::{zone_stop_trigger, EntryProfile};
@@ -92,9 +92,8 @@ const PRODUCT_MANUAL: &str = "Earlier orders and positions remain manual. You ca
 #[derive(Serialize, Deserialize)]
 pub(super) struct Runner {
     review: Review,
-    generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    vps_assignment: Option<String>,
+    order_seed: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(
         feature = "live-first-sweep-v2-entry-only",
@@ -415,7 +414,7 @@ impl Step {
 
 #[derive(Serialize, Deserialize)]
 struct Pending {
-    generation: String,
+    invocation: String,
     revision: u64,
     request_id: String,
     step: Step,
@@ -524,7 +523,7 @@ pub(super) fn entry_fields(settings: &Settings, draft: bool) -> [Value; 2] {
 }
 
 impl Runner {
-    fn new(c: &Checkpoint, generation: Option<&str>) -> R<Self> {
+    fn new(c: &Checkpoint, seed: Option<&str>) -> R<Self> {
         let settings = &c.engine.settings;
         let review = if ENTRY_ONLY {
             Review::for_entry(settings)?
@@ -549,8 +548,7 @@ impl Runner {
         };
         Ok(Self {
             review,
-            generation: generation.map(str::to_owned),
-            vps_assignment: None,
+            order_seed: seed.map(str::to_owned),
             zone_watches: Vec::new(),
             last_quote: None,
             entry_journal: EntryJournal::default(),
@@ -1288,7 +1286,7 @@ impl Runner {
     fn switch_action(&self) -> Option<String> {
         let next = self.next_assignment.as_ref()?;
         let confirmation = hash(&json!([
-            self.generation,
+            self.order_seed,
             next.settings,
             next.account.account_id
         ]));
@@ -3041,6 +3039,10 @@ fn verify_manual(
             }
             c.first_sweep_manual.remove(symbol);
             c.blocked_symbols.remove(symbol);
+            if !c.new_entries && runner.has_open_authority() {
+                // A manual close is final only after both orders and positions are clear.
+                *runner = Runner::new(c, None)?;
+            }
             c.new_entries = PRODUCT;
             runner.zone_watches.clear();
             runner.note = if PRODUCT {
@@ -3640,10 +3642,10 @@ fn receive(
             {
                 return Err("The quote left the entry side during preflight".into());
             }
-            let generation = runner
-                .generation
+            let order_seed = runner
+                .order_seed
                 .as_deref()
-                .ok_or("Runner identity is unavailable")?;
+                .ok_or("Missing order identity for this strategy")?;
             let mut sizing = crate::State::new(c.engine.settings.clone());
             #[cfg(feature = "jack-product")]
             if SAINT_JULIA {
@@ -3669,7 +3671,7 @@ fn receive(
                     &sizing,
                     candidate.zone,
                     new_quote,
-                    generation,
+                    order_seed,
                     c.assignment_revision,
                     now,
                 )?;
@@ -3731,7 +3733,7 @@ fn receive(
                     .target
                     .ok_or("A resting limit requires a ready target")?,
                 new_quote,
-                generation,
+                order_seed,
                 c.assignment_revision,
                 now,
             )?;
@@ -4949,15 +4951,12 @@ pub(super) fn handles(action: &str, c: &Checkpoint) -> bool {
 
 pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutput> {
     let execution = input.execution.as_ref().unwrap_or(&Value::Null);
-    let generation = runner_generation(execution);
+    let invocation = super::workspace_identifier(&execution["invocation_id"])
+        .ok_or("Missing workspace invocation")?;
     let granted_access = &execution["scope"]["access"];
     let current_access = granted_access == &access(true);
-    let vps_assignment = if SAINT_JULIA {
-        super::workspace_identifier(&execution["runner_assignment"])
-    } else {
-        None
-    };
-    let active = execution["running"] == true
+    let active = execution["continuing"] == true
+        && execution["running"] == true
         && execution["scope"]["action"] == CYCLE
         && (current_access || (PRODUCT && granted_access == &super::trade_access(true, false)));
     let action = input.action.as_str();
@@ -5083,10 +5082,8 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         }
         c.observation = None;
         c.sweep_assignment = false;
-        // VPS setup prepares Start before the serving process exists.
-        // Only the first authorized cycle binds a fresh product assignment.
-        let mut runner = Runner::new(&c, if PRODUCT { None } else { generation })?;
-        runner.vps_assignment = vps_assignment.map(str::to_owned);
+        // Seed exchange client IDs once per strategy, independent of later invocations.
+        let mut runner = Runner::new(&c, Some(invocation))?;
         runner.entry_journal = journal.unwrap_or_default();
         if let Some(review) = review.filter(|review| {
             // A Present/3 or different-timeframe snapshot cannot supply the
@@ -5105,8 +5102,6 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         .first_sweep
         .take()
         .ok_or("First Sweep has not been started")?;
-    let different_assignment = vps_assignment != runner.vps_assignment.as_deref();
-    let same_vps_assignment = active && vps_assignment.is_some() && !different_assignment;
     let expected_legs = if c.engine.settings.entry_mode == EntryMode::OneLimit {
         1
     } else {
@@ -5148,10 +5143,6 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     }
     let mut managed_book_at = None;
     let mut settling_switch = false;
-    let can_prepare = (active || execution["enabled"] == true)
-        && generation.is_some()
-        && !different_assignment
-        && runner.generation.as_deref() == generation;
     // The local host commits the assignment and grant together after Start.
     // Confirm limits for a different contract only in the authorized cycle.
     let contract_changed = c
@@ -5169,7 +5160,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         START | "open" => None,
         _ if switching => None,
         PREPARE_SWITCH => {
-            if !can_prepare {
+            if !active {
                 return Err("Wait for the current runner to reconnect before Restart".into());
             }
             let updates = input
@@ -5200,11 +5191,12 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             None
         }
         CHECK_MANUAL => {
-            let generation = generation.ok_or("The runner identity is unavailable")?;
             if execution["enabled"] != true {
                 return Err("Allow read-only account verification first".into());
             }
-            bind_generation(&mut c, &mut runner, generation, false)?;
+            if !active && !c.blocked_symbols.contains(&c.engine.settings.symbol) {
+                remember_manual_handoff(&mut c, &runner);
+            }
             if !c.blocked_symbols.contains(&c.engine.settings.symbol) {
                 return Err("This contract is not waiting for manual close".into());
             }
@@ -5221,16 +5213,12 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 ))
             }
         }
-        CYCLE if !active || generation.is_none() => {
-            runner.zone_watches.clear();
-            runner
-                .entry_journal
-                .not_sent("Runner authority ended during the checks before submission".into());
-            runner.note = "Blocked · runner authority is unavailable.".into();
-            None
-        }
-        CYCLE if different_assignment => {
-            runner.note = "Blocked · the VPS permission differs from the saved Start.".into();
+        CYCLE if !active || runner.order_seed.is_none() => {
+            // Keep unresolved deliveries available for an owner-directed manual
+            // check. An unconfirmed Start must never dispatch or forget a leg.
+            remember_manual_handoff(&mut c, &runner);
+            c.new_entries = false;
+            runner.note = "Blocked · the saved Start could not be confirmed. Verify earlier orders before a new Start.".into();
             None
         }
         CYCLE => {
@@ -5239,32 +5227,37 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 runner.rotate_side();
                 runner.add_on_preflight_quote = None;
             }
-            if runner.pending_id.is_some() {
+            let interrupted = runner.pending_id.is_some();
+            if interrupted {
                 runner
                     .entry_journal
                     .not_sent("The next cycle started before the checks completed".into());
             }
-            let released_to_manual = bind_generation(
-                &mut c,
-                &mut runner,
-                generation.unwrap(),
-                same_vps_assignment,
-            )?;
-            if released_to_manual
-                || (!c.new_entries && runner.managed.is_none() && {
-                    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
-                    {
-                        runner.stage_one.is_none()
-                    }
-                    #[cfg(not(any(
-                        feature = "live-first-sweep-mock",
-                        feature = "live-first-sweep-v2"
-                    )))]
-                    {
-                        true
-                    }
-                })
-            {
+            if execution["reconcile"] == true || interrupted {
+                // Incomplete reads are disposable. Retain delivery evidence and
+                // reconcile resting orders by exchange ID before another entry.
+                runner.pending_id = None;
+                runner.history_read = None;
+                runner.last_quote = None;
+                runner.interrupt_observation();
+                #[cfg(feature = "jack-product")]
+                {
+                    runner.finished_sweep_read = None;
+                }
+            }
+            if !c.new_entries && runner.managed.is_none() && {
+                #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
+                {
+                    runner.stage_one.is_none()
+                }
+                #[cfg(not(any(
+                    feature = "live-first-sweep-mock",
+                    feature = "live-first-sweep-v2"
+                )))]
+                {
+                    true
+                }
+            } {
                 None
             } else if PRODUCT && c.blocked_symbols.contains(&c.engine.settings.symbol) {
                 if c.first_sweep_manual.contains_key(&c.engine.settings.symbol) {
@@ -5391,9 +5384,6 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             }
         }
         RESULT => {
-            if different_assignment {
-                return Err("The receipt belongs to a different VPS assignment".into());
-            }
             let context: Pending = serde_json::from_str(
                 input
                     .context
@@ -5408,7 +5398,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             let checking_manual = matches!(context.step, Step::VerifyManual(..));
             settling_switch = matches!(context.step, Step::PrepareInstrument(_));
             if if settling_switch {
-                !can_prepare
+                !active
             } else if checking_manual {
                 if PRODUCT {
                     !active
@@ -5418,11 +5408,10 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             } else {
                 !active
             } {
-                return Err("The runner does not have authority for this receipt".into());
+                return Err("The exchange receipt is outside the active workflow".into());
             }
-            if Some(context.generation.as_str()) != generation
+            if context.invocation != invocation
                 || context.revision != c.assignment_revision
-                || runner.generation.as_deref() != generation
                 || result["id"] != context.request_id
                 || (if settling_switch {
                     &runner.switch_request_id
@@ -5432,7 +5421,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
                 .as_deref()
                     != Some(context.request_id.as_str())
             {
-                return Err("The receipt belongs to a previous or unauthorized runner".into());
+                return Err("The receipt belongs to a different invocation or strategy".into());
             }
             if let Step::Exact(selector)
             | Step::Protect(selector)
@@ -5548,7 +5537,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         runner.entry_journal.dispatch_requested();
     }
     let zip_context = request.as_ref().map(|(step, request)| Pending {
-        generation: generation.unwrap().to_string(),
+        invocation: invocation.to_owned(),
         revision: c.assignment_revision,
         request_id: text(&request["id"]).unwrap(),
         step: step.clone(),
@@ -5587,17 +5576,9 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     };
     let runner = c.first_sweep.as_ref().unwrap();
     let symbol = &c.engine.settings.symbol;
-    // Open projects the same ownership boundary as the scheduled cycle.
-    // Leave the checkpoint and handoff transition to that cycle.
-    let previous_runner = generation
-        .zip(runner.generation.as_deref())
-        .is_some_and(|(current, previous)| current != previous);
-    let manual_management = c.blocked_symbols.contains(symbol)
-        || (action == "open"
-            && (different_assignment
-                || previous_runner && !same_vps_assignment
-                || PRODUCT && !active)
-            && runner.has_open_authority());
+    let manual_management = !(action == CYCLE && !active)
+        && (c.blocked_symbols.contains(symbol)
+            || (action == "open" && !active && runner.has_open_authority()));
     let mut view = runner.status(
         &c.engine.settings,
         active,
@@ -5609,7 +5590,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
         c.new_entries,
         now,
     );
-    if can_prepare && !PRODUCT {
+    if active && !PRODUCT {
         runner.assignment_controls(&mut view, &c.engine.settings);
     }
     if !PRODUCT
@@ -5746,63 +5727,6 @@ fn manual_stage_orders(plan: &StageOnePlan, _symbol: &str) -> Vec<UnresolvedOrde
         }
     }
     unresolved
-}
-
-fn bind_generation(
-    c: &mut Checkpoint,
-    runner: &mut Runner,
-    generation: &str,
-    same_vps_assignment: bool,
-) -> R<bool> {
-    let previous = runner.generation.replace(generation.into());
-    if previous.as_deref().is_none_or(|value| value == generation) {
-        return Ok(false);
-    }
-    if same_vps_assignment {
-        // A new serving process must reconcile saved deliveries with fresh
-        // reads. Keep both sides and their order identities in the checkpoint.
-        runner.pending_id = None;
-        runner.history_read = None;
-        runner.last_quote = None;
-        runner.interrupt_observation();
-        #[cfg(feature = "jack-product")]
-        {
-            runner.finished_sweep_read = None;
-        }
-        return Ok(false);
-    }
-    runner.entry_journal.end_assignment();
-    if PRODUCT {
-        c.new_entries = false;
-    }
-    remember_manual_handoff(c, runner);
-    if runner.has_open_authority() {
-        runner.note = MANUAL_MANAGEMENT.into();
-    }
-    runner.managed = None;
-    #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
-    {
-        runner.stage_one = None;
-    }
-    runner.zone_watches.clear();
-    runner.last_quote = None;
-    runner.history_read = None;
-    #[cfg(feature = "jack-product")]
-    {
-        if let Some(side) = &mut runner.dual_side {
-            side.plan = None;
-        }
-        runner.pre_entry_profile = None;
-        runner.add_on_preflight_quote = None;
-        runner.finished_sweep_read = None;
-    }
-    runner.next_assignment = None;
-    runner.switch_request_id = None;
-    c.assignment_revision = c
-        .assignment_revision
-        .checked_add(1)
-        .ok_or("Runner revision exhausted")?;
-    Ok(true)
 }
 
 pub(super) fn detach(c: &mut Checkpoint) {

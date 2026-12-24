@@ -1,6 +1,6 @@
 [package]
 name = "hivra_saint_julia_plugin"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 edition = "2021"
 license.workspace = true
 publish = false

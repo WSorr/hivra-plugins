@@ -259,11 +259,11 @@ module.exports = ({session, venueCode, orders, types, test, hybrid}) => {
     assert.equal(x.s.venue.sent.length, 1);
   });
 
-  test('Hybrid keeps exact Hedge order scope for manual verification after a restart', () => {
+  test('Hybrid keeps exact Hedge order scope for manual verification after loss of assignment continuity', () => {
     const x = scenario({dualSidePosition:true, instrument:'THETA-USDT'});
     const s = x.s;
-    s.restart();
-    assert.match(s.view().message, /manual management/);
+    s.restart(false);
+    assert.match(s.view().message, /saved Start could not be confirmed/);
     const [previous] = s.checkpoint().first_sweep_manual['THETA-USDT'].unresolved;
     assert.equal(previous.position_side, 'SHORT');
     s.run('check_manual_close');
@@ -440,13 +440,13 @@ module.exports = ({session, venueCode, orders, types, test, hybrid}) => {
     assert.match(x.s.view().details, /price reached the passive limit/);
   });
 
-  for (const action of ['Stop','Restart']) {
+  for (const action of ['Stop','Unconfirmed Start']) {
     test('Hybrid ' + action + ' leaves existing fill under manual management and ends profile retries', () => {
       const x = scenario({fault:'429'});
       x.freeze(); x.confirm();
       assert.equal(x.readings.length, 1);
       if (action === 'Stop') x.s.run('stop');
-      else x.s.restart();
+      else x.s.restart(false);
       x.confirm(firstProfileAt + 20000);
       assert.equal(x.readings.length, 1);
       assert.deepEqual(types(x.s), ['LIMIT']);

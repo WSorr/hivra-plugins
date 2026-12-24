@@ -402,14 +402,41 @@ function proveRestart() {
   assert.equal(venue.orderWrites.length, 2);
   assert(firstAssignment.every(order => order.status === 'NEW'));
 
-  // The host may adopt a grant before the package finishes preparing Start.
+  const earlier = firstAssignment.map(order => JSON.stringify(order));
+  const evidence = surface.state().first_sweep;
+  assert(!('vps_assignment' in evidence) && !('generation' in evidence));
+
+  const originalOrderSeed = evidence.order_seed;
+  assert(originalOrderSeed);
+  // An enabled schedule alone does not confirm the saved Start.
   const beforeDifferentGrant = venue.calls.length;
-  surface.processRestart('9'.repeat(64));
+  surface.processRestart(false);
   surface.run();
   assert.equal(venue.calls.length, beforeDifferentGrant);
-  assert.match(surface.view().message, /VPS permission differs/);
+  assert.match(surface.view().message, /saved Start could not be confirmed/);
 
-  surface.start(venue.symbol, 'f');
+  assert.deepEqual(orderRows(), expectedRows);
+
+  // The replacement is a new strategy. Neither old side may be adopted or cancelled.
+  venue.contracts = [venue.symbol, 'ZIL-USDT'];
+  const settings = surface.confirm('ZIL-USDT');
+  settings.zone_timeframe = '4h';
+  const start = surface.view().actions.find(action=>action.host==='workspace.start');
+  assert(start);
+  surface.advance(start.id,{settings, execution:{preparing_start:true, continuing:false}});
+  const replacement = surface.state();
+  assert.equal(replacement.engine.settings.symbol,'ZIL-USDT');
+  assert.equal(replacement.engine.settings.zone_timeframe,'4h');
+  const retained = replacement.first_sweep_manual[venue.symbol].unresolved;
+  assert.deepEqual(retained.map(item => [item.position_side, item.leg.exchange_id]).sort(),expectedRows);
+  assert.deepEqual(firstAssignment.map(order => JSON.stringify(order)), earlier);
+  assert.equal(venue.orderWrites.length, 2);
+  assert.equal(venue.calls.length, beforeDifferentGrant);
+  assert.notEqual(replacement.first_sweep.order_seed, originalOrderSeed);
+  assert.equal(replacement.first_sweep.stage_one, undefined);
+  assert.equal(replacement.first_sweep.dual_side.plan, null);
+
+  surface.start(venue.symbol);
   firstAssignment[0].status = 'CANCELLED';
   for (let cycle = 0; cycle < 6; cycle++) surface.run();
   assert.equal(venue.singleLimits.length, 2, 'The surviving order from the earlier pair blocks a new assignment');
