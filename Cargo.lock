@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "hivra_jack_ventura_plugin"
-version = "0.3.0-dev.14"
+version = "0.3.0-dev.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "hivra_moltbook_ambassador_draft_plugin"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "hivra_saint_julia_plugin"
-version = "0.1.0-dev.5"
+version = "0.1.0-dev.6"
 dependencies = [
  "serde",
  "serde_json",

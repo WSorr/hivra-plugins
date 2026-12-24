@@ -1,9 +1,10 @@
 {
   "schema": "hivra.plugin.manifest",
   "version": 1,
-  "release_version": "0.3.0-dev.14",
+  "release_version": "0.3.0-dev.15",
   "plugin_id": "hivra.contract.jack-ventura.v1",
   "display_name": "Jack Ventura",
+  "icon_path": "plugin/icon.png",
   "wasm_module": "hivra_jack_ventura_plugin.wasm",
   "capabilities": [
     "credentials.use",

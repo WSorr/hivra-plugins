@@ -22,7 +22,7 @@ Core app runtime, ledger, and host execution stay in the main Hivra repository.
 - `catalog/`: source catalog consumed by Hivra app (`plugin_catalog.json`).
 - `plugins/`: plugin sources and per-plugin manifests.
 - `scripts/`: local build/packaging scripts.
-- `dist/plugins/`: generated plugin zip artifacts (`plugin/manifest.json` + `plugin/module.wasm`).
+- `dist/plugins/`: generated plugin zip artifacts with a manifest, WASM module and optional local PNG icon.
 
 ## Quick start
 
@@ -94,16 +94,16 @@ reads directly. Until those files exist, keep the previous catalog live.
 
 ## Included plugins
 
-The default Discovery cards are Moltbook Ambassador 0.8.6 and Capsule Chat
-0.2.3 from `v0.2.17-plugins`. Jack Ventura 0.2.10 is no longer listed in
+The default Discovery cards are Moltbook Ambassador 0.8.7 and Capsule Chat
+0.2.3 from `v0.2.20-plugins`. Jack Ventura 0.2.10 is no longer listed in
 Discovery; its published package remains available.
 In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog → Install.
 Local ZIP installation remains a development path.
 
 For Jack testing, refresh Discovery and select
-**Jack Ventura 0.3.0-dev.14 (Test)**.
+**Jack Ventura 0.3.0-dev.15 (Test)**.
 The card installs the signed catalog's pinned
-[Jack Ventura 0.3.0-dev.14 package](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.14),
+[Jack Ventura 0.3.0-dev.15 package](https://github.com/WSorr/hivra-plugins/releases/tag/v0.2.20-plugins),
 an unsigned test prerelease and the only Jack card in Discovery. Installing it
 does not start trading.
 
@@ -118,11 +118,11 @@ when its version becomes the default.
   Its cycle controls distinguish enabling the schedule from running one now
   and stopping/revoking access. Temporary gateway failures retry only bounded
   reads; service/HTTP failures remain visible without replaying publication.
-  Version 0.8.6 reads commit files in six-file GitHub pages, passing
+  Version 0.8.7 reads commit files in six-file GitHub pages, passing
   documentation before selecting bounded product evidence. It marks incomplete
   excerpts/file lists and stops visibly at its page budget. This repairs news
   preparation from large commits without increasing host limits or rebuilding
-  Capsule. The signed catalog above binds its canonical 0.8.6 package.
+  Capsule. The signed catalog above binds its canonical 0.8.7 package.
 - `hivra.contract.jack-ventura.v1` (Jack Ventura) lets you select a
   symbol, timeframe, margin and stop loss offset before Start. Jack places one
   passive limit at the confirmed liquidity line. After a confirmed first fill,
@@ -157,7 +157,7 @@ when its version becomes the default.
 ### Verify Jack Ventura offline
 
 The published test ZIP uses the canonical Linux CI build of the
-`jack-ventura-0.3.0-dev.14` tagged source.
+`v0.2.20-plugins` tagged source.
 Discovery pins the exact release ZIP by SHA-256; a local build does not
 replace those release bytes.
 
@@ -172,7 +172,7 @@ for Hivra acceptance. The existing `./scripts/build_plugin_zip.sh jack_ventura_p
 command produces the candidate.
 
 ```sh
-jack_zip=/path/to/the/isolated/candidate/jack_ventura_plugin-0.3.0-dev.14.zip
+jack_zip=/path/to/the/isolated/candidate/jack_ventura_plugin-0.3.0-dev.15.zip
 evidence_dir=/path/to/the/isolated/acceptance-directory
 unzip -p "$jack_zip" plugin/module.wasm |
   node plugins/jack_ventura_plugin/tests/mock/product.cjs /dev/stdin
