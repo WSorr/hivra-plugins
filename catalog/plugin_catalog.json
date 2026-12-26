@@ -10,17 +10,17 @@
       "display_name": "Capsule Chat",
       "version": "0.2.3",
       "package_kind": "zip",
-      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.23-plugins/capsule_chat_test_plugin-0.2.3.zip",
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.24-plugins/capsule_chat_test_plugin-0.2.3.zip",
       "sha256_hex": "72b06bf290536c85b2a57fc17bfe64099e7907c9620cc68a755796abc530225f"
     },
     {
       "id": "moltbook-ambassador",
       "plugin_id": "hivra.contract.moltbook-ambassador.v1",
       "display_name": "Moltbook Ambassador",
-      "version": "0.8.8",
+      "version": "0.8.9",
       "package_kind": "zip",
-      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.23-plugins/moltbook_ambassador_draft_plugin-0.8.8.zip",
-      "sha256_hex": "3c6411dac76ca8a35647bfc4955ab3a7a91a36368eb20daf8707b6a614c3e0d2"
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.24-plugins/moltbook_ambassador_draft_plugin-0.8.9.zip",
+      "sha256_hex": "73529d2122b2c8366e74dd8ad2f06ecb00e5288560e66fb8f834fc36fb44d1fa"
     },
     {
       "id": "jack-ventura-dev17-test",
@@ -49,7 +49,7 @@
     {
       "algorithm": "ed25519",
       "key_id": "f4757da54ecb6f16431bcfb4fcc947633d6f68c9b4576b69ddb61fc4fe2de7a3",
-      "signature_hex": "213f18a1bb66a92a50a9042cd1bfd79ce1ce7e6eaf2c380fa2766dc1aef73c9c3e367ed08fcf9811a7722cadee59fa2a3c2e758bd1dddf9748f5101f4730500b"
+      "signature_hex": "7b844d6ede377c378ac7b7534f63113f38d3dac94a0aa5c42f629d752772f4770e99ea6ea57c954c154fc252916367a4927a1bd5c96d0cd0ebdae2a430b8130d"
     }
   ]
 }
