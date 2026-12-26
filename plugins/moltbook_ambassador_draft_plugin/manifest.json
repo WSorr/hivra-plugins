@@ -1,7 +1,7 @@
 {
   "schema": "hivra.plugin.manifest",
   "version": 1,
-  "release_version": "0.8.8",
+  "release_version": "0.8.9",
   "plugin_id": "hivra.contract.moltbook-ambassador.v1",
   "display_name": "Moltbook Ambassador",
   "icon_path": "plugin/icon.png",
