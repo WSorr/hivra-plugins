@@ -104,8 +104,7 @@ For Jack testing, refresh Discovery and select
 **Jack Ventura 0.3.0-dev.17 (Test)**.
 The card installs the signed catalog's pinned
 [Jack Ventura 0.3.0-dev.17 package](https://github.com/WSorr/hivra-plugins/releases/tag/v0.2.22-plugins),
-an unsigned test prerelease and the only Jack card in Discovery. Installing it
-does not start trading.
+a test prerelease for Hivra v1.0.8-test1 and its signed VPS runner. Review the current run separately from the settings for the next Start. Installing the package grants no trading authority.
 
 Catalog entries with `"channel": "test"` keep their published URL and digest
 when the default packages are rebound for a release. Remove the test card
