@@ -10,7 +10,7 @@
       "display_name": "Capsule Chat",
       "version": "0.2.3",
       "package_kind": "zip",
-      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.21-plugins/capsule_chat_test_plugin-0.2.3.zip",
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.22-plugins/capsule_chat_test_plugin-0.2.3.zip",
       "sha256_hex": "72b06bf290536c85b2a57fc17bfe64099e7907c9620cc68a755796abc530225f"
     },
     {
@@ -19,19 +19,19 @@
       "display_name": "Moltbook Ambassador",
       "version": "0.8.7",
       "package_kind": "zip",
-      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.21-plugins/moltbook_ambassador_draft_plugin-0.8.7.zip",
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.22-plugins/moltbook_ambassador_draft_plugin-0.8.7.zip",
       "sha256_hex": "87cf60d92174f5a27a919eb02505113fffbe08e86cf0845f1d9dbb89784b03d9"
     },
     {
-      "id": "jack-ventura-dev16-test",
+      "id": "jack-ventura-dev17-test",
       "plugin_id": "hivra.contract.jack-ventura.v1",
-      "display_name": "Jack Ventura 0.3.0-dev.16 (Test)",
-      "version": "0.3.0-dev.16",
+      "display_name": "Jack Ventura 0.3.0-dev.17 (Test)",
+      "version": "0.3.0-dev.17",
       "channel": "test",
-      "description": "Hivra v1.0.7-test7 and its executor required. Reconciles existing orders on confirmed continuation. Verify earlier orders manually before a new Start.",
+      "description": "Hivra v1.0.8-test1 and its signed VPS runner. Review active settings before Start. Earlier orders and positions remain under your control.",
       "package_kind": "zip",
-      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.21-plugins/jack_ventura_plugin-0.3.0-dev.16.zip",
-      "sha256_hex": "f9882b7688d0c5680ce9f901f1a4bb4e6fe650800dc81df7ea62ce1e67df7617"
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.21-plugins/jack_ventura_plugin-0.3.0-dev.17.zip",
+      "sha256_hex": "4027995578fc439d0f3d0cdc533847cd8ca8fd5bd79146274e4a0faadad7620e"
     },
     {
       "id": "saint-julia-dev7-test",
@@ -49,7 +49,7 @@
     {
       "algorithm": "ed25519",
       "key_id": "f4757da54ecb6f16431bcfb4fcc947633d6f68c9b4576b69ddb61fc4fe2de7a3",
-      "signature_hex": "f09607c45445d7f671a39cd539e2c992aca4f6e67eb717bf68679a5cedda57a8f02509f59205b8c83875c3398473f9229fe90a12ab88c7bf60d3f60995112b0f"
+      "signature_hex": "ab70979024f7eacee96f435215f43e3ea5300bfbf7d5a56aa5224a2ff53bd6f9356dadc70aef5ce19981bf60627b2af70db579a533ac61b604be17b0b454b808"
     }
   ]
 }

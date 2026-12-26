@@ -985,7 +985,8 @@ impl Runner {
             view["summary"] = json!(format!(
                 "{}\nEntry margin {} USDT · Stop loss beyond zone {}%",
                 view["summary"].as_str().unwrap_or_default(),
-                settings.entry_margin, settings.zone_stop_percent
+                settings.entry_margin,
+                settings.zone_stop_percent
             ));
         }
         if PRODUCT {
