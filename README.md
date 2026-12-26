@@ -94,8 +94,8 @@ reads directly. Until those files exist, keep the previous catalog live.
 
 ## Included plugins
 
-The default Discovery cards are Moltbook Ambassador 0.8.9 and Capsule Chat
-0.2.3 from `v0.2.24-plugins`. Jack Ventura 0.2.10 is no longer listed in
+The default Discovery cards are Moltbook Ambassador 0.8.10 and Capsule Chat
+0.2.3 from `v0.2.25-plugins`. Jack Ventura 0.2.10 is no longer listed in
 Discovery; its published package remains available.
 In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog → Install.
 Local ZIP installation remains a development path.
