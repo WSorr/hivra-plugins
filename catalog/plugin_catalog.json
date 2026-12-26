@@ -30,8 +30,8 @@
       "channel": "test",
       "description": "Hivra v1.0.8-test1 and its signed VPS runner. Review active settings before Start. Earlier orders and positions remain under your control.",
       "package_kind": "zip",
-      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.21-plugins/jack_ventura_plugin-0.3.0-dev.17.zip",
-      "sha256_hex": "4027995578fc439d0f3d0cdc533847cd8ca8fd5bd79146274e4a0faadad7620e"
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/v0.2.22-plugins/jack_ventura_plugin-0.3.0-dev.17.zip",
+      "sha256_hex": "05a9d2809fcaea0d08735f6f477705cc646fd00a2b5054de1e49db293ec861e2"
     },
     {
       "id": "saint-julia-dev7-test",
@@ -49,7 +49,7 @@
     {
       "algorithm": "ed25519",
       "key_id": "f4757da54ecb6f16431bcfb4fcc947633d6f68c9b4576b69ddb61fc4fe2de7a3",
-      "signature_hex": "ab70979024f7eacee96f435215f43e3ea5300bfbf7d5a56aa5224a2ff53bd6f9356dadc70aef5ce19981bf60627b2af70db579a533ac61b604be17b0b454b808"
+      "signature_hex": "792e747c8fad1fe77852706cd591862a6943b73f502bc089a5b4c29020834826512308cc9245d6d8d4786fd9ea4c92a67b4c1c42cdac6b4d6caf43f5c37d780e"
     }
   ]
 }
