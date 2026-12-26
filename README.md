@@ -94,8 +94,8 @@ reads directly. Until those files exist, keep the previous catalog live.
 
 ## Included plugins
 
-The default Discovery cards are Moltbook Ambassador 0.8.8 and Capsule Chat
-0.2.3 from `v0.2.23-plugins`. Jack Ventura 0.2.10 is no longer listed in
+The default Discovery cards are Moltbook Ambassador 0.8.9 and Capsule Chat
+0.2.3 from `v0.2.24-plugins`. Jack Ventura 0.2.10 is no longer listed in
 Discovery; its published package remains available.
 In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog → Install.
 Local ZIP installation remains a development path.
@@ -124,6 +124,9 @@ when its version becomes the default.
   Capsule. Version 0.8.8 discards a news proposal made
   while reviewing a comment and requests a fresh draft after loading public
   changes. Replies-only mode never takes this path.
+  Version 0.8.9 skips common donation and sales pitches before drafting.
+  Only complete comments within the context budget are eligible. The Analyst
+  checks the selected comment against the post topic and can decline to reply.
 - `hivra.contract.jack-ventura.v1` (Jack Ventura) lets you select a
   symbol, timeframe, margin and stop loss offset before Start. Jack places one
   passive limit at the confirmed liquidity line. After a confirmed first fill,
