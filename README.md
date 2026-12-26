@@ -101,9 +101,9 @@ In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog �
 Local ZIP installation remains a development path.
 
 For Jack testing, refresh Discovery and select
-**Jack Ventura 0.3.0-dev.16 (Test)**.
+**Jack Ventura 0.3.0-dev.17 (Test)**.
 The card installs the signed catalog's pinned
-[Jack Ventura 0.3.0-dev.16 package](https://github.com/WSorr/hivra-plugins/releases/tag/v0.2.21-plugins),
+[Jack Ventura 0.3.0-dev.17 package](https://github.com/WSorr/hivra-plugins/releases/tag/v0.2.22-plugins),
 an unsigned test prerelease and the only Jack card in Discovery. Installing it
 does not start trading.
 
@@ -172,7 +172,7 @@ for Hivra acceptance. The existing `./scripts/build_plugin_zip.sh jack_ventura_p
 command produces the candidate.
 
 ```sh
-jack_zip=/path/to/the/isolated/candidate/jack_ventura_plugin-0.3.0-dev.16.zip
+jack_zip=/path/to/the/isolated/candidate/jack_ventura_plugin-0.3.0-dev.17.zip
 evidence_dir=/path/to/the/isolated/acceptance-directory
 unzip -p "$jack_zip" plugin/module.wasm |
   node plugins/jack_ventura_plugin/tests/mock/product.cjs /dev/stdin

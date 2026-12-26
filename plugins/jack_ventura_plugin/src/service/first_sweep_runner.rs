@@ -980,6 +980,14 @@ impl Runner {
             settings.detection_length, settings.margin),
             "message":message,"details":"","details_title":if ENTRY_ONLY { "Entry orders" } else { "Orders and protection" },"fields":[],"actions":[],
             "rows":[],"columns":["Client order ID","Price","Quantity","Filled","Status"],"schedule":schedule()});
+        #[cfg(feature = "jack-product")]
+        if running {
+            view["summary"] = json!(format!(
+                "{}\nEntry margin {} USDT · Stop loss beyond zone {}%",
+                view["summary"].as_str().unwrap_or_default(),
+                settings.entry_margin, settings.zone_stop_percent
+            ));
+        }
         if PRODUCT {
             let mut fields = assignment_fields(settings);
             if running || manual_management || self.has_open_authority() {
