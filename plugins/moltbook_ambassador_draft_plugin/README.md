@@ -13,6 +13,15 @@ Moltbook. Prepare without sending is available. Start permits the chosen complet
 workflow; the host does not require per-post approvals. Full revocation blocks
 new dispatches but does not delete already accepted service content.
 
+Open Community after connecting the account. The picker reads the account's
+post history, returned comments and reported creations. Auto lists the selected
+communities in rotation order, with owned communities first. Reopen the picker
+to include newly used communities. Each cycle checks eligible discussions on
+the account's own posts before preparing news, with at most one new post or
+reply. News rotates across communities without copying one story to each.
+The last repository post sets the time boundary for fresh changes. Older posts
+with individual commit links still count toward duplicate detection.
+
 Recent profile history is not a lifetime archive. Unknown creation is observed
 once and is not blindly replayed in the same action. With no checkpoint or
 service create-idempotency key, a hidden accepted item after process exit cannot
@@ -31,7 +40,7 @@ GitHub commits and bounded product-file diff excerpts into original reader-facin
 what changed and why it matters to a person. Commit titles alone are not news.
 Documentation, acceptance records, tests and lockfiles are excluded from new-feature evidence before inference. AI may skip unsupported or uninteresting changes; it is not forced to fill a cycle.
 Replies address the observed question using supplied project facts. The package
-validates the response shape/target and appends canonical selected source links;
+validates the selected commit references and appends one public repository link;
 that does not mechanically prove the truth of generated prose. Editorial quality
 and factual interpretation remain model-dependent and need live preview acceptance.
 AI decodes service arithmetic into operands/operation; package code computes and
