@@ -19,6 +19,10 @@ pub(in crate::service) struct CloseOrder {
     pub(super) executed: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) observed_trigger: Option<f64>,
+    // A replacement placed outside this run can protect the position, but
+    // observing it does not grant permission to cancel it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) external: bool,
 }
 
 pub(super) struct CloseTrigger<'a> {
@@ -31,7 +35,10 @@ pub(super) struct CloseTrigger<'a> {
 
 impl<'a> CloseTrigger<'a> {
     pub(super) fn stop(plan: &StageOnePlan, symbol: &'a str) -> Self {
-        Self::new(plan, symbol, "STOP_MARKET", plan.stop_reference)
+        let price = known_stop(plan)
+            .and_then(|order| order.observed_trigger)
+            .unwrap_or(plan.stop_reference);
+        Self::new(plan, symbol, "STOP_MARKET", price)
     }
 
     pub(super) fn take(plan: &StageOnePlan, symbol: &'a str) -> Option<Self> {
@@ -39,7 +46,10 @@ impl<'a> CloseTrigger<'a> {
             plan,
             symbol,
             "TAKE_PROFIT_MARKET",
-            plan.target.as_ref()?.price,
+            plan.zone_take
+                .as_ref()
+                .and_then(|order| order.observed_trigger)
+                .unwrap_or(plan.target.as_ref()?.price),
         ))
     }
 
@@ -89,6 +99,7 @@ impl<'a> CloseTrigger<'a> {
             quantity,
             executed: 0.0,
             observed_trigger: None,
+            external: false,
         };
         Ok((order, io(ORDER, "POST", &fields, true, now)))
     }
@@ -99,6 +110,24 @@ impl ZoneStop {
         self.verification_error.is_none() && self.order.as_ref().is_some_and(CloseOrder::working)
     }
 
+    pub(super) fn locks_profit(&self, plan: &StageOnePlan) -> bool {
+        let Some(position) = &plan.confirmed_position else {
+            return false;
+        };
+        let Some(price) = self.order.as_ref().and_then(|order| order.observed_trigger) else {
+            return false;
+        };
+        let entry = position.average_price;
+        if crate::same_price(price, entry) || crate::same_price(price, plan.stop_reference) {
+            return false;
+        }
+        if plan.zone.buy {
+            price > entry
+        } else {
+            price < entry
+        }
+    }
+
     pub(super) fn note(&self, trigger: f64) -> String {
         if let Some(reason) = &self.verification_error {
             return format!("SL verification blocked · {reason}.");
@@ -106,6 +135,7 @@ impl ZoneStop {
         match self.order.as_ref() {
             None => format!("SL planned at {trigger:.8} · waiting for the first confirmed fill."),
             Some(order) if self.working() => {
+                let trigger = order.observed_trigger.unwrap_or(trigger);
                 format!(
                     "SL working at {trigger:.8} · order {}",
                     order.exchange_id.as_deref().unwrap()
@@ -224,6 +254,29 @@ impl CloseOrder {
         Ok(id)
     }
 
+    // Only an exact read of an already identified, full-position order can
+    // change its trigger. Submission receipts and final write checks stay strict.
+    pub(super) fn reconcile(
+        &mut self,
+        trigger: &CloseTrigger<'_>,
+        raw: &Value,
+        allow_edit: bool,
+    ) -> R<()> {
+        let row = raw.get("order").unwrap_or(raw);
+        if allow_edit
+            && self.working()
+            && order_status(row)? == Status::Open
+            && (row["closePosition"] == true || row["closePosition"] == "true")
+            && row["workingType"] == "CONTRACT_PRICE"
+        {
+            let price = number(&row["stopPrice"])?;
+            if price.is_finite() && price > 0.0 {
+                return self.observe(&CloseTrigger { price, ..*trigger }, raw);
+            }
+        }
+        self.observe(trigger, raw)
+    }
+
     pub(super) fn observe(&mut self, trigger: &CloseTrigger<'_>, raw: &Value) -> R<()> {
         let row = raw.get("order").unwrap_or(raw);
         let status = order_status(row)?;
@@ -244,6 +297,50 @@ impl CloseOrder {
         Ok(())
     }
 
+    pub(super) fn replacement(plan: &StageOnePlan, symbol: &str, row: &Value) -> R<Self> {
+        let position = plan
+            .confirmed_position
+            .as_ref()
+            .ok_or("Missing confirmed position")?;
+        let old = known_stop(plan).ok_or("Missing previous stop")?;
+        let price = number(&row["stopPrice"])?;
+        if old.status != Status::Cancelled
+            || old.executed != 0.0
+            || old.exchange_id.is_none()
+            || order_status(row)? != Status::Open
+            || !(row["closePosition"] == true || row["closePosition"] == "true")
+            || row["workingType"] != "CONTRACT_PRICE"
+            || !price.is_finite()
+            || price <= 0.0
+        {
+            return Err("Missing a verified full-position stop after cancellation".into());
+        }
+        // Regular hedge-mode receipts may omit the position ID.
+        for key in ["positionId", "positionID"] {
+            if let Some(value) = row
+                .get(key)
+                .filter(|v| !v.is_null() && *v != "" && *v != "0" && *v != 0)
+            {
+                if text(value)? != position.position_id {
+                    return Err("The replacement stop belongs to a different position".into());
+                }
+            }
+        }
+        let mut next = Self {
+            exchange_id: None,
+            status: Status::DeliveryUnknown,
+            quantity: position.quantity,
+            executed: 0.0,
+            observed_trigger: None,
+            external: true,
+        };
+        next.observe(&CloseTrigger::new(plan, symbol, "STOP_MARKET", price), row)?;
+        if next.exchange_id == old.exchange_id || next.exchange_id.as_deref() == Some("0") {
+            return Err("Missing a distinct working stop ID".into());
+        }
+        Ok(next)
+    }
+
     pub(super) fn from_leg(leg: &Leg) -> Self {
         Self {
             exchange_id: leg.exchange_id.clone(),
@@ -251,6 +348,7 @@ impl CloseOrder {
             quantity: leg.quantity,
             executed: leg.filled,
             observed_trigger: None,
+            external: false,
         }
     }
 

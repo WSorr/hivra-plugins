@@ -128,6 +128,15 @@ class PostStopVenue extends ProductVenue {
   answer(request) {
     const reply = super.answer(request);
     const url = new URL(request.url);
+    if (url.pathname.endsWith('/user/positions') && this.openQuantity) {
+      const rows = JSON.parse(reply.body).data;
+      const filled = this.singleLimits.map(id => this.orders.get(id)).filter(o => +o.executedQty);
+      const volume = filled.reduce((sum,o) => sum + +o.executedQty,0);
+      if (volume) for (const row of rows) {
+        row.avgPrice = String(filled.reduce((sum,o) => sum + o.executedQty * o.avgPrice,0) / volume);
+      }
+      return venueCode(request,rows);
+    }
     if (!url.pathname.endsWith('/trade/order')) return reply;
     if (request.method === 'POST' && this.loseTakeReply && url.searchParams.get('type') === 'TAKE_PROFIT_MARKET') {
       return {id:request.id,outcome:'unknown'};
@@ -374,13 +383,14 @@ function proveMissingFarBand(deepSweep, movedStop = false) {
     const original = +stop.stopPrice;
     const writes = venue.orderWrites.length;
     stop.stopPrice = '0.06500';
+    stop.closePosition = false;
     venue.now += 120_000;
     for (let cycle = 0; cycle < 6; cycle++) s.run();
     assert.equal(venue.orderWrites.length, writes);
     assert.match(s.view().details, /SL verification blocked/);
     assert(s.view().details.includes(`expected ${original.toFixed(8)}, BingX reports 0.06500000`));
     assert(!s.view().details.includes('SL working at'));
-    console.log('PASS an amended stop blocks further writes and displays both trigger prices');
+    console.log('PASS an amended quantity-only stop still blocks writes');
     return;
   }
 
@@ -718,6 +728,170 @@ function proveNextEntryAfterLinkedClose(take = false, buy = true) {
     JSON.stringify({type,buy,closedQuantity:position,trigger:+closed.stopPrice,nextPrice:+next.price,nextOrderId:next.orderID}));
 }
 
+function proveProfitStop({buy, takeExit, lateFill = false, firstAdd = false, ownerTake = false, replace = false}) {
+  const venue = new PostStopVenue(buy, true);
+  const s = workspace(venue);
+  s.advance('open');
+  s.start();
+  const revision = s.state().assignment_revision;
+  waitForCycles(s, () => venue.singleLimits.length === 1, 150);
+  if (ownerTake) {
+    // Place a separate TP on BingX immediately after both add-ons were accepted.
+    const answer = venue.answer.bind(venue);
+    venue.answer = request => {
+      const result = answer(request);
+      if (venue.singleLimits.length === 3) {
+        venue.answer = answer;
+        venue.order({type:'TAKE_PROFIT_MARKET',side:buy?'SELL':'BUY',
+          positionSide:buy?'LONG':'SHORT',stopPrice:buy?'0.06400':'0.06100',
+          workingType:'CONTRACT_PRICE',closePosition:'true',quantity:String(venue.openQuantity)});
+      }
+      return result;
+    };
+  }
+  venue.fillFirst();
+  waitForCycles(s, () => venue.singleLimits.length === 3 && (ownerTake || venue.takeWrites.length === 1), 12);
+  const [first, near, far] = venue.singleLimits.map(id => venue.orders.get(id));
+  let stop = [...venue.orders.values()].find(o => o.type === 'STOP_MARKET');
+  const take = [...venue.orders.values()].find(o => o.type === 'TAKE_PROFIT_MARKET');
+  if (firstAdd) venue.fill(near.clientOrderId, +near.origQty);
+  venue.moveBook(0.06249, 0.06251, 0.06250);
+  // A tighter stop still on the risk side must preserve resting add-ons.
+  stop.stopPrice = buy ? '0.05910' : '0.06620';
+  s.run();
+  assert.equal(far.status, 'NEW');
+  assert.match(s.view().details, /SL working/);
+  const writes = venue.orderWrites.length;
+  const before = venue.openQuantity;
+  // After the first short add-on the average is above L1. A stop between
+  // those two prices is already on the profit side of the actual position.
+  const trigger = buy ? 0.06100 : firstAdd ? 0.06500 : 0.06400;
+  if (firstAdd) {
+    const average = (+first.avgPrice * first.executedQty + +near.avgPrice * near.executedQty) / before;
+    assert(+first.avgPrice < trigger && trigger < average);
+  }
+  const target = buy ? 0.06400 : 0.06100;
+  if (replace) {
+    // Cancel/replace can span polls. Owner orders never count as plugin writes.
+    const original = stop;
+    const amended = () => venue.order({type:'STOP_MARKET',side:original.side,
+      positionSide:original.positionSide,stopPrice:trigger.toFixed(5),workingType:'CONTRACT_PRICE',
+      closePosition:'true',quantity:String(venue.openQuantity)});
+    const deletes = () => venue.calls.filter(call => call.method === 'DELETE');
+    original.status = 'CANCELED';
+    s.run();
+    assert.equal(deletes().length,0);
+    assert.equal(venue.orderWrites.length,writes);
+    stop = amended();
+    assert.notEqual(stop.orderID,original.orderID);
+    stop.positionId = '999';
+    s.run();
+    assert.equal(deletes().length,0,'A stop for a different position cannot retire add-ons');
+    if (buy) delete stop.positionId; // Regular hedge mode can omit it.
+    else stop.positionId = '888';
+    stop.closePosition = false;
+    s.run();
+    assert.equal(deletes().length,0,'Quantity-only protection is insufficient');
+    stop.closePosition = true;
+    venue.evidence = 'paged';
+    s.run();
+    assert.equal(deletes().length,0,'A partial inventory cannot establish uniqueness');
+    venue.evidence = undefined;
+    const other = amended();
+    s.run();
+    assert.equal(deletes().length,0,'Two potential replacements must hold reconciliation');
+    other.status = 'CANCELLED';
+
+    // A book snapshot alone cannot authorize an edit. Return a different
+    // trigger on the exact read once, then let both receipts converge.
+    const answer = venue.answer.bind(venue);
+    let queried = false;
+    venue.answer = request => {
+      const url = new URL(request.url);
+      if (request.method === 'GET' && url.searchParams.get('orderId') === stop.orderID) {
+        queried = true;
+        venue.answer = answer;
+        return venueCode(request,{order:{...stop,stopPrice:(trigger+0.00010).toFixed(5)}});
+      }
+      return answer(request);
+    };
+    s.run();
+    assert(queried);
+    assert.equal(deletes().length,0,'A changing replacement cannot authorize a cancellation');
+    assert.equal(venue.orderWrites.length,writes);
+    s.processRestart();
+  } else {
+    stop.stopPrice = trigger.toFixed(5);
+  }
+  take.stopPrice = target.toFixed(5);
+  if (lateFill) venue.lateFill = Math.floor(+near.origQty / 3);
+  if (firstAdd) {
+    const answer = venue.answer.bind(venue);
+    venue.answer = request => {
+      const result = answer(request);
+      if (request.method === 'DELETE') {
+        venue.answer = answer;
+        return {id:request.id,outcome:'unknown'};
+      }
+      return result;
+    };
+  }
+  const late = venue.lateFill || 0;
+  s.run();
+  s.processRestart();
+  waitForCycles(s, () => far.status === 'CANCELLED', 12);
+  const cancelled = () => venue.calls.filter(call => call.method === 'DELETE').map(call => call.orderId);
+  assert.deepEqual(cancelled(), firstAdd ? [far.orderID] : [near.orderID, far.orderID]);
+  if (replace) {
+    // Replace again while the remaining position is still open.
+    const previous = stop;
+    previous.status = 'CANCELLED';
+    stop = venue.order({type:'STOP_MARKET',side:previous.side,
+      positionSide:previous.positionSide,stopPrice:trigger.toFixed(5),workingType:'CONTRACT_PRICE',
+      closePosition:'true',quantity:String(venue.openQuantity)});
+    assert.notEqual(previous.orderID,stop.orderID);
+    waitForCycles(s, () => s.view().details.includes(stop.orderID), 6);
+  }
+  assert.equal(venue.openQuantity, before + late);
+  assert.equal(s.state().first_sweep.stage_one.add_ons_closed,true);
+  assert.deepEqual(venue.otherOrders,otherOrders(20));
+  assert.equal(near.status, firstAdd ? 'FILLED' : 'CANCELLED');
+  assert.equal(stop.status, 'NEW');
+  assert.equal(take.status, 'NEW');
+  for (let i=0; i<5; i++) s.run();
+  assert(s.view().details.includes(trigger.toFixed(8)));
+  if (!ownerTake) assert(s.view().details.includes(target.toFixed(8)));
+  assert.equal(venue.orderWrites.length, writes);
+  assert.equal(venue.takeWrites.length, ownerTake ? 0 : 1);
+  venue.linkMatches = true;
+  const price = takeExit ? target : trigger;
+  venue.moveBook(price - 0.00001, price + 0.00001, price);
+  const executed = takeExit ? take : stop;
+  assert.equal(executed.status,'FILLED');
+  assert.equal(+executed.executedQty,before + late);
+  assert.equal(venue.openQuantity,0);
+  if (takeExit && replace) {
+    for (let poll=0; poll<4; poll++) s.run();
+    assert.equal(stop.status,'NEW','Jack cannot cancel an owner replacement');
+    assert.equal(venue.singleLimits.length,3);
+    stop.status = 'CANCELLED'; // The venue clears the remaining position SL.
+  }
+  waitForCycles(s, () => !s.state().first_sweep.stage_one, 14);
+  assert.deepEqual(cancelled(), [...(firstAdd ? [far.orderID] : [near.orderID,far.orderID]),
+    ...(takeExit && replace ? [] : [(takeExit ? stop : take).orderID])]);
+  assert.equal(venue.orderWrites.length, writes);
+  venue.approachNextSetup();
+  waitForCycles(s, () => venue.singleLimits.length === 4, 16);
+  for (let i=0; i<4; i++) s.run();
+  assert.equal(s.state().assignment_revision,revision);
+  assert.equal(venue.orderWrites.length,writes+1);
+  assert.equal([...venue.orders.values()].filter(o => o.status === 'NEW').length,1);
+  const next = venue.orders.get(venue.singleLimits[3]);
+  assert.deepEqual([next.status,next.side,+next.price],['NEW',buy?'BUY':'SELL',buy?0.057:0.0678]);
+  assert.notEqual(next.orderID,first.orderID);
+  console.log('PASS profit stop', {buy,takeExit,replace,firstAdd,ownerTake,late,closed:+executed.executedQty,next:next.price});
+}
+
 function proveNextEntryAfterManualLimitExit(partial) {
   const venue = new PostStopVenue(false, true);
   const s = workspace(venue, {zone_stop_percent: 0.25});
@@ -740,7 +914,7 @@ function proveNextEntryAfterManualLimitExit(partial) {
   const writes = venue.orderWrites.length;
   venue.amendShortStop(0.06610);
   s.run();
-  assert.match(s.view().details, /SL verification blocked.*expected 0.06658000, BingX reports 0.06610000/);
+  assert.match(s.view().details, /SL working at 0.06610000/);
   assert.equal(venue.orderWrites.length, writes);
 
   const closedQuantity = partial ? Math.floor(quantity / 2) : quantity;
@@ -804,7 +978,7 @@ function proveStopAfterOneAddOn({lateFill = false, legacyAccess = false, omitOpe
   venue.moveBook(0.06548, 0.06550, 0.06549);
   s.run();
   assert.equal(stop.status, 'NEW');
-  assert.match(s.view().details, /SL verification blocked/);
+  assert.match(s.view().details, /SL working at 0.06550000/);
   const writes = venue.orderWrites.length;
   venue.linkMatches = true;
   venue.moveBook(0.06549, 0.06551, 0.06550);
@@ -1112,6 +1286,15 @@ if (require.main === module) {
   proveNextEntryAfterLinkedClose();
   proveNextEntryAfterLinkedClose(true);
   proveNextEntryAfterLinkedClose(true, false);
+  proveProfitStop({buy:false,takeExit:true});
+  proveProfitStop({buy:true,takeExit:false});
+  proveProfitStop({buy:false,takeExit:false,firstAdd:true});
+  proveProfitStop({buy:true,takeExit:true,lateFill:true});
+  proveProfitStop({buy:false,takeExit:true,ownerTake:true});
+  proveProfitStop({buy:false,takeExit:false,firstAdd:true,replace:true});
+  proveProfitStop({buy:true,takeExit:true,lateFill:true,replace:true});
+  proveProfitStop({buy:false,takeExit:true,ownerTake:true,replace:true});
+  proveProfitStop({buy:true,takeExit:false,replace:true});
   proveNextEntryAfterManualLimitExit(false);
   proveNextEntryAfterManualLimitExit(true);
   proveStopAfterOneAddOn({omitOpenOrders: true});

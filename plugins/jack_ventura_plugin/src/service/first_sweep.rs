@@ -374,6 +374,9 @@ pub(super) struct StageOnePlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) confirmed_position: Option<crate::PositionObservation>,
     #[cfg(feature = "jack-product")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) add_ons_closed: bool,
+    #[cfg(feature = "jack-product")]
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(super) recent_open_orders: std::collections::BTreeMap<String, i64>,
     #[serde(default)]
@@ -508,6 +511,8 @@ impl StageOnePlan {
             position_confirmed: false,
             #[cfg(feature = "jack-product")]
             confirmed_position: None,
+            #[cfg(feature = "jack-product")]
+            add_ons_closed: false,
             #[cfg(feature = "jack-product")]
             recent_open_orders: std::collections::BTreeMap::new(),
             stops: Vec::new(),
