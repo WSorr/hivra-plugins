@@ -101,7 +101,7 @@ In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog �
 Local ZIP installation remains a development path.
 
 For strategy testing, refresh Discovery and choose
-[Jack Ventura 0.3.0-dev.20 (Test)](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.20)
+[Jack Ventura 0.3.0-dev.22 (Test)](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.22)
 or [Saint Julia 0.1.0-dev.10 (Test)](https://github.com/WSorr/hivra-plugins/releases/tag/saint-julia-0.1.0-dev.10).
 Both check account-wide orders before entry. An incomplete list blocks entry.
 Review active settings separately from the next Start. Installing a ZIP does
@@ -161,10 +161,9 @@ when its version becomes the default.
 
 ### Verify Jack Ventura offline
 
-The published test ZIP uses the canonical Linux CI build of the
-`v0.2.20-plugins` tagged source.
-Discovery pins the exact release ZIP by SHA-256; a local build does not
-replace those release bytes.
+The Jack dev.22 Test pin identifies the original Mac acceptance ZIP.
+The CI candidates verify the source separately. Check the published archive
+against the signed Discovery digest before running the replay.
 
 The historical candidate uses JackV's `Historical` mode and keeps up to 50
 levels per side. A new Start replays up to 5,000 closed candles on the selected
@@ -177,7 +176,7 @@ for Hivra acceptance. The existing `./scripts/build_plugin_zip.sh jack_ventura_p
 command produces the candidate.
 
 ```sh
-jack_zip=/path/to/the/isolated/candidate/jack_ventura_plugin-0.3.0-dev.20.zip
+jack_zip=/path/to/the/isolated/candidate/jack_ventura_plugin-0.3.0-dev.22.zip
 evidence_dir=/path/to/the/isolated/acceptance-directory
 unzip -p "$jack_zip" plugin/module.wasm |
   node plugins/jack_ventura_plugin/tests/mock/product.cjs /dev/stdin
