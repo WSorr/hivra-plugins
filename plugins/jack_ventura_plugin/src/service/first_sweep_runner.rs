@@ -298,6 +298,8 @@ enum Step {
     Clock,
     #[cfg(feature = "jack-product")]
     PendingLimitClock,
+    #[cfg(feature = "jack-product")]
+    PositionBook,
     Book(i64),
     ManagedBook,
     History(i64),
@@ -453,7 +455,10 @@ fn io(path: &str, method: &str, fields: &[(&str, String)], signed: bool, now: i6
         query.insert("timestamp".into(), now.to_string());
     }
     let url = uri(super::ORIGIN, path, &query);
-    let mut request = json!({"kind":"http.request","method":method,"url":url,"max_response_bytes":16*1024,
+    // Account-wide inventory must fit a complete parse within the WASM fuel budget.
+    // Never truncate the inventory to fit or treat a failed read as an empty list.
+    let response_limit = if path == OPEN { 48 * 1024 } else { 16 * 1024 };
+    let mut request = json!({"kind":"http.request","method":method,"url":url,"max_response_bytes":response_limit,
         "id":format!("fs-{}", &hash(&json!([url,method,now]))[..24]),"continuation":RESULT});
     if signed {
         request["credential"] = json!("default");
@@ -482,11 +487,11 @@ fn venue_clock_request(step: Step, now: i64) -> R<(Step, Value)> {
 }
 
 fn response(result: &Value) -> R<Value> {
-    let p = service_response(result)?;
+    let mut p = service_response(result)?;
     if p["code"] != 0 {
         return Err("BingX rejected the request".into());
     }
-    Ok(p["data"].clone())
+    Ok(p["data"].take())
 }
 
 fn book_quote(result: &Value, symbol: &str) -> R<Quote> {
@@ -981,6 +986,21 @@ impl Runner {
             "message":message,"details":"","details_title":if ENTRY_ONLY { "Entry orders" } else { "Orders and protection" },"fields":[],"actions":[],
             "rows":[],"columns":["Client order ID","Price","Quantity","Filled","Status"],"schedule":schedule()});
         if PRODUCT {
+            #[cfg(feature = "jack-product")]
+            if running {
+                let margin = settings.entry_margin;
+                let allocation = if SAINT_JULIA {
+                    let per_side = margin / 2.0;
+                    format!("Total entry margin {margin} USDT\nLONG {per_side} USDT · SHORT {per_side} USDT")
+                } else {
+                    format!("Entry margin {margin} USDT")
+                };
+                view["summary"] = json!(format!(
+                    "{}\n{allocation}\nStop loss beyond zone {}%",
+                    view["summary"].as_str().unwrap_or_default(),
+                    settings.zone_stop_percent
+                ));
+            }
             let mut fields = assignment_fields(settings);
             if running || manual_management || self.has_open_authority() {
                 fields[0]["change_notice"] = json!(format!(
@@ -1038,20 +1058,22 @@ impl Runner {
             view["details"] = json!(last);
         }
         if self.managed.is_none() {
-            let age = self.review.ladder_snapshot_age_ms(now);
-            let snapshot = match (running, age) {
-                (false, Some(age)) => format!(
-                    "Retained snapshot; no active cycle. Last venue check {} minute(s) ago.",
-                    age / 60_000
-                ),
-                (false, None) => "No active cycle or confirmed venue snapshot.".into(),
-                (true, Some(age)) if age > 60_000 => format!(
-                    "Venue snapshot is {} minute(s) old; freshness is not confirmed.",
-                    age / 60_000
-                ),
-                (true, Some(_)) => "Snapshot checked against the recent venue clock.".into(),
-                (true, None) => "Venue clock has not been confirmed yet.".into(),
+            let elapsed = |age: i64| {
+                if age < 0 {
+                    "exchange time ahead".to_owned()
+                } else if age < 60_000 {
+                    format!("{}s ago", age / 1000)
+                } else {
+                    crate::age(now, now.saturating_sub(age))
+                }
             };
+            let mut snapshot = self.review.ladder_snapshot_age_ms(now).map_or_else(
+                || "Candle history: exchange time unavailable".to_string(),
+                |age| format!("Candle history checked {}", elapsed(age)),
+            );
+            if !running {
+                snapshot.insert_str(0, "No active cycle. ");
+            }
             let mut frames = vec![settings.zone_timeframe.as_str()];
             if !self.review.entry_history_for(&settings.zone_timeframe) {
                 frames.extend(
@@ -1085,12 +1107,18 @@ impl Runner {
                 .as_deref()
                 .map_or(String::new(), |last| format!("\n\n{last}"));
             let quote_status = self.last_quote.map_or_else(String::new, |quote| {
+                let label = if !running {
+                    "Last quote · stopped"
+                } else if quote.validate(now).is_err() {
+                    "Stale quote"
+                } else {
+                    "Quote"
+                };
                 let mut lines = vec![format!(
-                    "Bid {:.8} · Ask {:.8} · venue time {} ms UTC · {} ms ago",
+                    "{label} · {}\nBid {:.8} · Ask {:.8}",
+                    elapsed(now.saturating_sub(quote.at)),
                     quote.bid,
-                    quote.ask,
-                    quote.at,
-                    now.saturating_sub(quote.at).max(0)
+                    quote.ask
                 )];
                 for buy in [true, false] {
                     if let Some((zone, _)) = self
@@ -3256,6 +3284,19 @@ fn receive(
             )))
         }
         #[cfg(feature = "jack-product")]
+        Step::PositionBook => {
+            // A monitoring read never selects an entry or drives an order.
+            // Keep the last valid venue timestamp when the feed fails or regresses.
+            if let Ok(quote) = book_quote(result, symbol) {
+                if quote.validate(now).is_ok()
+                    && runner.last_quote.is_none_or(|last| quote.at > last.at)
+                {
+                    runner.last_quote = Some(quote);
+                }
+            }
+            Ok(None)
+        }
+        #[cfg(feature = "jack-product")]
         Step::PendingLimitClock => {
             let clock = crate::paper::venue_time(&service_response(result)?)?;
             runner.history(clock, &c.engine.settings, now)
@@ -3946,15 +3987,27 @@ fn receive(
             }
         }
         #[cfg(feature = "live-first-sweep-v2-entry-only")]
-        Step::EntryOnlyPosition(requested_at) => entry_only_position(
-            runner,
-            c,
-            symbol,
-            &response(result)?,
-            requested_at,
-            now,
-            false,
-        ),
+        Step::EntryOnlyPosition(requested_at) => {
+            let next = entry_only_position(
+                runner,
+                c,
+                symbol,
+                &response(result)?,
+                requested_at,
+                now,
+                false,
+            )?;
+            // Finish reconciliation, protection and any add-ons before reading
+            // the public book. A resting limit can outlive many candle frames.
+            #[cfg(feature = "jack-product")]
+            if next.is_none() && runner.stage_one.as_ref().is_some_and(|plan| !plan.exiting) {
+                return Ok(Some((
+                    Step::PositionBook,
+                    io(ENTRY_BOOK, "GET", &symbol_field, false, now),
+                )));
+            }
+            Ok(next)
+        }
         #[cfg(feature = "jack-product")]
         Step::PositionAfterLookupFailure(requested_at) => entry_only_position(
             runner,

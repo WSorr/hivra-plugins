@@ -222,6 +222,9 @@ class Venue {
         if (liveWire) {
           if (this.evidence === 'incomplete') return success({orders:null});
           if (this.evidence === 'without-conditionals') return success([{symbol:'ETH-USDT'}]);
+          if (this.otherOrders) {
+            return success({orders: [...this.otherOrders, ...orders], hasMore: this.evidence === 'paged'});
+          }
           return success(orders);
         }
         return success({

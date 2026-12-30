@@ -64,6 +64,10 @@ fn supported_timeframes() -> impl Iterator<Item = (&'static str, i64)> {
     TIMEFRAMES.into_iter().chain([("1m", 60_000)])
 }
 
+// The host wraps the escaped HTTP body, checkpoint and continuation in one input.
+#[cfg(feature = "jack-product")]
+const INPUT_LIMIT: usize = 128 * 1024;
+#[cfg(not(feature = "jack-product"))]
 const INPUT_LIMIT: usize = 64 * 1024;
 const ENTRY_HISTORY_WINDOW: i64 = 48 * 60 * 60 * 1000;
 
