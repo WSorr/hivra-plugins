@@ -100,11 +100,12 @@ Discovery; its published package remains available.
 In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog → Install.
 Local ZIP installation remains a development path.
 
-For Jack testing, refresh Discovery and select
-**Jack Ventura 0.3.0-dev.17 (Test)**.
-The card installs the signed catalog's pinned
-[Jack Ventura 0.3.0-dev.17 package](https://github.com/WSorr/hivra-plugins/releases/tag/v0.2.22-plugins),
-a test prerelease for Hivra v1.0.8-test1 and its signed VPS runner. Review the current run separately from the settings for the next Start. Installing the package grants no trading authority.
+For strategy testing, refresh Discovery and choose
+[Jack Ventura 0.3.0-dev.20 (Test)](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.20)
+or [Saint Julia 0.1.0-dev.10 (Test)](https://github.com/WSorr/hivra-plugins/releases/tag/saint-julia-0.1.0-dev.10).
+Both check account-wide orders before entry. An incomplete list blocks entry.
+Review active settings separately from the next Start. Installing a ZIP does
+not change a running VPS assignment or transfer management of earlier orders.
 
 Catalog entries with `"channel": "test"` keep their published URL and digest
 when the default packages are rebound for a release. Remove the test card
@@ -176,7 +177,7 @@ for Hivra acceptance. The existing `./scripts/build_plugin_zip.sh jack_ventura_p
 command produces the candidate.
 
 ```sh
-jack_zip=/path/to/the/isolated/candidate/jack_ventura_plugin-0.3.0-dev.17.zip
+jack_zip=/path/to/the/isolated/candidate/jack_ventura_plugin-0.3.0-dev.20.zip
 evidence_dir=/path/to/the/isolated/acceptance-directory
 unzip -p "$jack_zip" plugin/module.wasm |
   node plugins/jack_ventura_plugin/tests/mock/product.cjs /dev/stdin
