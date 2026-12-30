@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const {ANCHOR, STEP, ProductVenue, loadWasm, workspace, waitForCycles} =
+const {ANCHOR, STEP, ProductVenue, loadWasm, workspace, waitForCycles, proveInventoryRecovery} =
   require('../../jack_ventura_plugin/tests/mock/product.cjs');
 const {venueCode} = require('../../jack_ventura_plugin/tests/mock/mock-venue.cjs');
 
@@ -352,7 +352,11 @@ function proveClosedSweepFallback() {
 
 function provePreflight() {
   const settingsVenue = new HedgeVenue();
-  const configured = open(settingsVenue, {zone_timeframe: '1h', detection_length: 8, zone_stop_percent: 0.6});
+  const configured = open(settingsVenue, {zone_timeframe: '1h', detection_length: 8, entry_margin: 5, zone_stop_percent: 0.6});
+  const reopenedView = configured.call('open', {
+    settings: {...configured.confirm(), entry_margin: 8, zone_stop_percent: 1.5},
+  }).result.view;
+  assert.match(reopenedView.summary, /Total entry margin 5 USDT\nLONG 2\.5 USDT · SHORT 2\.5 USDT\nStop loss beyond zone 0\.6%/);
   const {zone_timeframe, detection_length, zone_stop_percent} = configured.state().engine.settings;
   assert.deepEqual({zone_timeframe, detection_length, zone_stop_percent},
     {zone_timeframe: '1h', detection_length: 8, zone_stop_percent: 0.6});
@@ -386,6 +390,39 @@ function proveRestart() {
   const venue = new HedgeVenue();
   const surface = open(venue);
   waitForCycles(surface, () => venue.singleLimits.length === 2, 150);
+  // The working orders keep their identity while the public book moves.
+  const calls = venue.calls.length;
+  venue.market(0.06291);
+  surface.run();
+  surface.advance('open');
+  const cycle = venue.calls.slice(calls);
+  const book = cycle.findIndex(c => c.path.endsWith('/quote/bookTicker'));
+  const order = cycle.findIndex(c => c.path.endsWith('/trade/order'));
+  assert(order >= 0 && order < book);
+  assert(!cycle[book].signed);
+  const prices = /Bid 0\.06290000 · Ask 0\.06292000/;
+  assert.match(surface.view().details, prices);
+  assert.match(surface.view().details, /Candle history checked/);
+
+  // An old ticker must not make the last good sample look new.
+  const answer = venue.answer.bind(venue);
+  venue.answer = req => {
+    const reply = answer(req);
+    if (!new URL(req.url).pathname.endsWith('/bookTicker')) return reply;
+    const data = JSON.parse(reply.body).data;
+    data.book_ticker.time -= 60_000;
+    return venueCode(req, data);
+  };
+  venue.market(0.06341);
+  for (let i=0; i<4; i++) surface.run();
+  assert.match(surface.view().details, /Stale quote/);
+  assert.match(surface.view().details, prices);
+  venue.answer = answer;
+  surface.run();
+  assert.doesNotMatch(surface.view().details, /Stale quote/);
+  assert.match(surface.view().details, /Bid 0\.06340000 · Ask 0\.06342000/);
+  assert.equal(venue.orderWrites.length, 2);
+
   const firstAssignment = directions.map(side => venue.entries(side)[0]);
   const expectedRows = firstAssignment.map(order => [order.positionSide, order.orderID]).sort();
   const orderRows = () => surface.view().rows
@@ -455,6 +492,8 @@ module.exports = {HedgeVenue, protectedPosition, movedStop, ready};
 
 if (require.main === module) {
   loadWasm(process.argv[2]);
+  const venue = new HedgeVenue();
+  proveInventoryRecovery(venue, open(venue), 2);
   proveHedge('LONG');
   proveHedge('SHORT');
   proveExitRecovery('LONG');

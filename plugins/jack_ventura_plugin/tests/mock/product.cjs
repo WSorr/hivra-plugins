@@ -11,6 +11,25 @@ const ANCHOR = Math.floor(1796190300000 / STEP) * STEP;
 const LONG_ENTRY_PRICES = [0.06000, 0.05952, 0.05888];
 const SHORT_ENTRY_PRICES = [0.06480, 0.06528, 0.06592];
 
+// Account-wide BingX inventory, including fields outside the strategy's scope.
+function otherOrders(count) {
+  const symbols = ['BTC-USDT', 'BNB-USDT', 'SOL-USDT', 'AVAX-USDT', 'ZIL-USDT'];
+  return Array.from({length: count}, (_, i) => ({
+    symbol: symbols[i % symbols.length], orderId: String(8000000000000000000n + BigInt(i)),
+    clientOrderId: 'manual-limit-' + i, status: 'NEW', type: 'LIMIT', side: 'BUY',
+    positionSide: 'LONG', price: '12.34500000', origQty: '100.00000000',
+    executedQty: '0.00000000', avgPrice: '0.00000000', cumQuote: '0.00000000',
+    timeInForce: 'GTC', stopPrice: '0.00000000', reduceOnly: false, closePosition: false,
+    time: ANCHOR - i, updateTime: ANCHOR, workingType: 'MARK_PRICE', postOnly: false,
+    leverage: '10', marginType: 'ISOLATED', profit: '0.00000000', commission: '0.00000000',
+    stopLoss: '', takeProfit: '', triggerOrderId: '', positionID: '', orderType: 'LIMIT',
+    trailingStopRate: '0.00000000', trailingStopDistance: '0.00000000', activationPrice: '0.00000000',
+    guaranteedStop: false, priceRate: '0.00000000', priceProtect: false, onlyOnePosition: false,
+    orderIdStr: String(8000000000000000000n + BigInt(i)), currency: 'USDT', fee: '0.00000000',
+    isTrigger: false, stopGuaranteed: false, triggerOrderType: '',
+  }));
+}
+
 class ProductVenue extends Venue {
   constructor(buy, depthVolume) {
     super(ANCHOR, 'DOGE-USDT');
@@ -18,6 +37,7 @@ class ProductVenue extends Venue {
     this.depthVolume = depthVolume;
     this.profileFailure = false;
     this.contracts = ['DOGE-USDT', 'ETH-USDT'];
+    this.otherOrders = otherOrders(20);
     this.bid = buy ? 0.06058 : 0.06420;
     this.ask = this.bid + 0.00002;
   }
@@ -263,6 +283,7 @@ function workspace(venue, preferences = {}, {
         assert.equal(action, execution.scope.action);
         const url = new URL(request.url);
         assert(url.pathname.endsWith('/trade/order'));
+        assert(!venue.otherOrders?.some(order => order.orderId === url.searchParams.get('orderId')));
         if (request.method === 'DELETE') {
           assert.match(url.searchParams.get('orderId'), /^\d+$/);
           assert(!url.searchParams.has('clientOrderId'));
@@ -283,7 +304,10 @@ function workspace(venue, preferences = {}, {
           }
         }
       }
-      const result = request.background ? venue.background(request) : venue.answer(request);
+      let result = request.background ? venue.background(request) : venue.answer(request);
+      if (result.body && Buffer.byteLength(result.body) > (request.max_response_bytes ?? 24 * 1024)) {
+        result = {id: request.id, outcome: 'unknown', error: 'transport_unavailable'};
+      }
       output = call(request.continuation, {result});
     }
   }
@@ -697,8 +721,9 @@ function proveNextEntryAfterLinkedClose(take = false, buy = true) {
 function proveNextEntryAfterManualLimitExit(partial) {
   const venue = new PostStopVenue(false, true);
   const s = workspace(venue, {zone_stop_percent: 0.25});
-  s.advance('open');
+  assert.doesNotMatch(s.advance('open').summary, /Entry margin/);
   s.start();
+  assert.match(s.view().summary, /Entry margin 1 USDT\nStop loss beyond zone 0\.25%/);
   const revision = s.state().assignment_revision;
   waitForCycles(s, () => venue.singleLimits.length === 1, 150);
   venue.fillFirst();
@@ -1034,17 +1059,44 @@ function proveLostTakeReceipt() {
   console.log('PASS unidentified TP holds re-entry while open; a verified empty inventory releases the next setup');
 }
 
+function proveInventoryRecovery(venue, surface, entries) {
+  const normal = venue.otherOrders;
+  assert.equal(normal.length, 20);
+  assert(Buffer.byteLength(JSON.stringify(normal)) > 16 * 1024);
+  venue.otherOrders = otherOrders(60);
+  waitForCycles(surface, () => /Service response unavailable/.test(surface.view().message), 150);
+  assert.equal(venue.orderWrites.length, 0, 'An oversized reply is not proof of an empty account');
+  venue.otherOrders = normal;
+  venue.evidence = 'paged';
+  waitForCycles(surface, () => /Incomplete open-order inventory/.test(surface.view().message), 8);
+  assert.equal(venue.orderWrites.length, 0, 'A partial list cannot authorize an entry');
+  venue.evidence = undefined;
+  venue.otherOrders = otherOrders(50); // Escaping and workspace state push the invocation above 64 KiB.
+  waitForCycles(surface, () => venue.singleLimits.length === entries, 20);
+  const ids = [...venue.singleLimits];
+  surface.processRestart();
+  for (let i=0; i<5; i++) surface.run();
+  assert.deepEqual(venue.singleLimits, ids);
+  assert.equal(venue.orderWrites.length, entries);
+  console.log('PASS oversized and partial inventories block entry; a complete 50-order inventory recovers without duplicates');
+}
+
 function loadWasm(modulePath) {
   wasmModule = new WebAssembly.Module(fs.readFileSync(modulePath));
   assert.deepEqual(WebAssembly.Module.imports(wasmModule), []);
 }
 
-module.exports = {ProductVenue, PostStopVenue, ANCHOR, STEP, loadWasm, workspace, waitForCycles};
+module.exports = {ProductVenue, PostStopVenue, ANCHOR, STEP, loadWasm, workspace, waitForCycles, proveInventoryRecovery};
 
 if (require.main === module) {
   const modulePath = process.argv[2];
   assert(modulePath, 'Pass the module from the exact packaged ZIP');
   loadWasm(modulePath);
+  const venue = new ProductVenue(true, true);
+  const surface = workspace(venue);
+  surface.advance('open');
+  surface.start();
+  proveInventoryRecovery(venue, surface, 1);
   proveSweep(true);
   proveSweep(false);
   proveMissingFarBand(true);
