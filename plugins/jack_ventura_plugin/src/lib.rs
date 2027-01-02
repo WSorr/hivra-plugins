@@ -20,7 +20,14 @@ const SAINT_JULIA: bool = matches!(
     env!("CARGO_PKG_NAME").as_bytes(),
     b"hivra_saint_julia_plugin"
 );
-const PRODUCT_NAME: &str = if SAINT_JULIA {
+const DUET: bool = matches!(
+    env!("CARGO_PKG_NAME").as_bytes(),
+    b"hivra_ventura_duet_plugin"
+);
+const TWO_SIDES: bool = SAINT_JULIA || DUET;
+const PRODUCT_NAME: &str = if DUET {
+    "Ventura Duet"
+} else if SAINT_JULIA {
     "Saint Julia"
 } else {
     "Jack Ventura"
@@ -39,7 +46,9 @@ const ENVIRONMENT: &str = "MOCK";
     feature = "live-first-sweep-mock",
     feature = "live-first-sweep-v2-sandbox"
 )))]
-pub const PLUGIN_ID: &str = if SAINT_JULIA {
+pub const PLUGIN_ID: &str = if DUET {
+    "hivra.contract.ventura-duet.v1"
+} else if SAINT_JULIA {
     "hivra.contract.saint-julia.v1"
 } else {
     "hivra.contract.jack-ventura.v1"

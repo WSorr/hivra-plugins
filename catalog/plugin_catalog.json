@@ -43,13 +43,24 @@
       "package_kind": "zip",
       "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/saint-julia-0.1.0-dev.10/saint_julia_plugin-0.1.0-dev.10.zip",
       "sha256_hex": "81fe16bd6c3590432eb886dfcbb661bbc2b92a3ab8ada721980c0218c407a960"
+    },
+    {
+      "id": "ventura-duet-dev2-test",
+      "plugin_id": "hivra.contract.ventura-duet.v1",
+      "display_name": "Ventura Duet 0.1.0-dev.2 (Test)",
+      "version": "0.1.0-dev.2",
+      "channel": "test",
+      "description": "Live orders in Hedge Mode. Pairs JackV and JV Visits on the entry timeframe. Splits total margin between LONG and SHORT. Looks for opposing TP zones from 5m to 1D after the stop is working. Stop leaves accepted orders on the exchange.",
+      "package_kind": "zip",
+      "download_url": "https://github.com/WSorr/hivra-plugins/releases/download/ventura-duet-0.1.0-dev.2/ventura_duet_plugin-0.1.0-dev.2.zip",
+      "sha256_hex": "cb0135a41d3bbb1370a215ac4808b542cbd23374a0d3f8c838e1299b425f084a"
     }
   ],
   "signatures": [
     {
       "algorithm": "ed25519",
       "key_id": "f4757da54ecb6f16431bcfb4fcc947633d6f68c9b4576b69ddb61fc4fe2de7a3",
-      "signature_hex": "df1058aecaf1017833b2960bbefc8a380a33b9601ad107331235de3dfc2b646702b96d0ab5227ec096bc65a009019ddba00350a9a86fd41f78bdc6c916a7330b"
+      "signature_hex": "16a94134a12bbaa949a1cb0e64506786fc9e65a10405d2d81096e00930baefe43c3ee832213050ae90da024cd00efaba5e8dc565166f20a91ce767e8f4ca190b"
     }
   ]
 }

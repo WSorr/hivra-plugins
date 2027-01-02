@@ -4,6 +4,7 @@ members = [
   "plugins/moltbook_ambassador_draft_plugin",
   "plugins/jack_ventura_plugin",
   "plugins/saint_julia_plugin",
+  "plugins/ventura_duet_plugin",
 ]
 resolver = "2"
 
@@ -20,4 +21,7 @@ codegen-units = 1
 opt-level = 3
 
 [profile.release.package.hivra_saint_julia_plugin]
+opt-level = 3
+
+[profile.release.package.hivra_ventura_duet_plugin]
 opt-level = 3

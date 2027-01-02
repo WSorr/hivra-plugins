@@ -16,9 +16,10 @@ use crate::paper::early_depth::{zone_stop_trigger, EntryProfile};
 #[cfg(feature = "jack-product")]
 use crate::paper::PaperTarget;
 use crate::paper::{
-    CandlePage, Configuration, EntryZone, Review, LADDER_TARGET_FRAMES, VENUE_CLOCK_URL,
+    CandlePage, Configuration, EntryZone, Review, DUET_TARGET_FRAMES, LADDER_TARGET_FRAMES,
+    VENUE_CLOCK_URL,
 };
-use crate::{EntryMode, Settings, PRODUCT_NAME, SAINT_JULIA};
+use crate::{EntryMode, Settings, DUET, PRODUCT_NAME, TWO_SIDES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::to_raw_value, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,7 +48,9 @@ pub(super) const START_LABEL: &str = if MOCK {
 } else {
     "Start Jack LIVE"
 };
-pub(super) const START: &str = if SAINT_JULIA {
+pub(super) const START: &str = if DUET {
+    "start_ventura_duet"
+} else if TWO_SIDES {
     "start_saint_julia"
 } else if PRODUCT {
     "start_jack"
@@ -58,7 +61,9 @@ const CHECK_MANUAL: &str = "check_manual_close";
 const PREPARE_SWITCH: &str = "prepare_first_sweep_instrument";
 const START_SWITCH_PREFIX: &str = "switch_first_sweep_";
 const CANCEL_SWITCH: &str = "cancel_first_sweep_instrument";
-const CYCLE: &str = if SAINT_JULIA {
+const CYCLE: &str = if DUET {
+    "ventura_duet_limit_cycle"
+} else if TWO_SIDES {
     "saint_julia_limit_cycle"
 } else if PRODUCT {
     "jack_limit_cycle"
@@ -439,7 +444,9 @@ struct ExitOrder {
 
 pub(super) fn schedule() -> Value {
     json!({"version":2,"action":CYCLE,"interval_seconds":5,"cadence":"fixed","access":access(true),
-    "description":if SAINT_JULIA {
+    "description":if DUET {
+        "Ventura Duet uses BingX Hedge Mode and splits total margin equally. A closed JackV reclaim and JV Visits return at the same band arm a passive retest. LONG and SHORT are managed separately. Each side can place two add-ons, a stop and an opposite liquidity target. Stop leaves accepted orders on BingX."
+    } else if TWO_SIDES {
         "Saint Julia uses BingX Hedge Mode. The entry margin is split between independent long and short setups. Each side has its own entry, add-ons, stop and take profit. After an exit, Saint Julia can cancel the remaining orders from this run on that side. Stop leaves accepted orders on BingX."
     } else if PRODUCT {
         "Jack can place a passive entry, then a stop, up to two add-ons and a whole-position take profit at the nearest confirmed untouched opposite liquidity line. After an exit, Jack can cancel remaining orders from this run. Stop leaves accepted orders on BingX."
@@ -536,7 +543,7 @@ pub(super) fn entry_fields(settings: &Settings, draft: bool) -> [Value; 2] {
 impl Runner {
     fn new(c: &Checkpoint, seed: Option<&str>) -> R<Self> {
         let settings = &c.engine.settings;
-        let review = if ENTRY_ONLY {
+        let mut review = if ENTRY_ONLY {
             Review::for_entry(settings)?
         } else {
             let mut review = Review::new(Configuration {
@@ -549,6 +556,11 @@ impl Runner {
             review.enable_ladder_frame(&settings.zone_timeframe);
             review
         };
+        if DUET {
+            for tf in DUET_TARGET_FRAMES {
+                review.enable_ladder_frame(tf);
+            }
+        }
         let frame = timeframe_label(&settings.zone_timeframe);
         let note = if settings.entry_mode.rests_in_zone() {
             format!("Waiting for confirmed {frame} history and a zone for a resting limit.")
@@ -568,7 +580,7 @@ impl Runner {
             #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
             stage_one: None,
             #[cfg(feature = "jack-product")]
-            dual_side: SAINT_JULIA.then(|| dual_side::OppositeSide::new(note.clone())),
+            dual_side: TWO_SIDES.then(|| dual_side::OppositeSide::new(note.clone())),
             note,
             last_closed: None,
             context_errors: BTreeMap::new(),
@@ -617,7 +629,9 @@ impl Runner {
             } else {
                 let entry_frame = [settings.zone_timeframe.as_str()];
                 let entry_current = self.review.frame_is_current(entry_frame[0], clock);
-                let frames = if entry_current && !self.review.entry_history_for(entry_frame[0]) {
+                let frames = if DUET && entry_current {
+                    DUET_TARGET_FRAMES.as_slice()
+                } else if entry_current && !self.review.entry_history_for(entry_frame[0]) {
                     LADDER_TARGET_FRAMES.as_slice()
                 } else {
                     &entry_frame
@@ -783,9 +797,12 @@ impl Runner {
             };
             return Ok(None);
         }
-        let zones = self
-            .review
-            .entry_zones_for(&settings.zone_timeframe, clock)
+        let book = if DUET {
+            self.review.duet_entries(&settings.zone_timeframe, clock)
+        } else {
+            self.review.entry_zones_for(&settings.zone_timeframe, clock)
+        };
+        let zones = book
             .into_iter()
             .filter(|zone| !self.consumed.contains(&key(zone)) && quote.at >= zone.known_ms);
         #[cfg(feature = "jack-product")]
@@ -820,7 +837,9 @@ impl Runner {
                     .then_with(|| key(a).cmp(&key(b)))
             });
             if nearest.is_none() {
-                self.note = if PRODUCT {
+                self.note = if DUET {
+                    format!("Waiting for {frame} JackV + JV Visits confirmation and a passive retest price.")
+                } else if PRODUCT {
                     format!("Waiting for an unused {frame} line where a passive limit can rest.")
                 } else {
                     format!("Waiting for an unused {frame} zone with a fresh approach quote.")
@@ -977,7 +996,9 @@ impl Runner {
         let price_dp = limits.map_or(8, |account| account.price_precision as usize);
         let qty_dp = limits.map_or(8, |account| account.quantity_precision as usize);
         let frame = timeframe_label(&settings.zone_timeframe);
-        let strategy = if SAINT_JULIA {
+        let strategy = if DUET {
+            "JackV + JV Visits · confirmed return and retest"
+        } else if TWO_SIDES {
             "Long and short line limits + volume add-ons"
         } else if PRODUCT {
             "Line limit + volume add-ons"
@@ -991,11 +1012,17 @@ impl Runner {
             settings.detection_length, settings.margin),
             "message":message,"details":"","details_title":if ENTRY_ONLY { "Entry orders" } else { "Orders and protection" },"fields":[],"actions":[],
             "rows":[],"columns":["Client order ID","Price","Quantity","Filled","Status"],"schedule":schedule()});
+        if DUET {
+            view["summary"] = json!(format!(
+                "{} · {frame} · BingX LIVE · LONG + SHORT\nJackV + JV Visits · 3 visits · confirmed return · passive retest\nTP: nearest intact zone · entry TF + 5m–1D\nShared lookback {} · JackV margin {} · Visits 0.35 ATR / 1 ATR / 2 bars",
+                settings.symbol, settings.detection_length, settings.margin
+            ));
+        }
         if PRODUCT {
             #[cfg(feature = "jack-product")]
             if running {
                 let margin = settings.entry_margin;
-                let allocation = if SAINT_JULIA {
+                let allocation = if TWO_SIDES {
                     let per_side = margin / 2.0;
                     format!("Total entry margin {margin} USDT\nLONG {per_side} USDT · SHORT {per_side} USDT")
                 } else {
@@ -1016,9 +1043,9 @@ impl Runner {
             }
             view["fields"] = json!(fields);
             view["actions"] = json!([{
-                "id":START, "label":if SAINT_JULIA {
-                    if running { "Restart Saint Julia" } else { "Start Saint Julia" }
-                } else if running { "Restart Jack" } else { "Start Jack" }, "host":"workspace.start"
+                "id":START, "label":if TWO_SIDES {
+                    if running { format!("Restart {PRODUCT_NAME}") } else { format!("Start {PRODUCT_NAME}") }
+                } else if running { "Restart Jack".to_owned() } else { "Start Jack".to_owned() }, "host":"workspace.start"
             }]);
             if running {
                 view["actions"].as_array_mut().unwrap().push(json!({
@@ -1081,7 +1108,13 @@ impl Runner {
                 snapshot.insert_str(0, "No active cycle. ");
             }
             let mut frames = vec![settings.zone_timeframe.as_str()];
-            if !self.review.entry_history_for(&settings.zone_timeframe) {
+            if DUET {
+                frames.extend(
+                    DUET_TARGET_FRAMES
+                        .into_iter()
+                        .filter(|tf| *tf != settings.zone_timeframe),
+                );
+            } else if !self.review.entry_history_for(&settings.zone_timeframe) {
                 frames.extend(
                     LADDER_TARGET_FRAMES
                         .iter()
@@ -1148,7 +1181,7 @@ impl Runner {
                 }
                 format!("\n{}", lines.join("\n"))
             });
-            view["details"] = json!(if SAINT_JULIA {
+            view["details"] = json!(if TWO_SIDES {
                 format!("{snapshot}\n{progress}{quote_status}")
             } else {
                 format!(
@@ -1177,7 +1210,7 @@ impl Runner {
                 .collect::<Vec<_>>());
         }
         #[cfg(any(feature = "live-first-sweep-mock", feature = "live-first-sweep-v2"))]
-        if let Some(plan) = self.stage_one.as_ref().filter(|_| !SAINT_JULIA) {
+        if let Some(plan) = self.stage_one.as_ref().filter(|_| !TWO_SIDES) {
             #[cfg(feature = "jack-product")]
             let protected_entry = plan.zone_stop.is_some();
             #[cfg(not(feature = "jack-product"))]
@@ -1372,7 +1405,7 @@ fn assignment_fields(settings: &Settings) -> Vec<Value> {
     } else {
         fields.extend(entry_fields(settings, true));
     }
-    fields.push(json!({"id":"entry_margin", "label":if SAINT_JULIA {
+    fields.push(json!({"id":"entry_margin", "label":if TWO_SIDES {
         "Total entry margin (USDT)"
     } else {
         "Entry margin (USDT)"
@@ -1858,7 +1891,7 @@ fn product_position(
         return zone_stop::dispatch(plan, account, symbol, quantity, now).map(Some);
     }
     runner.note = stop.note(plan.stop_reference);
-    if !SAINT_JULIA
+    if !TWO_SIDES
         && !plan.exiting
         && stop.verification_error.is_none()
         && stop.order.as_ref().is_some_and(|o| {
@@ -1874,7 +1907,7 @@ fn product_position(
     if !stop.working() || plan.exiting {
         return Ok(None);
     }
-    if !SAINT_JULIA && !plan.add_ons_closed && stop.locks_profit(plan) {
+    if !TWO_SIDES && !plan.add_ons_closed && stop.locks_profit(plan) {
         // A late fill can change the average again. Retire the slots for
         // this position once, even across a restart or another SL edit.
         plan.add_ons_closed = true;
@@ -1924,7 +1957,7 @@ fn product_position(
             if let Some(page) = depth.page(&plan.zone, now) {
                 return Ok(Some((
                     Step::SweepDepth(now),
-                    if SAINT_JULIA {
+                    if TWO_SIDES {
                         candle_request(&page, symbol, now)
                     } else {
                         background_candle_request(&page, symbol, now)
@@ -2058,12 +2091,38 @@ fn product_take_profit_preflight(
         .account
         .as_ref()
         .ok_or("Account limits unavailable")?;
-    let target = runner
-        .review
-        .take_profit_target(timeframe, buy, reference, now);
+    let target = if DUET {
+        runner.review.duet_target(buy, reference, now, |price| {
+            round_entry_price(price, buy, account.price_precision)
+        })
+    } else {
+        runner
+            .review
+            .take_profit_target(timeframe, buy, reference, now)
+    };
     let Some(mut target) = target else {
-        runner.note =
-            format!("SL working · TP waiting for an untouched {timeframe} opposite zone.");
+        if DUET {
+            runner.note =
+                "SL working · scanning fresh opposite liquidity on entry TF and 5m–1D.".into();
+            if let Some(read) = &runner.history_read {
+                let clock = match read {
+                    HistoryRead::Listing(clock) | HistoryRead::Page(clock, _) => *clock,
+                };
+                return runner.history(clock, &c.engine.settings, now);
+            }
+            if DUET_TARGET_FRAMES.iter().any(|tf| {
+                !runner.review.frame_is_current(tf, now)
+                    && runner
+                        .context_retry_at
+                        .get(*tf)
+                        .is_none_or(|retry| now >= *retry)
+            }) {
+                return venue_clock_request(Step::PendingLimitClock, now).map(Some);
+            }
+        } else {
+            runner.note =
+                format!("SL working · TP waiting for an untouched {timeframe} opposite zone.");
+        }
         return Ok(None);
     };
     let price = round_entry_price(target.price, buy, account.price_precision);
@@ -2083,7 +2142,7 @@ fn product_take_profit_preflight(
         market_at: quote.at,
         quantity,
     };
-    if !SAINT_JULIA {
+    if !TWO_SIDES {
         return Ok(Some((
             Step::TakeProfitInventory(check),
             open_orders_request(symbol, now),
@@ -2112,10 +2171,17 @@ fn product_take_profit_submit(
     {
         return Ok(None);
     }
-    let timeframe = &c.engine.settings.zone_timeframe;
-    if !(check.market_at..=check.market_at.saturating_add(15_000)).contains(&now)
-        || !runner.review.entry_snapshot_ready(timeframe, now)
-    {
+    let timeframe = if DUET {
+        check.target.timeframe.clone()
+    } else {
+        c.engine.settings.zone_timeframe.clone()
+    };
+    let current = if DUET {
+        runner.review.frame_is_current(&timeframe, now)
+    } else {
+        runner.review.entry_snapshot_ready(&timeframe, now)
+    };
+    if !(check.market_at..=check.market_at.saturating_add(15_000)).contains(&now) || !current {
         runner.note = "TP waiting for fresh market data.".into();
         return Ok(None);
     }
@@ -2144,7 +2210,7 @@ fn product_position_exit(runner: &mut Runner, reason: &str) -> R<()> {
 fn retire_add_ons(runner: &mut Runner, reason: &str) -> R<()> {
     let plan = runner.stage_one.as_mut().ok_or("Missing staged entry")?;
     runner.add_on_preflight_quote = None;
-    if !SAINT_JULIA {
+    if !TWO_SIDES {
         if let Some(HybridEntry::SweepDepth(depth)) = &plan.hybrid {
             runner.finished_sweep_read = depth.outstanding_page();
         }
@@ -2161,7 +2227,7 @@ fn entry_position(
 ) -> R<Option<crate::PositionObservation>> {
     let expected_side = (!plan.position_side.is_both()).then(|| plan.position_side.as_str());
     #[cfg(feature = "jack-product")]
-    let positions = if SAINT_JULIA {
+    let positions = if TWO_SIDES {
         dual_side::positions_for(raw, symbol, plan.position_side)?
     } else {
         scoped_positions(raw, symbol, expected_side)?
@@ -2183,7 +2249,7 @@ fn entry_position(
 
 #[cfg(feature = "live-first-sweep-v2-entry-only")]
 fn exit_position_is_flat(runner: &Runner, symbol: &str, raw: &Value) -> R<bool> {
-    if SAINT_JULIA {
+    if TWO_SIDES {
         let plan = runner.stage_one.as_ref().ok_or("Missing staged entry")?;
         return Ok(entry_position(plan, symbol, raw)?.is_none());
     }
@@ -2217,7 +2283,7 @@ fn entry_only_position(
                 Some(previous) if current.position_id != previous.position_id => return true,
                 Some(previous) => previous.quantity,
                 // Earlier Julia checkpoints confirmed the fills without saving a position ID.
-                None if SAINT_JULIA => filled,
+                None if TWO_SIDES => filled,
                 None => return false,
             };
             current.quantity < previous_quantity
@@ -3558,8 +3624,8 @@ fn receive(
         Step::CheckMode(mut candidate) => {
             let mode = response(result)?;
             candidate.position_side = match &mode["dualSidePosition"] {
-                flag if SAINT_JULIA && (flag == false || flag == "false") => {
-                    return Err("Saint Julia requires BingX Hedge Mode for independent long and short setups".into());
+                flag if TWO_SIDES && (flag == false || flag == "false") => {
+                    return Err(format!("{PRODUCT_NAME} requires BingX Hedge Mode for independent long and short setups"));
                 }
                 flag if flag == false || flag == "false" => PositionSide::Both,
                 #[cfg(feature = "live-first-sweep-v2-entry-only")]
@@ -3765,7 +3831,7 @@ fn receive(
                 .ok_or("Missing order identity for this strategy")?;
             let mut sizing = crate::State::new(c.engine.settings.clone());
             #[cfg(feature = "jack-product")]
-            if SAINT_JULIA {
+            if TWO_SIDES {
                 if runner.stages().next().is_some()
                     && c.engine.account.as_ref().is_some_and(|saved| {
                         saved.long_leverage != account.long_leverage
@@ -4287,7 +4353,7 @@ fn receive(
             if let Err(error) = take.reconcile(
                 &trigger,
                 &raw,
-                !SAINT_JULIA && matches!(step, Step::TakeProfitExact),
+                !TWO_SIDES && matches!(step, Step::TakeProfitExact),
             ) {
                 if matches!(step, Step::TakeProfitExact)
                     && recognize_protection(&mut plan.recent_open_orders, take, &trigger, &raw, now)
@@ -4332,7 +4398,7 @@ fn receive(
                 order.reconcile(
                     &trigger,
                     raw,
-                    !SAINT_JULIA && matches!(step, Step::ZoneStopExact),
+                    !TWO_SIDES && matches!(step, Step::ZoneStopExact),
                 )
             });
             stop.verification_error = observation.as_ref().err().cloned();
@@ -5309,6 +5375,11 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             !ENTRY_ONLY || review.entry_history_for(&c.engine.settings.zone_timeframe)
         }) {
             runner.review = review;
+            if DUET {
+                for tf in DUET_TARGET_FRAMES {
+                    runner.review.enable_ladder_frame(tf);
+                }
+            }
             runner
                 .review
                 .enable_ladder_frame(&c.engine.settings.zone_timeframe);
@@ -5352,7 +5423,7 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
     }
     #[cfg(feature = "jack-product")]
     {
-        if SAINT_JULIA != runner.dual_side.is_some() {
+        if TWO_SIDES != runner.dual_side.is_some() {
             return Err("The saved assignment uses a different trading strategy".into());
         }
         if let Some(side) = &runner.dual_side {

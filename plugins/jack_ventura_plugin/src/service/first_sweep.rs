@@ -469,7 +469,7 @@ impl StageOnePlan {
             .enumerate()
             .map(|(index, (price, quantity))| {
                 let id = hash(&json!([
-                    if crate::SAINT_JULIA {
+                    if crate::TWO_SIDES {
                         crate::PLUGIN_ID
                     } else {
                         "entry_v2"
