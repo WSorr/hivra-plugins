@@ -108,6 +108,13 @@ jobs:
           unzip -p "$1" plugin/module.wasm > "$RUNNER_TEMP/saint-julia.wasm"
           node plugins/saint_julia_plugin/tests/mock.cjs "$RUNNER_TEMP/saint-julia.wasm"
 
+      - name: Replay Ventura Duet with the exact candidate ZIP
+        run: |
+          set -- dist/candidate-a/ventura_duet_plugin-*.zip
+          test "$#" -eq 1
+          unzip -p "$1" plugin/module.wasm > "$RUNNER_TEMP/ventura-duet.wasm"
+          node plugins/ventura_duet_plugin/tests/mock.cjs "$RUNNER_TEMP/ventura-duet.wasm"
+
       - name: Require catalog binding for release tag
         if: startsWith(github.ref, 'refs/tags/')
         run: |

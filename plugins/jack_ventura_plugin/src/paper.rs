@@ -11,6 +11,13 @@ use std::collections::BTreeMap;
 ))]
 pub(crate) mod early_depth;
 
+#[cfg(any(
+    test,
+    feature = "live-sweep",
+    all(feature = "paper-workspace", target_arch = "wasm32")
+))]
+mod duet;
+
 const STRATEGY: &str = "pine-v6-rev46";
 const SEED_BARS: i64 = 720;
 // Match the history available on a Basic TradingView intraday chart. The
@@ -434,6 +441,13 @@ pub struct Volume {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct ReviewFrame {
+    #[cfg(any(
+        test,
+        feature = "live-sweep",
+        all(feature = "paper-workspace", target_arch = "wasm32")
+    ))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duet: Option<duet::Pair>,
     calculation: Frame,
     formation_from_ms: Option<i64>,
     bars: Vec<Bar>,
@@ -453,6 +467,19 @@ impl ReviewFrame {
     ) -> Vec<Signal> {
         let candle = &bar.0;
         let known = candle.0 + span;
+        #[cfg(any(
+            test,
+            feature = "live-sweep",
+            all(feature = "paper-workspace", target_arch = "wasm32")
+        ))]
+        let returns = (crate::DUET && timeframe == config.signal_timeframe).then(|| {
+            self.duet.get_or_insert_with(Default::default).observe(
+                candle,
+                &self.calculation.bars,
+                config.detection_length,
+                span,
+            )
+        });
         self.calculation.advance_swings(
             candle,
             config.detection_length,
@@ -519,7 +546,8 @@ impl ReviewFrame {
                 // A newly confirmed zone first sees the full confirmation bar
                 // when it closes, just as the Pine series does.
                 zone.touched |= direction * (extreme - near) >= 0.0;
-                if settings_hash.is_none() {
+                if settings_hash.is_none() && !(crate::DUET && timeframe == config.signal_timeframe)
+                {
                     // The entry executor only needs to know when the zone was
                     // breached. Reclaim markers and volume are review data.
                     if zone.sweep.is_none() && direction * (extreme - far) > 0.0 {
@@ -545,6 +573,22 @@ impl ReviewFrame {
                         selected = Some(sweep);
                     }
                 }
+            }
+            #[cfg(any(
+                test,
+                feature = "live-sweep",
+                all(feature = "paper-workspace", target_arch = "wasm32")
+            ))]
+            if let (Some(sweep), Some(returns), Some(pair)) =
+                (selected.as_deref(), returns.as_ref(), self.duet.as_mut())
+            {
+                pair.confirm(
+                    returns,
+                    usize::from(direction < 0.0),
+                    &sweep.zone,
+                    sweep.breach_open_ms,
+                    known,
+                );
             }
             if let (Some(sweep), Some(settings_hash)) =
                 (selected.filter(|_| is_signal_frame), settings_hash)
@@ -916,6 +960,27 @@ impl Review {
     ))]
     pub(crate) fn entry_zones(&self, known: i64) -> Vec<EntryZone> {
         self.entry_zones_for("4h", known)
+    }
+
+    #[cfg(any(
+        test,
+        feature = "live-first-sweep",
+        all(feature = "paper-workspace", target_arch = "wasm32")
+    ))]
+    pub(crate) fn duet_entries(&self, timeframe: &str, clock: i64) -> Vec<EntryZone> {
+        let Ok(span) = frame_span(timeframe) else {
+            return Vec::new();
+        };
+        self.frames
+            .get(timeframe)
+            .filter(|frame| {
+                !frame.interrupted
+                    && frame.calculation.last_open == Some(expected_open(clock, span))
+            })
+            .and_then(|frame| frame.duet.as_ref()?.entry.clone())
+            .filter(|entry| entry.known_ms <= clock && clock - entry.known_ms < span)
+            .into_iter()
+            .collect()
     }
 
     #[cfg(any(
