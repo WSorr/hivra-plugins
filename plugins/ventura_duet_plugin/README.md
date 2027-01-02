@@ -42,8 +42,28 @@ This is an intersection of price events, not a byte-for-byte clone of either
 chart. Feed, history length and settings matter. Volume is not an entry veto.
 The shared dual-side executor manages the stop after a reported fill, up to two
 volume-based add-ons, and the opposite unswept liquidity target when available.
-The target uses the shared Jack ladder, not a requirement for agreement
-between both plotted TP badges. It need not match a rolling TradingView TP.
+## Opposing liquidity after a fill
+
+The chart interval controls entry only. Duet reads closed candles on the entry
+interval plus 5m, 15m, 30m, 1h, 4h and 1d, once per interval. Context histories use
+up to 720 seed bars and can warm independently after the entry feed is current.
+This is not a request for multiple entry signals or additional margin.
+
+After the first entry settles and its full stop is working, the executor checks
+the actual average fill, current quote and latest trade. It rejects stale,
+interrupted, touched, breached, wrong-side or untradeable levels. Closed 5m bars
+(and 1m when selected) also veto a higher band already reached in the unfinished
+period. This does not reconstruct the path of a still-open 5m candle.
+
+For a long, look above the market; for a short, look below. Pick the nearest
+untouched opposing band by its near edge. Within this band prefer the line from
+the highest overlapping interval, then the closer tradable price. A distant
+daily line cannot outrank a nearer, separate zone simply because it is daily.
+The order uses the selected line at contract precision. The workspace reports
+its source interval. A working TP stays fixed across runner restarts, not
+repriced with each chart change. A missing interval is not a veto on another
+fresh target. With no valid target, keep the stop and retry rather than invent
+a price. Agreement between plotted TP labels is not required.
 
 ## Local verification
 

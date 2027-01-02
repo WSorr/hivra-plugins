@@ -16,7 +16,8 @@ use crate::paper::early_depth::{zone_stop_trigger, EntryProfile};
 #[cfg(feature = "jack-product")]
 use crate::paper::PaperTarget;
 use crate::paper::{
-    CandlePage, Configuration, EntryZone, Review, LADDER_TARGET_FRAMES, VENUE_CLOCK_URL,
+    CandlePage, Configuration, EntryZone, Review, DUET_TARGET_FRAMES, LADDER_TARGET_FRAMES,
+    VENUE_CLOCK_URL,
 };
 use crate::{EntryMode, Settings, DUET, PRODUCT_NAME, TWO_SIDES};
 use serde::{Deserialize, Serialize};
@@ -542,7 +543,7 @@ pub(super) fn entry_fields(settings: &Settings, draft: bool) -> [Value; 2] {
 impl Runner {
     fn new(c: &Checkpoint, seed: Option<&str>) -> R<Self> {
         let settings = &c.engine.settings;
-        let review = if ENTRY_ONLY {
+        let mut review = if ENTRY_ONLY {
             Review::for_entry(settings)?
         } else {
             let mut review = Review::new(Configuration {
@@ -555,6 +556,11 @@ impl Runner {
             review.enable_ladder_frame(&settings.zone_timeframe);
             review
         };
+        if DUET {
+            for tf in DUET_TARGET_FRAMES {
+                review.enable_ladder_frame(tf);
+            }
+        }
         let frame = timeframe_label(&settings.zone_timeframe);
         let note = if settings.entry_mode.rests_in_zone() {
             format!("Waiting for confirmed {frame} history and a zone for a resting limit.")
@@ -623,7 +629,9 @@ impl Runner {
             } else {
                 let entry_frame = [settings.zone_timeframe.as_str()];
                 let entry_current = self.review.frame_is_current(entry_frame[0], clock);
-                let frames = if entry_current && !self.review.entry_history_for(entry_frame[0]) {
+                let frames = if DUET && entry_current {
+                    DUET_TARGET_FRAMES.as_slice()
+                } else if entry_current && !self.review.entry_history_for(entry_frame[0]) {
                     LADDER_TARGET_FRAMES.as_slice()
                 } else {
                     &entry_frame
@@ -1006,7 +1014,7 @@ impl Runner {
             "rows":[],"columns":["Client order ID","Price","Quantity","Filled","Status"],"schedule":schedule()});
         if DUET {
             view["summary"] = json!(format!(
-                "{} · {frame} · BingX LIVE · LONG + SHORT\nJackV + JV Visits · 3 visits · confirmed return · passive retest\nShared lookback {} · JackV margin {} · Visits 0.35 ATR / 1 ATR / 2 bars",
+                "{} · {frame} · BingX LIVE · LONG + SHORT\nJackV + JV Visits · 3 visits · confirmed return · passive retest\nTP: nearest intact zone · entry TF + 5m–1D\nShared lookback {} · JackV margin {} · Visits 0.35 ATR / 1 ATR / 2 bars",
                 settings.symbol, settings.detection_length, settings.margin
             ));
         }
@@ -1100,7 +1108,13 @@ impl Runner {
                 snapshot.insert_str(0, "No active cycle. ");
             }
             let mut frames = vec![settings.zone_timeframe.as_str()];
-            if !self.review.entry_history_for(&settings.zone_timeframe) {
+            if DUET {
+                frames.extend(
+                    DUET_TARGET_FRAMES
+                        .into_iter()
+                        .filter(|tf| *tf != settings.zone_timeframe),
+                );
+            } else if !self.review.entry_history_for(&settings.zone_timeframe) {
                 frames.extend(
                     LADDER_TARGET_FRAMES
                         .iter()
@@ -2077,12 +2091,38 @@ fn product_take_profit_preflight(
         .account
         .as_ref()
         .ok_or("Account limits unavailable")?;
-    let target = runner
-        .review
-        .take_profit_target(timeframe, buy, reference, now);
+    let target = if DUET {
+        runner.review.duet_target(buy, reference, now, |price| {
+            round_entry_price(price, buy, account.price_precision)
+        })
+    } else {
+        runner
+            .review
+            .take_profit_target(timeframe, buy, reference, now)
+    };
     let Some(mut target) = target else {
-        runner.note =
-            format!("SL working · TP waiting for an untouched {timeframe} opposite zone.");
+        if DUET {
+            runner.note =
+                "SL working · scanning fresh opposite liquidity on entry TF and 5m–1D.".into();
+            if let Some(read) = &runner.history_read {
+                let clock = match read {
+                    HistoryRead::Listing(clock) | HistoryRead::Page(clock, _) => *clock,
+                };
+                return runner.history(clock, &c.engine.settings, now);
+            }
+            if DUET_TARGET_FRAMES.iter().any(|tf| {
+                !runner.review.frame_is_current(tf, now)
+                    && runner
+                        .context_retry_at
+                        .get(*tf)
+                        .is_none_or(|retry| now >= *retry)
+            }) {
+                return venue_clock_request(Step::PendingLimitClock, now).map(Some);
+            }
+        } else {
+            runner.note =
+                format!("SL working · TP waiting for an untouched {timeframe} opposite zone.");
+        }
         return Ok(None);
     };
     let price = round_entry_price(target.price, buy, account.price_precision);
@@ -2131,10 +2171,17 @@ fn product_take_profit_submit(
     {
         return Ok(None);
     }
-    let timeframe = &c.engine.settings.zone_timeframe;
-    if !(check.market_at..=check.market_at.saturating_add(15_000)).contains(&now)
-        || !runner.review.entry_snapshot_ready(timeframe, now)
-    {
+    let timeframe = if DUET {
+        check.target.timeframe.clone()
+    } else {
+        c.engine.settings.zone_timeframe.clone()
+    };
+    let current = if DUET {
+        runner.review.frame_is_current(&timeframe, now)
+    } else {
+        runner.review.entry_snapshot_ready(&timeframe, now)
+    };
+    if !(check.market_at..=check.market_at.saturating_add(15_000)).contains(&now) || !current {
         runner.note = "TP waiting for fresh market data.".into();
         return Ok(None);
     }
@@ -5328,6 +5375,11 @@ pub(super) fn workspace(input: &Invocation, mut c: Checkpoint) -> R<PackageOutpu
             !ENTRY_ONLY || review.entry_history_for(&c.engine.settings.zone_timeframe)
         }) {
             runner.review = review;
+            if DUET {
+                for tf in DUET_TARGET_FRAMES {
+                    runner.review.enable_ladder_frame(tf);
+                }
+            }
             runner
                 .review
                 .enable_ladder_frame(&c.engine.settings.zone_timeframe);

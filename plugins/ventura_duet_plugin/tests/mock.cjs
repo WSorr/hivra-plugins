@@ -16,6 +16,37 @@ class Tape extends HedgeVenue {
   }
 
   answer(request) {
+    const requestUrl = new URL(request.url);
+    const interval = requestUrl.searchParams.get('interval');
+    if (requestUrl.pathname.endsWith('/quote/klines') && !['5m', '1m'].includes(interval)) {
+      const ms = {'15m': 900000, '30m': 1800000, '1h': 3600000, '4h': 14400000, '1d': 86400000}[interval];
+      assert(ms && request.background && !request.auth);
+      const start = +requestUrl.searchParams.get('startTime');
+      const end = +requestUrl.searchParams.get('endTime');
+      const count = +requestUrl.searchParams.get('limit');
+      assert.equal(end, start + count * ms);
+      assert(end <= this.now);
+      this.calls.push({method: 'GET', path: requestUrl.pathname, interval, background: true});
+      if (this.block === interval) return {id: request.id, outcome: 'response', status: 429, body: '{}'};
+      const anchor = Math.floor(this.anchor / ms) * ms;
+      return venueCode(request, Array.from({length: count}, (_, i) => {
+        const time = start + i * ms;
+        const offset = (time - anchor) / ms;
+        let low = 0.0624;
+        let high = 0.0636;
+        if (this.zones?.[interval] && [-68, -48, -28].includes(offset)) {
+          high = this.zones[interval][0];
+        }
+        if (this.zones?.[interval] && [-58, -38, -18].includes(offset)) {
+          low = this.zones[interval][1];
+        }
+        if (this.touch === interval && offset === -2) {
+          high = this.zones[interval][0] + 0.0001;
+          low = this.zones[interval][1] - 0.0001;
+        }
+        return {time, open: 0.063, high, low, close: 0.063, volume: 10000};
+      }));
+    }
     const reply = super.answer(request);
     const url = new URL(request.url);
     if (reply.status === 200 && url.pathname.endsWith('/quote/klines')
@@ -41,6 +72,14 @@ class Tape extends HedgeVenue {
           }
           if (['LONG', 'BOTH'].includes(this.confirmation)) bar.low = 0.0582;
           if (['SHORT', 'BOTH', 'JACK_ONLY'].includes(this.confirmation)) bar.high = 0.0667;
+        }
+      }
+      if (this.noLocal) {
+        for (const bar of bars) {
+          const i = (bar.time - this.anchor) / STEP;
+          if ([-118, -98, -78].includes(i)) bar.low = 0.054 + (i + 118) * 0.00006;
+          if ([-108, -88, -68].includes(i)) bar.high = 0.068 + (i + 108) * 0.00006;
+          if (this.confirmation === 'LONG' && [-48, -28, -8].includes(i)) bar.high = 0.065 + (i + 48) * 0.00008;
         }
       }
       return venueCode(request, bars);
@@ -150,3 +189,47 @@ for (const side of ['LONG', 'SHORT', 'NONE', 'BOTH', 'JACK_ONLY', 'VISITS_ONLY',
   assert.notEqual(first.clientOrderId, second.clientOrderId);
   console.log('PASS later short confirmation keeps the long protected');
 }
+
+// The entry feed is unchanged. Only the opposing liquidity and history
+// availability vary. Exercise the posted exchange trigger, not just a chart hint.
+function checkTp(side, zones, tf, price, options={}) {
+  const venue = Object.assign(new Tape(side), {zones, noLocal: true}, options);
+  const surface = open(venue);
+  waitForCycles(surface, () => !!surface.state().first_sweep.review.frames['1d']?.calculation.last_open, 80);
+  if (options.block) assert(venue.calls.some(c => c.interval === options.block));
+  const [entry] = venue.entries(side);
+  assert(entry, side + ': TP history must not gate entry');
+  assert.equal(venue.singleLimits.length, 1);
+  venue.fill(entry.clientOrderId, +entry.origQty);
+  waitForCycles(surface, () => !!venue.protection(side, 'STOP_MARKET'), 10);
+  const take = () => venue.protection(side,'TAKE_PROFIT_MARKET');
+  if (!tf) {
+    for(let i=0;i<8;i++) surface.run();
+    assert(!take());
+    assert.match(surface.view().message, /TP waiting|SL working|SL active/);
+    console.log('PASS no opposite zone: stop remains working, no fake TP');
+    return;
+  }
+  waitForCycles(surface, () => !!take(), 16);
+  assert.equal(+take().stopPrice, price, JSON.stringify(surface.view().message));
+  assert.equal(take().positionSide, side);
+  assert.equal(take().closePosition, true);
+  assert.equal(venue.protection(side, 'STOP_MARKET').status, 'NEW');
+  assert(surface.view().details.includes(tf + ' opposite zone'),surface.view().details);
+  const id = take().orderID;
+  surface.processRestart();
+  for(let i=0;i<5;i++) surface.run();
+  assert.equal(take().orderID, id);
+  console.log('PASS 5m entry ->',side,tf,price);
+}
+
+const highBand = [0.072, 0.055];
+checkTp('LONG',{'1h':highBand},'1h',0.072);
+checkTp('SHORT',{'4h':highBand},'4h',0.055);
+checkTp('LONG',{'30m':highBand,'1d':[0.079,0.050]},'1d',0.079,{touch:'30m'});
+checkTp('LONG',{'30m':highBand,'4h':[0.0721,0.055]},'4h',0.0721);
+checkTp('LONG',{'15m':[0.077,0.053],'4h':highBand},'4h',0.072);
+checkTp('SHORT',{'15m':highBand,'1d':[0.077,0.050]},'15m',0.055);
+checkTp('LONG',{'1h':[0.068,0.055],'4h':[0.079,0.053]},'4h',0.079);
+checkTp('LONG',{'4h':highBand},'4h',0.072,{block:'15m'});
+checkTp('LONG',{},null,null);

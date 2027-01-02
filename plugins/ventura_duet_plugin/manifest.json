@@ -1,7 +1,7 @@
 {
   "schema": "hivra.plugin.manifest",
   "version": 1,
-  "release_version": "0.1.0-dev.1",
+  "release_version": "0.1.0-dev.2",
   "plugin_id": "hivra.contract.ventura-duet.v1",
   "display_name": "Ventura Duet",
   "icon_path": "plugin/icon.png",

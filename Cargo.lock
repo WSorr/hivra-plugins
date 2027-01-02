@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "hivra_ventura_duet_plugin"
-version = "0.1.0-dev.1"
+version = "0.1.0-dev.2"
 dependencies = [
  "serde",
  "serde_json",

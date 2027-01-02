@@ -39,6 +39,13 @@ pub(crate) const SIGNAL_TIMEFRAMES: [&str; 3] = ["5m", "15m", "30m"];
 ))]
 pub(crate) const LADDER_TARGET_FRAMES: [&str; 5] = ["15m", "30m", "1h", "4h", "1d"];
 
+#[cfg(any(
+    test,
+    feature = "live-first-sweep",
+    all(feature = "paper-workspace", target_arch = "wasm32")
+))]
+pub(crate) const DUET_TARGET_FRAMES: [&str; 6] = ["5m", "15m", "30m", "1h", "4h", "1d"];
+
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -448,6 +455,8 @@ struct ReviewFrame {
     ))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     duet: Option<duet::Pair>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    duet_wicks: Vec<(i64, f64, f64)>,
     calculation: Frame,
     formation_from_ms: Option<i64>,
     bars: Vec<Bar>,
@@ -480,6 +489,30 @@ impl ReviewFrame {
                 span,
             )
         });
+        // A closed weekly or daily zone cannot see what happened inside the
+        // next unfinished period. Retain only the running range, not a second tape.
+        #[cfg(any(
+            test,
+            feature = "live-first-sweep",
+            all(feature = "paper-workspace", target_arch = "wasm32")
+        ))]
+        if crate::DUET
+            && (timeframe == "5m" || (timeframe == "1m" && timeframe == config.signal_timeframe))
+        {
+            for (i, tf) in DUET_TARGET_FRAMES.iter().enumerate() {
+                let open = bar_open(candle.0, frame_span(tf).expect("fixed TP interval"));
+                if i == self.duet_wicks.len() {
+                    self.duet_wicks.push((open, candle.2, candle.3));
+                }
+                let w = &mut self.duet_wicks[i];
+                if w.0 != open {
+                    *w = (open, candle.2, candle.3);
+                } else {
+                    w.1 = w.1.max(candle.2);
+                    w.2 = w.2.min(candle.3);
+                }
+            }
+        }
         self.calculation.advance_swings(
             candle,
             config.detection_length,
@@ -1194,11 +1227,12 @@ impl Review {
                 .map_or(if span == WEEK_MS { MONDAY_MS } else { 0 }, |launch| {
                     first_full_open(launch, span)
                 });
-            let seed_bars = if self.entry_history {
-                ENTRY_HISTORY_BARS
-            } else {
-                SEED_BARS
-            };
+            let seed_bars =
+                if self.entry_history && (!crate::DUET || tf == &self.config.signal_timeframe) {
+                    ENTRY_HISTORY_BARS
+                } else {
+                    SEED_BARS
+                };
             let seed_from = (end - seed_bars * span).max(listed_from);
             let mut from = frame
                 .calculation
@@ -1344,6 +1378,86 @@ impl Review {
                     } && open <= expected_open(clock_ms, span)
                 }) && !frame.interrupted
             })
+    }
+
+    #[cfg(feature = "jack-product")]
+    pub(super) fn duet_target(
+        &self,
+        buy: bool,
+        reference: f64,
+        clock: i64,
+        round: impl Fn(f64) -> f64,
+    ) -> Option<PaperTarget> {
+        let signal = self.config.signal_timeframe.as_str();
+        let mut candidates = Vec::new();
+        for tf in
+            std::iter::once(signal).chain(DUET_TARGET_FRAMES.into_iter().filter(|tf| *tf != signal))
+        {
+            if !self.frame_is_current(tf, clock) {
+                continue;
+            }
+            let frame = &self.frames[tf];
+            let mut edge = reference;
+            if let Some(i) = DUET_TARGET_FRAMES.iter().position(|&s| s == tf) {
+                for lower in ["1m", "5m"] {
+                    if lower == tf || !self.frame_is_current(lower, clock) {
+                        continue;
+                    }
+                    if let Some(&(start, hi, lo)) = self.frames[lower].duet_wicks.get(i) {
+                        if start == bar_open(clock, frame_span(tf).ok()?) {
+                            edge = if buy { edge.max(hi) } else { edge.min(lo) };
+                        }
+                    }
+                }
+            }
+            let levels = if buy { &frame.buyside } else { &frame.sellside };
+            for level in levels {
+                let g = &level.geometry;
+                let near = if buy { g.bottom } else { g.top };
+                if level.touched
+                    || level.sweep.is_some()
+                    || g.revised_ms > clock
+                    || (if buy { near <= edge } else { near >= edge })
+                {
+                    continue;
+                }
+                let price = round(g.line);
+                let fits = if buy {
+                    price >= near && price > edge
+                } else {
+                    price <= near && price < edge
+                };
+                if !fits || price <= 0.0 || !price.is_finite() {
+                    continue;
+                }
+                candidates.push((g, tf, price, near));
+            }
+        }
+        // Do not skip the first liquidity band for a distant daily level.
+        // Within that band prefer the line confirmed by the largest interval.
+        let distance = |price: f64| (price - reference).abs();
+        let (first, _, _, _) = candidates.iter().min_by(|a, b| {
+            distance(a.3)
+                .total_cmp(&distance(b.3))
+                .then_with(|| distance(a.2).total_cmp(&distance(b.2)))
+        })?;
+        let (g, tf, price, near) = candidates
+            .iter()
+            .filter(|(_, _, p, _)| *p >= first.bottom && *p <= first.top)
+            .min_by(|a, b| {
+                frame_span(b.1)
+                    .unwrap()
+                    .cmp(&frame_span(a.1).unwrap())
+                    .then_with(|| distance(a.2).total_cmp(&distance(b.2)))
+                    .then(a.0.origin_ms.cmp(&b.0.origin_ms))
+            })?;
+        Some(PaperTarget {
+            timeframe: tf.to_string(),
+            price: *price,
+            near_boundary: *near,
+            zone_origin_ms: g.origin_ms,
+            zone_first_known_ms: g.first_known_ms,
+        })
     }
 
     #[cfg(feature = "jack-product")]
