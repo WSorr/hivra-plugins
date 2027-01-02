@@ -100,10 +100,14 @@ Discovery; its published package remains available.
 In a compatible Capsule, open Plugins → Discover plugins → Refresh catalog → Install.
 Local ZIP installation remains a development path.
 
+[Ventura Duet 0.1.0-dev.2 (Test)](https://github.com/WSorr/hivra-plugins/releases/tag/ventura-duet-0.1.0-dev.2) is a separate
+Hedge Mode strategy. [How entries and multi-timeframe exits work](plugins/ventura_duet_plugin/README.md).
+The Test channel is not a simulated exchange. Start can submit real orders.
+
 For strategy testing, refresh Discovery and choose
 [Jack Ventura 0.3.0-dev.22 (Test)](https://github.com/WSorr/hivra-plugins/releases/tag/jack-ventura-0.3.0-dev.22)
 or [Saint Julia 0.1.0-dev.10 (Test)](https://github.com/WSorr/hivra-plugins/releases/tag/saint-julia-0.1.0-dev.10).
-Both check account-wide orders before entry. An incomplete list blocks entry.
+Jack and Saint Julia check account-wide orders before entry. An incomplete list blocks entry.
 Review active settings separately from the next Start. Installing a ZIP does
 not change a running VPS assignment or transfer management of earlier orders.
 
